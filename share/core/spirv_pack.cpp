@@ -190,8 +190,11 @@ int lookup_source(const char* /*comp_data*/, int /*comp_data_size*/, const ncnn:
 }
 
 void register_ncnn_lookup() {
-    load_embedded();
-    ncnn::set_compile_spirv_module_lookup(lookup_layer, lookup_source);
+    static std::once_flag once;
+    std::call_once(once, []() {
+        load_embedded();
+        ncnn::set_compile_spirv_module_lookup(lookup_layer, lookup_source);
+    });
 }
 
 } // namespace upix::spirv_pack

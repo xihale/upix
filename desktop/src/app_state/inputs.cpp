@@ -1,3 +1,4 @@
+#include "app/clipboard_codec.hpp"
 #include "app_state/internal.hpp"
 #include "i18n.hpp"
 #include "utils/animated_image.hpp"
@@ -117,6 +118,40 @@ PathScanResult scanPathsForInputs(const std::vector<std::string>& paths, bool re
     return res;
 }
 
+std::vector<std::string> extractClipboardCandidatePaths(const std::string& text) {
+    std::vector<std::string> candidates;
+    if (text.empty()) return candidates;
+    std::istringstream iss(text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+            line.pop_back();
+        }
+        size_t start = 0;
+        while (start < line.size() && (line[start] == ' ' || line[start] == '\t'))
+            ++start;
+        if (start > 0) line = line.substr(start);
+        if (line.size() >= 2 &&
+            ((line.front() == '"' && line.back() == '"') || (line.front() == '\'' && line.back() == '\''))) {
+            line = line.substr(1, line.size() - 2);
+        }
+        if (line.starts_with("file://")) {
+            line = line.substr(7);
+#ifdef _WIN32
+            // Strip leading slash from file:///C:/... URIs on Windows.
+            if (line.size() >= 3 && line[0] == '/' &&
+                ((line[1] >= 'A' && line[1] <= 'Z') || (line[1] >= 'a' && line[1] <= 'z')) && line[2] == ':') {
+                line = line.substr(1);
+            }
+#endif
+        }
+        if (line.empty()) continue;
+        std::error_code ec;
+        if (fs::exists(line, ec)) candidates.push_back(line);
+    }
+    return candidates;
+}
+
 } // namespace detail
 
 bool AppState::isJobBusy() const {
@@ -234,36 +269,7 @@ void AppState::addFolderAsync(const std::string& path, bool recursive) {
 }
 
 bool AppState::addFromClipboardText(const std::string& text) {
-    if (text.empty()) return false;
-    std::vector<std::string> candidates;
-    std::istringstream iss(text);
-    std::string line;
-    while (std::getline(iss, line)) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
-            line.pop_back();
-        }
-        size_t start = 0;
-        while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) ++start;
-        if (start > 0) line = line.substr(start);
-        if (line.size() >= 2 && ((line.front() == '"' && line.back() == '"') ||
-                                  (line.front() == '\'' && line.back() == '\''))) {
-            line = line.substr(1, line.size() - 2);
-        }
-        if (line.starts_with("file://")) {
-            line = line.substr(7);
-#ifdef _WIN32
-            // Strip leading slash from file:///C:/... URIs on Windows.
-            if (line.size() >= 3 && line[0] == '/' &&
-                ((line[1] >= 'A' && line[1] <= 'Z') || (line[1] >= 'a' && line[1] <= 'z')) &&
-                line[2] == ':') {
-                line = line.substr(1);
-            }
-#endif
-        }
-        if (line.empty()) continue;
-        std::error_code ec;
-        if (fs::exists(line, ec)) candidates.push_back(line);
-    }
+    auto candidates = detail::extractClipboardCandidatePaths(text);
     if (candidates.empty()) return false;
     const size_t before = snapshot().inputs.size();
     addPaths(candidates);
@@ -282,15 +288,103 @@ bool AppState::addFromClipboardRgba(int width, int height, const std::uint8_t* r
     std::error_code ec;
     fs::path dir = fs::temp_directory_path(ec) / "upix-clipboard";
     fs::create_directories(dir, ec);
-    const auto ts = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    fs::path out = dir / ("clip-" + std::to_string(ts) + ".png");
+    const fs::path out = upix::app::makeUniqueClipboardFilePath(dir, ".png");
 
     upix::Image img(width, height, 4);
     std::copy_n(rgba, expected, img.data());
     if (!img.save(out.string())) return false;
     addPaths({out.string()});
     return true;
+}
+
+void AppState::pasteFromClipboardAsync(std::string text, std::vector<ClipboardImageBuffer> images,
+                                       ClipboardBmpFallback bmpFallback) {
+    const auto rec = beginPathAdd();
+    if (!rec) return;
+
+    if (text.empty() && images.empty()) {
+        setNotice(upix::i18n::tr(upix::i18n::Key::NoticeClipboardEmpty), NoticeSeverity::Warning);
+        return;
+    }
+
+    spawnWorker([this, text = std::move(text), images = std::move(images), bmpFallback = std::move(bmpFallback),
+                 rec = *rec](std::shared_ptr<std::atomic<bool>> alive) mutable {
+        // 1. Evaluate clipboard text paths first (matching text-to-image fallback order).
+        auto candidates = detail::extractClipboardCandidatePaths(text);
+        if (!alive->load(std::memory_order_acquire)) return;
+        if (!candidates.empty()) {
+            detail::PathScanResult scanned = detail::scanPathsForInputs(candidates, rec);
+            if (!alive->load(std::memory_order_acquire)) return;
+            const std::size_t total = scanned.items.size();
+            if (total > 0) {
+                constexpr std::size_t kBatchSize = 64;
+                for (std::size_t offset = 0; offset < total; offset += kBatchSize) {
+                    if (!alive->load(std::memory_order_acquire)) return;
+                    const std::size_t end = std::min(total, offset + kBatchSize);
+                    const bool isLast = (end == total);
+                    std::vector<InputItem> chunk;
+                    chunk.reserve(end - offset);
+                    for (std::size_t i = offset; i < end; ++i) {
+                        chunk.push_back(std::move(scanned.items[i]));
+                    }
+                    const int skipped = isLast ? scanned.skipped : 0;
+                    const bool emptyDir = isLast ? scanned.emptyDir : false;
+                    post([this, chunk = std::move(chunk), skipped, emptyDir]() mutable {
+                        mergeScannedItems(chunk, skipped, emptyDir);
+                    });
+                }
+                return;
+            }
+        }
+
+        // 2. Fallback to raw clipboard image bytes with zero PNG re-encoding for supported formats.
+        if (!images.empty()) {
+            std::error_code ec;
+            const fs::path dir = fs::temp_directory_path(ec) / "upix-clipboard";
+            for (const auto& imgBuf : images) {
+                if (!alive->load(std::memory_order_acquire)) return;
+                if (imgBuf.bytes.empty()) continue;
+
+                std::optional<fs::path> writtenPath =
+                    upix::app::writeRawClipboardImage(dir, imgBuf.format, imgBuf.bytes);
+                if (!alive->load(std::memory_order_acquire)) return;
+
+                if (!writtenPath && imgBuf.format == "bmp" && bmpFallback) {
+                    auto decoded = bmpFallback(imgBuf.bytes);
+                    if (!alive->load(std::memory_order_acquire)) return;
+                    if (decoded && decoded->valid()) {
+                        fs::create_directories(dir, ec);
+                        if (!ec) {
+                            const fs::path out = upix::app::makeUniqueClipboardFilePath(dir, ".png");
+                            if (decoded->save(out).has_value()) {
+                                writtenPath = out;
+                            }
+                        }
+                    }
+                }
+
+                if (writtenPath) {
+                    detail::PathScanResult scanned = detail::scanPathsForInputs({writtenPath->string()}, rec);
+                    if (!alive->load(std::memory_order_acquire)) return;
+                    if (!scanned.items.empty()) {
+                        post(
+                            [this, items = std::move(scanned.items)]() mutable { mergeScannedItems(items, 0, false); });
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 3. Neither text nor image bytes yielded a valid input.
+        if (!alive->load(std::memory_order_acquire)) return;
+        post([this]() {
+            if (isJobBusy()) {
+                assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeJobRunning), NoticeSeverity::Warning);
+                return;
+            }
+            assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeClipboardEmpty), NoticeSeverity::Warning);
+        });
+    });
 }
 
 void AppState::clearInputs() {
