@@ -186,6 +186,50 @@ void test_bmp_roundtrip() {
     }
 }
 
+void test_bmp_direct_streaming_save(const fs::path& tmp) {
+    // 8-bit 1, 2, 3, 4 channels with odd width (13x9) via Image::save
+    const std::string xmp = sr_marker::build_xmp("AnimeSharp-x4", 4, 1700000000);
+    for (int ch : {1, 2, 3, 4}) {
+        const Image src = make_pattern_image(13, 9, ch);
+        const fs::path bmp_path = tmp / ("direct_u8_c" + std::to_string(ch) + ".bmp");
+        CHECK(src.save(bmp_path, 90, xmp).has_value());
+
+        auto mem_bytes = src.save_to_memory("bmp", 90, xmp);
+        auto disk_bytes = Image::load_raw(bmp_path);
+        CHECK(mem_bytes.has_value() && disk_bytes.has_value());
+        CHECK(*disk_bytes == *mem_bytes);
+        CHECK(read_le32(disk_bytes->data() + 2) == disk_bytes->size());
+        CHECK(!sr_marker::probe(disk_bytes->data(), disk_bytes->size()).has_value());
+
+        auto dec = Image::load(bmp_path);
+        CHECK(dec.has_value());
+        CHECK(dec->width() == 13 && dec->height() == 9);
+        if (ch == 3 || ch == 4) {
+            CHECK(dec->channels() == ch);
+            CHECK(std::memcmp(src.data(), dec->data(), src.size()) == 0);
+        }
+    }
+
+    // 16-bit source saved directly to BMP via Image::save (on-the-fly per-row
+    // downconversion without allocating a whole-frame 8-bit Image).
+    for (int ch : {1, 2, 3, 4}) {
+        Image src16(15, 11, ch, 16);
+        for (size_t i = 0; i < src16.sample_count(); ++i) {
+            src16.data16()[i] = static_cast<uint16_t>((i * 1031u + 137u) & 0xFFFFu);
+        }
+        EncoderOptions opts;
+        opts.bit_depth = BitDepth::Bit16;  // triggers fallback warning + 8-bit BMP
+        const fs::path bmp_path = tmp / ("direct_u16_c" + std::to_string(ch) + ".bmp");
+        CHECK(src16.save(bmp_path, 90, xmp, opts).has_value());
+
+        const Image ref8 = src16.to_8bit();
+        auto ref_mem = ref8.save_to_memory("bmp", 90);
+        auto disk_bytes = Image::load_raw(bmp_path);
+        CHECK(ref_mem.has_value() && disk_bytes.has_value());
+        CHECK(*disk_bytes == *ref_mem);
+    }
+}
+
 void test_bmp_indexed_and_bitfields() {
     // 1-bit palette BMP (2x1, top-down)
     {
@@ -450,6 +494,56 @@ void test_tiff_metadata_and_sr_marker() {
     CHECK(contains_ascii(dec->metadata().exif, "2026:12:22 06:30:00"));
 }
 
+void test_tiff_direct_streaming_save(const fs::path& tmp) {
+    ImageMetadata meta;
+    meta.icc = {0x00, 0x00, 0x00, 0x20, 'a', 'c', 's', 'p', 1, 2, 3, 4, 5, 6, 7, 8};
+    meta.exif = build_test_exif_tiff();
+    const std::string xmp = sr_marker::build_xmp("NomosUni-SPAN-x2", 2, 1735000001);
+
+    // 8-bit 1..4 channels via Image::save (.tif / .tiff)
+    for (int ch : {1, 2, 3, 4}) {
+        const Image src = make_pattern_image(19, 13, ch);
+        const fs::path p = tmp / ("direct_u8_c" + std::to_string(ch) + ((ch % 2 == 0) ? ".tif" : ".tiff"));
+        CHECK(src.save(p, 90, xmp, {}, meta).has_value());
+
+        auto raw = Image::load_raw(p);
+        CHECK(raw.has_value());
+        auto marker = sr_marker::probe(raw->data(), raw->size());
+        CHECK(marker.has_value() && marker->model == "NomosUni-SPAN-x2" && marker->scale == 2);
+
+        auto dec = Image::load(p);
+        CHECK(dec.has_value());
+        CHECK(dec->width() == 19 && dec->height() == 13 && dec->channels() == ch && dec->bit_depth() == 8);
+        CHECK(std::memcmp(src.data(), dec->data(), src.size()) == 0);
+        CHECK(dec->metadata().icc == meta.icc);
+        CHECK(contains_ascii(dec->metadata().exif, "Canon EOS R5"));
+    }
+
+    // 16-bit source saved as 16-bit TIFF and downconverted to 8-bit TIFF
+    {
+        Image src16(17, 11, 4, 16);
+        for (size_t i = 0; i < src16.sample_count(); ++i) {
+            src16.data16()[i] = static_cast<uint16_t>((i * 773u + 19u) & 0xFFFFu);
+        }
+        EncoderOptions opts16;
+        opts16.bit_depth = BitDepth::Bit16;
+        const fs::path p16 = tmp / "direct_u16.tiff";
+        CHECK(src16.save(p16, 90, xmp, opts16, meta).has_value());
+        auto dec16 = Image::load(p16);
+        CHECK(dec16.has_value() && dec16->is_16bit() && dec16->channels() == 4);
+        CHECK(std::memcmp(src16.data16(), dec16->data16(), src16.size()) == 0);
+
+        EncoderOptions opts8;
+        opts8.bit_depth = BitDepth::Bit8;
+        const fs::path p8 = tmp / "direct_u16_to_u8.tif";
+        CHECK(src16.save(p8, 90, xmp, opts8, meta).has_value());
+        auto dec8 = Image::load(p8);
+        const Image ref8 = src16.to_8bit();
+        CHECK(dec8.has_value() && dec8->bit_depth() == 8 && dec8->channels() == 4);
+        CHECK(std::memcmp(ref8.data(), dec8->data(), ref8.size()) == 0);
+    }
+}
+
 #endif  // UPIX_WITH_TIFF
 
 // ── Header probing & malformed input tests ──────────────────────────────────
@@ -575,10 +669,12 @@ int main() {
     fs::create_directories(tmp);
 
     test_bmp_roundtrip();
+    test_bmp_direct_streaming_save(tmp);
     test_bmp_indexed_and_bitfields();
 #ifdef UPIX_WITH_TIFF
     test_tiff_roundtrip_and_compressions(tmp);
     test_tiff_metadata_and_sr_marker();
+    test_tiff_direct_streaming_save(tmp);
 #endif
     test_header_probing(tmp);
     test_malformed_inputs();

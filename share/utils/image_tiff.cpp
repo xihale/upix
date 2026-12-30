@@ -38,6 +38,31 @@ auto save_tiff_to_memory(const Image& /*image*/, const std::string& /*xmp*/, con
     return std::unexpected(ImageError{22, "TIFF support is disabled in this build"});
 }
 
+auto save_tiff_streaming(const Image& /*image*/, const std::filesystem::path& /*path*/, const std::string& /*xmp*/,
+                         const ImageMetadata& /*metadata*/,
+                         const EncoderOptions& /*opts*/) -> std::expected<void, ImageError> {
+    return std::unexpected(ImageError{22, "TIFF support is disabled in this build"});
+}
+
+struct StreamingTiffWriter::Impl {};
+
+auto StreamingTiffWriter::open(const std::filesystem::path& /*final_path*/, int /*width*/, int /*height*/,
+                               int /*channels*/, const std::string& /*xmp*/, const ImageMetadata& /*metadata*/,
+                               int /*bit_depth*/)
+    -> std::expected<std::unique_ptr<StreamingTiffWriter>, ImageError> {
+    return std::unexpected(ImageError{22, "TIFF support is disabled in this build"});
+}
+
+StreamingTiffWriter::~StreamingTiffWriter() = default;
+
+void StreamingTiffWriter::write_rows(int /*y0*/, int /*rows*/, const uint8_t* /*data*/) noexcept {}
+
+void StreamingTiffWriter::write_rows_u16(int /*y0*/, int /*rows*/, const uint16_t* /*data*/) noexcept {}
+
+auto StreamingTiffWriter::finish() -> std::expected<void, ImageError> {
+    return std::unexpected(ImageError{22, "TIFF support is disabled in this build"});
+}
+
 #else
 
 namespace {
@@ -254,6 +279,106 @@ auto mem_writer_size(thandle_t handle) -> toff_t {
     return static_cast<toff_t>(static_cast<TiffMemWriter*>(handle)->buf.size());
 }
 
+// ── File-backed libtiff I/O callbacks (direct staged-file streaming) ───────
+inline auto file_seek64(std::FILE* fp, int64_t offset, int whence) noexcept -> int {
+#ifdef _WIN32
+    return ::_fseeki64(fp, offset, whence);
+#else
+    return ::fseeko(fp, static_cast<off_t>(offset), whence);
+#endif
+}
+
+struct TiffFileWriter {
+    std::FILE* file = nullptr;
+    uint64_t pos = 0;
+    uint64_t size = 0;
+};
+
+auto file_writer_read(thandle_t handle, void* dst, tmsize_t count) -> tmsize_t {
+    if (handle == nullptr || count < 0) {
+        return -1;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    auto* w = static_cast<TiffFileWriter*>(handle);
+    if (w->file == nullptr) {
+        return -1;
+    }
+    const size_t n = std::fread(dst, 1, static_cast<size_t>(count), w->file);
+    if (n < static_cast<size_t>(count) && std::ferror(w->file)) {
+        return -1;
+    }
+    w->pos += static_cast<uint64_t>(n);
+    return static_cast<tmsize_t>(n);
+}
+
+auto file_writer_write(thandle_t handle, void* src, tmsize_t count) -> tmsize_t {
+    if (handle == nullptr || count < 0) {
+        return -1;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    auto* w = static_cast<TiffFileWriter*>(handle);
+    if (w->file == nullptr) {
+        return -1;
+    }
+    const size_t req = static_cast<size_t>(count);
+    const size_t written = std::fwrite(src, 1, req, w->file);
+    if (written != req) {
+        return -1;
+    }
+    w->pos += static_cast<uint64_t>(written);
+    if (w->pos > w->size) {
+        w->size = w->pos;
+    }
+    return count;
+}
+
+auto file_writer_seek(thandle_t handle, toff_t offset, int whence) -> toff_t {
+    if (handle == nullptr) {
+        return static_cast<toff_t>(-1);
+    }
+    auto* w = static_cast<TiffFileWriter*>(handle);
+    if (w->file == nullptr) {
+        return static_cast<toff_t>(-1);
+    }
+    int64_t next = 0;
+    switch (whence) {
+        case SEEK_SET:
+            next = static_cast<int64_t>(offset);
+            break;
+        case SEEK_CUR:
+            next = static_cast<int64_t>(w->pos) + static_cast<int64_t>(offset);
+            break;
+        case SEEK_END:
+            next = static_cast<int64_t>(w->size) + static_cast<int64_t>(offset);
+            break;
+        default:
+            return static_cast<toff_t>(-1);
+    }
+    if (next < 0) {
+        return static_cast<toff_t>(-1);
+    }
+    if (file_seek64(w->file, next, SEEK_SET) != 0) {
+        return static_cast<toff_t>(-1);
+    }
+    w->pos = static_cast<uint64_t>(next);
+    return static_cast<toff_t>(w->pos);
+}
+
+auto file_writer_close(thandle_t /*handle*/) -> int {
+    return 0;  // closed explicitly via detail::close_file_checked
+}
+
+auto file_writer_size(thandle_t handle) -> toff_t {
+    if (handle == nullptr) {
+        return 0;
+    }
+    return static_cast<toff_t>(static_cast<TiffFileWriter*>(handle)->size);
+}
+
 // ── EXIF IFD0 tag helpers (TIFF <-> ImageMetadata::exif) ───────────────────
 struct ExifTagEntry {
     uint16_t tag = 0;
@@ -434,6 +559,45 @@ inline void unpremultiply_pixel_u16(uint16_t* px, int color_channels, uint16_t a
         const uint64_t v =
             (static_cast<uint64_t>(px[c]) * 65535u + (static_cast<uint64_t>(alpha) / 2u)) / alpha;
         px[c] = static_cast<uint16_t>(std::min<uint64_t>(v, 65535u));
+    }
+}
+
+void configure_tiff_tags(TIFF* tif, int width, int height, int channels, int bit_depth,
+                         const std::string& xmp, const ImageMetadata& metadata) {
+    const uint16_t photometric = (channels == 1 || channels == 2)
+                                     ? PHOTOMETRIC_MINISBLACK
+                                     : PHOTOMETRIC_RGB;
+
+    TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, static_cast<uint32_t>(width));
+    TIFFSetField(tif, TIFFTAG_IMAGELENGTH, static_cast<uint32_t>(height));
+    TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, static_cast<uint16_t>(channels));
+    TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, static_cast<uint16_t>(bit_depth));
+    TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, static_cast<uint16_t>(SAMPLEFORMAT_UINT));
+    TIFFSetField(tif, TIFFTAG_ORIENTATION, static_cast<uint16_t>(ORIENTATION_TOPLEFT));
+    TIFFSetField(tif, TIFFTAG_PLANARCONFIG, static_cast<uint16_t>(PLANARCONFIG_CONTIG));
+    TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, photometric);
+    TIFFSetField(tif, TIFFTAG_COMPRESSION, static_cast<uint16_t>(COMPRESSION_LZW));
+    TIFFSetField(tif, TIFFTAG_PREDICTOR, static_cast<uint16_t>(PREDICTOR_HORIZONTAL));
+    TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tif, 0));
+
+    if (channels == 2 || channels == 4) {
+        uint16_t extra = EXTRASAMPLE_UNASSALPHA;
+        TIFFSetField(tif, TIFFTAG_EXTRASAMPLES, static_cast<uint16_t>(1), &extra);
+    }
+
+    // Preserve ICC profile, EXIF IFD0 tags, and Upix XMP sr_marker payload.
+    if (!metadata.icc.empty() && metadata.icc.size() <= kMaxIccBytes) {
+        TIFFSetField(tif, TIFFTAG_ICCPROFILE,
+                     static_cast<uint32_t>(metadata.icc.size()),
+                     metadata.icc.data());
+    }
+    if (!metadata.exif.empty()) {
+        apply_exif_blob_to_tiff(tif, metadata.exif);
+    }
+    if (!xmp.empty()) {
+        TIFFSetField(tif, TIFFTAG_XMLPACKET,
+                     static_cast<uint32_t>(xmp.size()),
+                     xmp.data());
     }
 }
 
@@ -673,6 +837,23 @@ auto save_tiff_to_memory(const Image& image, const std::string& xmp, const Image
     TiffErrorState err_state;
     auto opts = make_tiff_options(err_state);
     TiffMemWriter writer;
+    const uint64_t raw_bytes =
+        static_cast<uint64_t>(width) * static_cast<uint64_t>(height) *
+        static_cast<uint64_t>(channels) * (target_bit_depth == 16 ? 2u : 1u);
+    const uint64_t meta_bytes =
+        static_cast<uint64_t>(metadata.icc.size()) +
+        static_cast<uint64_t>(metadata.exif.size()) +
+        static_cast<uint64_t>(xmp.size()) + 4096u;
+    const uint64_t reserve_bytes =
+        std::min<uint64_t>(kMaxDecodedImageBytes,
+                           raw_bytes > kMaxDecodedImageBytes - meta_bytes
+                               ? kMaxDecodedImageBytes
+                               : raw_bytes + meta_bytes);
+    try {
+        writer.buf.reserve(static_cast<size_t>(reserve_bytes));
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(ImageError{21, "Out of memory encoding TIFF"});
+    }
 
     {
         UniqueTiff tif(TIFFClientOpenExt(
@@ -688,41 +869,7 @@ auto save_tiff_to_memory(const Image& image, const std::string& xmp, const Image
             return std::unexpected(ImageError{21, std::move(msg)});
         }
 
-        const uint16_t photometric = (channels == 1 || channels == 2)
-                                         ? PHOTOMETRIC_MINISBLACK
-                                         : PHOTOMETRIC_RGB;
-
-        TIFFSetField(tif.get(), TIFFTAG_IMAGEWIDTH, static_cast<uint32_t>(width));
-        TIFFSetField(tif.get(), TIFFTAG_IMAGELENGTH, static_cast<uint32_t>(height));
-        TIFFSetField(tif.get(), TIFFTAG_SAMPLESPERPIXEL, static_cast<uint16_t>(channels));
-        TIFFSetField(tif.get(), TIFFTAG_BITSPERSAMPLE, static_cast<uint16_t>(target_bit_depth));
-        TIFFSetField(tif.get(), TIFFTAG_SAMPLEFORMAT, static_cast<uint16_t>(SAMPLEFORMAT_UINT));
-        TIFFSetField(tif.get(), TIFFTAG_ORIENTATION, static_cast<uint16_t>(ORIENTATION_TOPLEFT));
-        TIFFSetField(tif.get(), TIFFTAG_PLANARCONFIG, static_cast<uint16_t>(PLANARCONFIG_CONTIG));
-        TIFFSetField(tif.get(), TIFFTAG_PHOTOMETRIC, photometric);
-        TIFFSetField(tif.get(), TIFFTAG_COMPRESSION, static_cast<uint16_t>(COMPRESSION_LZW));
-        TIFFSetField(tif.get(), TIFFTAG_PREDICTOR, static_cast<uint16_t>(PREDICTOR_HORIZONTAL));
-        TIFFSetField(tif.get(), TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tif.get(), 0));
-
-        if (channels == 2 || channels == 4) {
-            uint16_t extra = EXTRASAMPLE_UNASSALPHA;
-            TIFFSetField(tif.get(), TIFFTAG_EXTRASAMPLES, static_cast<uint16_t>(1), &extra);
-        }
-
-        // Preserve ICC profile, EXIF IFD0 tags, and Upix XMP sr_marker payload.
-        if (!metadata.icc.empty() && metadata.icc.size() <= kMaxIccBytes) {
-            TIFFSetField(tif.get(), TIFFTAG_ICCPROFILE,
-                         static_cast<uint32_t>(metadata.icc.size()),
-                         metadata.icc.data());
-        }
-        if (!metadata.exif.empty()) {
-            apply_exif_blob_to_tiff(tif.get(), metadata.exif);
-        }
-        if (!xmp.empty()) {
-            TIFFSetField(tif.get(), TIFFTAG_XMLPACKET,
-                         static_cast<uint32_t>(xmp.size()),
-                         xmp.data());
-        }
+        configure_tiff_tags(tif.get(), width, height, channels, target_bit_depth, xmp, metadata);
 
         const size_t row_samples = static_cast<size_t>(width) * static_cast<size_t>(channels);
         if (target_bit_depth == 16) {
@@ -785,6 +932,290 @@ auto save_tiff_to_memory(const Image& image, const std::string& xmp, const Image
     }
 
     return std::move(writer.buf);
+}
+
+struct StreamingTiffWriter::Impl {
+    std::filesystem::path final_path;
+    std::filesystem::path tmp_path;
+    std::FILE* file = nullptr;
+    TiffErrorState err_state;
+    UniqueTiffOptions tiff_opts;
+    TiffFileWriter io;
+    // Declared after file/io/err_state/tiff_opts so TIFFClose runs while they are alive.
+    UniqueTiff tif;
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    int bit_depth = 8;
+    int next_y = 0;
+    bool poisoned = false;
+    bool finished = false;
+    bool published = false;
+    ImageError error{0, ""};
+    std::vector<uint8_t> scratch_row_u8;
+    std::vector<uint16_t> scratch_row_u16;
+
+    void cleanup_handles() noexcept {
+        tif.reset();
+        if (file != nullptr) {
+            std::fclose(file);
+            file = nullptr;
+            io.file = nullptr;
+        }
+    }
+};
+
+auto StreamingTiffWriter::open(const std::filesystem::path& final_path, int width, int height, int channels,
+                               const std::string& xmp, const ImageMetadata& metadata, int bit_depth)
+    -> std::expected<std::unique_ptr<StreamingTiffWriter>, ImageError> {
+    if (width <= 0 || height <= 0 || (bit_depth != 8 && bit_depth != 16)) {
+        return std::unexpected(ImageError{20, "Invalid TIFF streaming dimensions or bit depth"});
+    }
+    if (channels < 1 || channels > 4) {
+        return std::unexpected(ImageError{21, "Unsupported channel count for TIFF export"});
+    }
+
+    std::unique_ptr<StreamingTiffWriter> writer(new StreamingTiffWriter());
+    writer->impl_ = std::make_unique<Impl>();
+    Impl& impl = *writer->impl_;
+    impl.final_path = final_path;
+    impl.tmp_path = detail::staging_path_for(final_path);
+    impl.width = width;
+    impl.height = height;
+    impl.channels = channels;
+    impl.bit_depth = bit_depth;
+
+    const size_t row_samples = static_cast<size_t>(width) * static_cast<size_t>(channels);
+    try {
+        if (bit_depth == 16) {
+            impl.scratch_row_u16.resize(row_samples);
+        } else {
+            impl.scratch_row_u8.resize(row_samples);
+        }
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(ImageError{21, "Out of memory initializing TIFF encoder"});
+    }
+
+    impl.file = std::fopen(impl.tmp_path.string().c_str(), "w+b");
+    if (impl.file == nullptr) {
+        return std::unexpected(ImageError{3, "Cannot open staged file for writing: " + impl.tmp_path.string()});
+    }
+    std::setvbuf(impl.file, nullptr, _IOFBF, 256 * 1024);
+    impl.io.file = impl.file;
+
+    impl.tiff_opts = make_tiff_options(impl.err_state);
+    impl.tif.reset(TIFFClientOpenExt(
+        impl.tmp_path.string().c_str(), "wm", static_cast<thandle_t>(&impl.io),
+        file_writer_read, file_writer_write, file_writer_seek,
+        file_writer_close, file_writer_size, mem_map, mem_unmap,
+        impl.tiff_opts.get()));
+    if (!impl.tif) {
+        std::string msg = "Failed to create TIFF encoder";
+        if (!impl.err_state.last_error.empty()) {
+            msg += ": " + impl.err_state.last_error;
+        }
+        impl.cleanup_handles();
+        detail::discard_staged_file(impl.tmp_path);
+        return std::unexpected(ImageError{21, std::move(msg)});
+    }
+
+    configure_tiff_tags(impl.tif.get(), width, height, channels, bit_depth, xmp, metadata);
+    return writer;
+}
+
+StreamingTiffWriter::~StreamingTiffWriter() {
+    if (!impl_) {
+        return;
+    }
+    impl_->cleanup_handles();
+    if (!impl_->published) {
+        detail::discard_staged_file(impl_->tmp_path);
+    }
+}
+
+void StreamingTiffWriter::write_rows(int y0, int rows, const uint8_t* data) noexcept {
+    if (!impl_ || rows <= 0) {
+        return;
+    }
+    Impl& impl = *impl_;
+    if (impl.poisoned || impl.finished) {
+        return;
+    }
+    if (impl.bit_depth != 8) {
+        detail::record_first_error(impl.poisoned, impl.error, 3,
+                                   "streaming encoder fed 8-bit rows to a 16-bit writer");
+        return;
+    }
+    if (auto err = detail::validate_streaming_row_band(y0, rows, data, impl.next_y, impl.height)) {
+        detail::record_first_error(impl.poisoned, impl.error, err->code, err->message);
+        return;
+    }
+
+    const size_t row_samples = static_cast<size_t>(impl.width) * static_cast<size_t>(impl.channels);
+    for (int r = 0; r < rows; ++r) {
+        // libtiff horizontal predictor mutates its input buffer in place.
+        std::memcpy(impl.scratch_row_u8.data(),
+                    data + static_cast<size_t>(r) * row_samples,
+                    row_samples);
+        if (TIFFWriteScanline(impl.tif.get(), impl.scratch_row_u8.data(),
+                              static_cast<uint32_t>(y0 + r), 0) < 0) {
+            std::string msg = "Failed to write TIFF scanline";
+            if (!impl.err_state.last_error.empty()) {
+                msg += ": " + impl.err_state.last_error;
+            }
+            detail::record_first_error(impl.poisoned, impl.error, 21, msg);
+            return;
+        }
+    }
+    impl.next_y = y0 + rows;
+}
+
+void StreamingTiffWriter::write_rows_u16(int y0, int rows, const uint16_t* data) noexcept {
+    if (!impl_ || rows <= 0) {
+        return;
+    }
+    Impl& impl = *impl_;
+    if (impl.poisoned || impl.finished) {
+        return;
+    }
+    if (impl.bit_depth != 16) {
+        detail::record_first_error(impl.poisoned, impl.error, 3,
+                                   "streaming encoder fed 16-bit rows to an 8-bit writer");
+        return;
+    }
+    if (auto err = detail::validate_streaming_row_band(y0, rows, data, impl.next_y, impl.height)) {
+        detail::record_first_error(impl.poisoned, impl.error, err->code, err->message);
+        return;
+    }
+
+    const size_t row_samples = static_cast<size_t>(impl.width) * static_cast<size_t>(impl.channels);
+    for (int r = 0; r < rows; ++r) {
+        // libtiff horizontal predictor mutates its input buffer in place.
+        std::memcpy(impl.scratch_row_u16.data(),
+                    data + static_cast<size_t>(r) * row_samples,
+                    row_samples * sizeof(uint16_t));
+        if (TIFFWriteScanline(impl.tif.get(), impl.scratch_row_u16.data(),
+                              static_cast<uint32_t>(y0 + r), 0) < 0) {
+            std::string msg = "Failed to write TIFF scanline";
+            if (!impl.err_state.last_error.empty()) {
+                msg += ": " + impl.err_state.last_error;
+            }
+            detail::record_first_error(impl.poisoned, impl.error, 21, msg);
+            return;
+        }
+    }
+    impl.next_y = y0 + rows;
+}
+
+auto StreamingTiffWriter::finish() -> std::expected<void, ImageError> {
+    if (!impl_) {
+        return std::unexpected(ImageError{4, "streaming encoder not initialized"});
+    }
+    Impl& impl = *impl_;
+    if (impl.finished) {
+        return std::unexpected(ImageError{4, "streaming encoder finished twice"});
+    }
+    impl.finished = true;
+
+    if (impl.poisoned) {
+        impl.cleanup_handles();
+        detail::discard_staged_file(impl.tmp_path);
+        return std::unexpected(impl.error);
+    }
+    if (impl.next_y != impl.height) {
+        impl.cleanup_handles();
+        detail::discard_staged_file(impl.tmp_path);
+        return std::unexpected(ImageError{3,
+            "streaming encoder feed incomplete: covered " +
+            std::to_string(impl.next_y) + " of " + std::to_string(impl.height) + " rows"});
+    }
+    if (TIFFWriteDirectory(impl.tif.get()) == 0) {
+        std::string msg = "Failed to finalize TIFF directory";
+        if (!impl.err_state.last_error.empty()) {
+            msg += ": " + impl.err_state.last_error;
+        }
+        impl.cleanup_handles();
+        detail::discard_staged_file(impl.tmp_path);
+        return std::unexpected(ImageError{21, std::move(msg)});
+    }
+
+    impl.tif.reset();
+    impl.io.file = nullptr;
+    if (!detail::close_file_checked(impl.file)) {
+        detail::discard_staged_file(impl.tmp_path);
+        return std::unexpected(ImageError{4, "Failed to write file: " + impl.final_path.string()});
+    }
+
+    auto published = detail::publish_staged_file(impl.tmp_path, impl.final_path);
+    if (!published.has_value()) {
+        detail::discard_staged_file(impl.tmp_path);
+        return std::unexpected(published.error());
+    }
+    impl.published = true;
+    return {};
+}
+
+auto save_tiff_streaming(const Image& image, const std::filesystem::path& path, const std::string& xmp,
+                         const ImageMetadata& metadata,
+                         const EncoderOptions& encoder_opts) -> std::expected<void, ImageError> {
+    if (!image.valid()) {
+        return std::unexpected(ImageError{20, "Cannot save invalid image as TIFF"});
+    }
+    const int width = image.width();
+    const int height = image.height();
+    const int channels = image.channels();
+    if (channels < 1 || channels > 4) {
+        return std::unexpected(ImageError{21, "Unsupported channel count for TIFF export"});
+    }
+    const int target_bit_depth =
+        resolve_output_bit_depth(image.bit_depth(), encoder_opts.bit_depth, "tiff");
+
+    auto writer_res = StreamingTiffWriter::open(path, width, height, channels, xmp, metadata, target_bit_depth);
+    if (!writer_res.has_value()) {
+        return std::unexpected(writer_res.error());
+    }
+    auto& writer = *writer_res;
+    const size_t row_samples = static_cast<size_t>(width) * static_cast<size_t>(channels);
+
+    if (target_bit_depth == 16) {
+        if (image.is_16bit()) {
+            writer->write_rows_u16(0, height, image.data16());
+        } else {
+            std::vector<uint16_t> row16;
+            try {
+                row16.resize(row_samples);
+            } catch (const std::bad_alloc&) {
+                return std::unexpected(ImageError{21, "Out of memory encoding TIFF"});
+            }
+            for (int y = 0; y < height; ++y) {
+                const uint8_t* src8 = image.data() + static_cast<size_t>(y) * row_samples;
+                for (size_t i = 0; i < row_samples; ++i) {
+                    row16[i] = Image::upconvert_u8_to_u16(src8[i]);
+                }
+                writer->write_rows_u16(y, 1, row16.data());
+            }
+        }
+    } else {
+        if (!image.is_16bit()) {
+            writer->write_rows(0, height, image.data());
+        } else {
+            std::vector<uint8_t> row8;
+            try {
+                row8.resize(row_samples);
+            } catch (const std::bad_alloc&) {
+                return std::unexpected(ImageError{21, "Out of memory encoding TIFF"});
+            }
+            for (int y = 0; y < height; ++y) {
+                const uint16_t* src16 = image.data16() + static_cast<size_t>(y) * row_samples;
+                for (size_t i = 0; i < row_samples; ++i) {
+                    row8[i] = Image::downconvert_u16_to_u8(src16[i]);
+                }
+                writer->write_rows(y, 1, row8.data());
+            }
+        }
+    }
+
+    return writer->finish();
 }
 
 #endif  // UPIX_WITH_TIFF

@@ -388,19 +388,18 @@ auto resolve_task_output(const BatchRunner& runner, PreparedTask& prepared,
 
 auto prepare_task_output_sink(const BatchRunner& runner, const PreparedTask& prepared,
                               const ResolvedTaskOutput& resolved) -> std::expected<TaskOutputSink, std::string> {
-    // Line-encodable formats (PNG/JPEG) stream when output stays at native
-    // model scale and 8-bit fast path is active: the final output path is
-    // resolved and the backup taken BEFORE inference, the StreamingImageEncoder
-    // opens on it, and finalized bands go straight from the tile pipeline into
-    // the encoder — no whole-frame output buffer is allocated. When
-    // post-upscale resizing or 16-bit processing is active, inference writes
-    // to a whole-frame buffer before encoding.
+    // Line-encodable formats (PNG/JPEG/TIFF/BMP) stream when output stays at
+    // native model scale and 8-bit fast path is active: the final output path
+    // is resolved and the backup taken BEFORE inference, the
+    // StreamingImageEncoder opens on it, and finalized bands go straight from
+    // the tile pipeline into the encoder — no whole-frame output buffer is
+    // allocated. When post-upscale resizing or 16-bit processing is active,
+    // inference writes to a whole-frame buffer before encoding.
     TaskOutputSink sink;
     const bool suppress_stream_for_warning =
         runner.config.encoder.bit_depth == BitDepth::Bit16 && !format_supports_16bit(resolved.resolved_out_format);
     if (!resolved.resolved_size.needs_resize && !resolved.use_u16_pipeline && !suppress_stream_for_warning) {
-        if (resolved.resolved_out_format == "png" || resolved.resolved_out_format == "jpg" ||
-            resolved.resolved_out_format == "jpeg") {
+        if (StreamingImageEncoder::supports_format(resolved.resolved_out_format)) {
             // Backup BEFORE the encoder opens: with overwrite_original the
             // final path IS the input path and the encoder writes it directly,
             // so the original must already be safe when the first band lands.

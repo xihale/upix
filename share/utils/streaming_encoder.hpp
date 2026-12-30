@@ -1,17 +1,21 @@
 // Streaming row-band encoders for the line-encodable output formats.
 //
-// PNG (libpng) and JPEG (libjpeg) compress row by row, so the upscale
-// pipeline can hand them each finalized band directly: with the
-// TileProcessor row-band sink set, no whole-frame output buffer ever exists
-// (a 192MP x4 job saves the ~576 MB frame buffer that used to dominate host
-// RSS). WebP/AVIF need a whole-frame plane and keep the old
-// encode-from-Image path.
+// PNG (StripedPngWriter), JPEG (libjpeg), TIFF (libtiff file callbacks), and
+// BMP (seek-based bottom-up writer) stream finalized bands directly to a
+// staged file, so with the TileProcessor row-band sink set no whole-frame
+// output buffer ever exists (a 192MP x4 job saves the ~576 MB frame buffer
+// that used to dominate host RSS). WebP/AVIF need a whole-frame plane and
+// keep the old encode-from-Image path.
 //
 // The wire format mirrors the whole-frame writers exactly:
 //   PNG  — same zlib level derivation, fixed AVG filter, XMP iTXt and
 //          staging+rename semantics as save_png_streaming, so a streaming
 //          run is byte-identical to the whole-frame libpng writer;
-//   JPEG — same quality/subsampling/XMP APP1 setup as save_jpeg_to_memory.
+//   JPEG — same quality/subsampling/XMP APP1 setup as save_jpeg_to_memory;
+//   TIFF — same LZW + horizontal predictor + ICC/EXIF/XMP tags as
+//          save_tiff_to_memory (8-bit and 16-bit, 1–4 channels);
+//   BMP  — same bottom-up 24-bit BITMAPINFOHEADER / 32-bit BITMAPV4HEADER
+//          layout with 4-byte row padding and no trailing XMP bytes.
 //
 // Feeding contract (RowBandSink in core/tile_types.hpp): bands must arrive
 // in order and cover [0, height) exactly once. Violations, encoder errors
@@ -24,6 +28,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <expected>
 
 #include "utils/encoder_options.hpp"
@@ -33,6 +38,10 @@ namespace upix {
 
 class StreamingImageEncoder {
 public:
+    // Returns true when `format` has a streaming backend in this build
+    // (PNG, JPEG, BMP, and TIFF when UPIX_WITH_TIFF is enabled).
+    static auto supports_format(std::string_view format) noexcept -> bool;
+
     // Opens the staged temp file next to `path` (same-directory rename on
     // finish, like Image::save). Returns null for formats/channel counts it
     // does not support (or when the staged file cannot be opened) — callers
