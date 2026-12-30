@@ -517,20 +517,6 @@ inline float progressSpring(ImGuiID id, float fraction01, float width) {
     return motion::springTo(id, target, motion::layoutSpring(), target);
 }
 
-// Continuous "working" arc — not an entrance. `turnsPerSec` ~ 0.8.
-// Note: calls motion::markMotionActive() on every rendered frame when
-// !motion::reduceMotion(), which keeps the event loop polling continuously
-// instead of sleeping. Avoid using alongside long-running progress bars.
-inline void busyArc(ImDrawList* dl, ImVec2 center, float radius, ImU32 col, float stroke = dp(1.8f)) {
-    if (!dl) return;
-    const bool animating = ImGui::GetCurrentContext() && !motion::reduceMotion();
-    const float a0 = animating ? static_cast<float>(ImGui::GetTime()) * 5.0f : 0.0f;
-    if (animating) motion::markMotionActive();
-    dl->PathClear();
-    dl->PathArcTo(center, radius, a0, a0 + 1.9f, 18);
-    dl->PathStroke(col, 0, stroke);
-}
-
 // Localize canonical scene strings ("动漫", "照片", "修复", "视频", "游戏", "通用"/"综合"/"").
 // Multi-tag strings such as "照片,修复" split into separate localized tags.
 struct SceneTagList {
