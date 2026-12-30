@@ -391,12 +391,14 @@ void applyWorkflowSettingsToSnapshot(Snapshot& snap, const WorkflowSettings& raw
             snap.job.message.clear();
             snap.job.diag_detail.clear();
         }
-        for (auto& inp : snap.inputs) {
-            if (inp.status_kind == 3) {
+        for (std::size_t i = 0; i < snap.inputs.size(); ++i) {
+            if (snap.inputs[i].status_kind == 3) {
+                InputItem& inp = detail::cowMutateInputItem(snap.inputs, i);
                 inp.status_kind = 0;
                 inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
                 inp.error_message.clear();
                 inp.error_detail.clear();
+                if (snap.failed_count > 0) --snap.failed_count;
             }
         }
     }
@@ -442,7 +444,8 @@ void AppState::updatePresetDirtyLocked() {
 }
 
 void AppState::loadPrefs() {
-    snap_.presets = detail::builtinWorkflowPresets();
+    std::vector<WorkflowPreset> presets = detail::builtinWorkflowPresets();
+    detail::cowAssign(snap_.presets, presets);
     snap_.active_preset_id.clear();
     snap_.preset_modified = false;
 
@@ -495,8 +498,8 @@ void AppState::loadPrefs() {
             const std::string trimmedId = trimWhitespace(rawId);
             if (trimmedName.empty() || trimmedName.size() > kMaxPresetNameBytes) continue;
             if (trimmedId.empty() || isBuiltinPresetId(trimmedId)) continue;
-            if (hasPresetIdCollision(snap_.presets, trimmedId)) continue;
-            if (hasPresetNameCollision(snap_.presets, trimmedName)) continue;
+            if (hasPresetIdCollision(presets, trimmedId)) continue;
+            if (hasPresetNameCollision(presets, trimmedName)) continue;
 
             WorkflowSettings presetSettings;
             if (yyjson_val* settingsObj = yyjson_obj_get(item, "settings");
@@ -505,7 +508,7 @@ void AppState::loadPrefs() {
             } else {
                 upix::detail::read_json_object_lenient(item, presetSettings);
             }
-            snap_.presets.push_back(WorkflowPreset{
+            presets.push_back(WorkflowPreset{
                 .id = trimmedId,
                 .name = trimmedName,
                 .builtin = false,
@@ -521,25 +524,27 @@ void AppState::loadPrefs() {
         ? data.machine.gpu_id
         : -1;
     snap_.auto_multi_gpu = data.machine.auto_multi_gpu;
-    snap_.gpu_ids.clear();
+    std::vector<int> cleanGpuIds;
     for (int id : data.machine.gpu_ids) {
         if (id >= 0 && id <= upix::kGpuIdMax &&
-            std::find(snap_.gpu_ids.begin(), snap_.gpu_ids.end(), id) == snap_.gpu_ids.end()) {
-            snap_.gpu_ids.push_back(id);
+            std::find(cleanGpuIds.begin(), cleanGpuIds.end(), id) == cleanGpuIds.end()) {
+            cleanGpuIds.push_back(id);
         }
     }
     if (snap_.auto_multi_gpu) {
         snap_.gpu_id = -1;
-        snap_.gpu_ids.clear();
-    } else if (!snap_.gpu_ids.empty()) {
+        cleanGpuIds.clear();
+    } else if (!cleanGpuIds.empty()) {
         snap_.gpu_id = -1;
     }
+    detail::cowAssign(snap_.gpu_ids, std::move(cleanGpuIds));
     snap_.tile_size = data.machine.tile_size;
     snap_.dark_mode = data.machine.dark_mode;
     snap_.reduce_motion = data.machine.reduce_motion;
     snap_.language = upix::i18n::lang_pref_id(upix::i18n::parse_lang_pref(data.machine.language));
     upix::i18n::set_preference(snap_.language);
-    refreshBuiltinPresetNames(snap_.presets);
+    refreshBuiltinPresetNames(presets);
+    detail::cowAssign(snap_.presets, std::move(presets));
     if (auto parsed = upix::parse_model_source(data.machine.model_source)) {
         snap_.model_source = std::string(upix::model_source_id(*parsed));
     }
@@ -548,7 +553,7 @@ void AppState::loadPrefs() {
     }
     snap_.daemon.idle_secs = std::max(0, data.machine.daemon_idle_secs);
 
-    if (!data.active_preset_id.empty() && hasPresetIdCollision(snap_.presets, data.active_preset_id)) {
+    if (!data.active_preset_id.empty() && hasPresetIdCollision(snap_.presets.vec(), data.active_preset_id)) {
         snap_.active_preset_id = data.active_preset_id;
     }
     updatePresetDirtyLocked();
@@ -562,7 +567,7 @@ void AppState::scheduleSavePrefs() {
     data->machine.gpu = snap_.gpu;
     data->machine.gpu_id = snap_.gpu_id;
     data->machine.auto_multi_gpu = snap_.auto_multi_gpu;
-    data->machine.gpu_ids = snap_.gpu_ids;
+    data->machine.gpu_ids = snap_.gpu_ids.vec();
     data->machine.tile_size = snap_.tile_size;
     data->machine.dark_mode = snap_.dark_mode;
     data->machine.reduce_motion = snap_.reduce_motion;
@@ -690,7 +695,9 @@ bool AppState::saveActivePreset() {
         [&](const WorkflowPreset& p) { return p.id == snap_.active_preset_id; });
     if (it == snap_.presets.end() || it->builtin) return false;
 
-    it->settings = detail::sanitizeWorkflowSettings(detail::extractWorkflowSettings(snap_));
+    const std::size_t idx = static_cast<std::size_t>(it - snap_.presets.begin());
+    detail::cowMutate(snap_.presets)[idx].settings =
+        detail::sanitizeWorkflowSettings(detail::extractWorkflowSettings(snap_));
     snap_.preset_modified = false;
     scheduleSavePrefs();
     publishLocked();
@@ -709,18 +716,19 @@ bool AppState::savePresetAs(const std::string& rawName, std::string* errorOut) {
         if (errorOut) *errorOut = upix::i18n::tr(upix::i18n::Key::InspectorPresetErrTooLong);
         return false;
     }
-    if (hasPresetNameCollision(snap_.presets, trimmed)) {
+    if (hasPresetNameCollision(snap_.presets.vec(), trimmed)) {
         if (errorOut) *errorOut = upix::i18n::tr(upix::i18n::Key::InspectorPresetErrDuplicate);
         return false;
     }
 
-    const std::string id = generateCustomPresetId(trimmed, snap_.presets);
-    snap_.presets.push_back(WorkflowPreset{
-        .id = id,
-        .name = trimmed,
-        .builtin = false,
-        .settings = detail::sanitizeWorkflowSettings(detail::extractWorkflowSettings(snap_)),
-    });
+    const std::string id = generateCustomPresetId(trimmed, snap_.presets.vec());
+    detail::cowMutate(snap_.presets)
+        .push_back(WorkflowPreset{
+            .id = id,
+            .name = trimmed,
+            .builtin = false,
+            .settings = detail::sanitizeWorkflowSettings(detail::extractWorkflowSettings(snap_)),
+        });
     snap_.active_preset_id = id;
     snap_.preset_modified = false;
     scheduleSavePrefs();
@@ -745,13 +753,14 @@ bool AppState::renamePreset(const std::string& presetId, const std::string& rawN
         if (errorOut) *errorOut = upix::i18n::tr(upix::i18n::Key::InspectorPresetErrTooLong);
         return false;
     }
-    if (hasPresetNameCollisionExcluding(snap_.presets, trimmed, it->id)) {
+    if (hasPresetNameCollisionExcluding(snap_.presets.vec(), trimmed, it->id)) {
         if (errorOut) *errorOut = upix::i18n::tr(upix::i18n::Key::InspectorPresetErrDuplicate);
         return false;
     }
     if (it->name == trimmed) return true;
 
-    it->name = trimmed;
+    const std::size_t idx = static_cast<std::size_t>(it - snap_.presets.begin());
+    detail::cowMutate(snap_.presets)[idx].name = trimmed;
     scheduleSavePrefs();
     publishLocked();
     return true;
@@ -782,8 +791,10 @@ bool AppState::deletePreset(const std::string& presetId) {
         [&](const WorkflowPreset& p) { return p.id == presetId; });
     if (it == snap_.presets.end() || it->builtin) return false;
 
+    const std::size_t idx = static_cast<std::size_t>(it - snap_.presets.begin());
     const bool wasActive = (snap_.active_preset_id == it->id);
-    snap_.presets.erase(it);
+    auto& presets = detail::cowMutate(snap_.presets);
+    presets.erase(presets.begin() + static_cast<std::ptrdiff_t>(idx));
     if (wasActive) {
         snap_.active_preset_id.clear();
         snap_.preset_modified = false;
@@ -805,14 +816,7 @@ void AppState::setModel(const std::string& m) {
             snap_.job.message.clear();
             snap_.job.diag_detail.clear();
         }
-        for (auto& inp : snap_.inputs) {
-            if (inp.status_kind == 3) {
-                inp.status_kind = 0;
-                inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
-                inp.error_message.clear();
-                inp.error_detail.clear();
-            }
-        }
+        resetFailedInputsLocked();
     }
     scheduleSavePrefs();
     publishLocked();
@@ -954,7 +958,7 @@ void AppState::setGpuId(int id) {
     std::lock_guard<std::mutex> lk(mtx_);
     snap_.gpu_id = (id >= -1 && id <= upix::kGpuIdMax) ? id : -1;
     snap_.auto_multi_gpu = false;
-    snap_.gpu_ids.clear();
+    detail::cowClear(snap_.gpu_ids);
     scheduleSavePrefs();
     publishLocked();
 }
@@ -964,7 +968,7 @@ void AppState::setAutoMultiGpu(bool enabled) {
     snap_.auto_multi_gpu = enabled;
     if (enabled) {
         snap_.gpu_id = -1;
-        snap_.gpu_ids.clear();
+        detail::cowClear(snap_.gpu_ids);
     }
     scheduleSavePrefs();
     publishLocked();
@@ -980,7 +984,7 @@ void AppState::setGpuIds(std::vector<int> ids) {
             clean.push_back(id);
         }
     }
-    snap_.gpu_ids = std::move(clean);
+    detail::cowAssign(snap_.gpu_ids, std::move(clean));
     snap_.auto_multi_gpu = false;
     if (!snap_.gpu_ids.empty()) {
         snap_.gpu_id = -1;
@@ -1079,7 +1083,7 @@ void AppState::setLanguage(const std::string& lang, bool persist) {
     const auto prevLoc = upix::i18n::current_locale();
     snap_.language = upix::i18n::lang_pref_id(upix::i18n::parse_lang_pref(lang));
     upix::i18n::set_preference(snap_.language);
-    refreshBuiltinPresetNames(snap_.presets);
+    refreshBuiltinPresetNames(detail::cowMutate(snap_.presets));
     const auto newLoc = upix::i18n::current_locale();
     if (!snap_.daemon.loading) {
         snap_.daemon.label = upix::i18n::tr(
@@ -1101,10 +1105,11 @@ void AppState::setLanguage(const std::string& lang, bool persist) {
             upix::i18n::Key::StatusDone,
             upix::i18n::Key::StatusMissingModel,
         };
-        for (auto& inp : snap_.inputs) {
+        for (std::size_t i = 0; i < snap_.inputs.size(); ++i) {
+            const std::string& curStatus = snap_.inputs[i].status_text;
             for (const auto k : statusKeys) {
-                if (inp.status_text == upix::i18n::tr_for(prevLoc, k)) {
-                    inp.status_text = upix::i18n::tr_for(newLoc, k);
+                if (curStatus == upix::i18n::tr_for(prevLoc, k)) {
+                    detail::cowMutateInputItem(snap_.inputs, i).status_text = upix::i18n::tr_for(newLoc, k);
                     break;
                 }
             }

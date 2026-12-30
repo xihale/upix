@@ -373,10 +373,10 @@ int main(int argc, char** argv) {
         app.setDarkMode(*themeOverride, false);
     }
     {
-        auto initSnap = app.snapshot();
-        upix::i18n::set_preference(initSnap.language);
-        upix::ui::geist::mode() = initSnap.dark_mode ? upix::ui::geist::Mode::Dark : upix::ui::geist::Mode::Light;
-        upix::ui::motion::reduceMotion() = initSnap.reduce_motion;
+        const auto initSnap = app.snapshotPtr();
+        upix::i18n::set_preference(initSnap->language);
+        upix::ui::geist::mode() = initSnap->dark_mode ? upix::ui::geist::Mode::Dark : upix::ui::geist::Mode::Light;
+        upix::ui::motion::reduceMotion() = initSnap->reduce_motion;
     }
 
     if (auditMotion) {
@@ -585,19 +585,19 @@ int main(int argc, char** argv) {
                     } else if (ctrl && !alt &&
                                (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER) &&
                                ui.activeTab == 0 && !modalOpen && !io.WantTextInput) {
-                        auto cur = app.snapshot();
-                        const bool jobActive = (cur.job.phase == upix::gui::JobPhase::Running ||
-                                                cur.job.phase == upix::gui::JobPhase::Cancelling);
-                        if (!cur.inputs.empty() && !jobActive) {
+                        const auto cur = app.snapshotPtr();
+                        const bool jobActive = (cur->job.phase == upix::gui::JobPhase::Running ||
+                                                cur->job.phase == upix::gui::JobPhase::Cancelling);
+                        if (!cur->inputs.empty() && !jobActive) {
                             app.startJob();
                         }
                     } else if (noMods &&
                                (event.key.key == SDLK_LEFTBRACKET || event.key.key == SDLK_RIGHTBRACKET) &&
                                ui.activeTab == 0 && !modalOpen && !io.WantTextInput && !ImGui::IsAnyItemActive()) {
-                        auto cur = app.snapshot();
-                        const int nInputs = static_cast<int>(cur.inputs.size());
+                        const auto cur = app.snapshotPtr();
+                        const int nInputs = static_cast<int>(cur->inputs.size());
                         if (nInputs > 1) {
-                            const int curIdx = std::clamp(cur.active_input, 0, nInputs - 1);
+                            const int curIdx = std::clamp(cur->active_input, 0, nInputs - 1);
                             const int delta = (event.key.key == SDLK_LEFTBRACKET) ? -1 : 1;
                             const int nextIdx = std::clamp(curIdx + delta, 0, nInputs - 1);
                             if (nextIdx != curIdx) {
@@ -608,15 +608,14 @@ int main(int argc, char** argv) {
                     } else if (ctrl && event.key.key == SDLK_O && !io.WantTextInput && ui.activeTab == 0) {
                         ui.requestOpenFiles = true;
                     } else if (ctrl && event.key.key == SDLK_C && !io.WantTextInput && ui.activeTab == 0) {
-                        const auto cur = app.snapshot();
+                        const auto cur = app.snapshotPtr();
                         std::string outPath;
-                        if (cur.active_input >= 0 &&
-                            static_cast<size_t>(cur.active_input) < cur.inputs.size()) {
-                            const auto& activeItem = cur.inputs[static_cast<size_t>(cur.active_input)];
+                        if (cur->active_input >= 0 && static_cast<size_t>(cur->active_input) < cur->inputs.size()) {
+                            const auto& activeItem = cur->inputs[static_cast<size_t>(cur->active_input)];
                             if (!activeItem.is_dir) {
                                 outPath = activeItem.output_path;
-                            } else if (!cur.job.outputs.empty()) {
-                                outPath = cur.job.outputs.back();
+                            } else if (!cur->job.outputs.empty()) {
+                                outPath = cur->job.outputs.back();
                             }
                         }
                         if (!outPath.empty()) {
@@ -639,16 +638,16 @@ int main(int argc, char** argv) {
                                           upix::gui::NoticeSeverity::Warning);
                         }
                     } else if (event.key.key == SDLK_ESCAPE) {
-                        auto cur = app.snapshot();
-                        if (!cur.host.pending_device.empty()) {
+                        const auto cur = app.snapshotPtr();
+                        if (!cur->host.pending_device.empty()) {
                             app.hostDecide(false);
                         } else if (ui.showModelPicker) {
                             ui.showModelPicker = false;
                         } else if (ui.showIpPicker) {
                             ui.showIpPicker = false;
-                        } else if (cur.job.phase == upix::gui::JobPhase::Running) {
+                        } else if (cur->job.phase == upix::gui::JobPhase::Running) {
                             app.cancelJob();
-                        } else if (ui.noticeToastVisible && !cur.notice.empty()) {
+                        } else if (ui.noticeToastVisible && !cur->notice.empty()) {
                             app.clearNotice();
                             ui.noticeToastVisible = false;
                             ui.noticeToastHovered = false;

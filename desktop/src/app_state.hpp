@@ -20,23 +20,189 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace upix::gui {
 
+template <typename T> class SharedSlice;
+class InputSlice;
+struct InputItem;
+
 namespace detail {
 struct PrefsData;
+
+template <typename T> std::vector<T>& cowMutate(SharedSlice<T>& slice);
+template <typename T> void cowAssign(SharedSlice<T>& slice, std::vector<T> value);
+template <typename T> void cowClear(SharedSlice<T>& slice);
+
+std::vector<std::shared_ptr<const InputItem>>& cowMutateInputsVec(InputSlice& slice);
+InputItem& cowMutateInputItem(InputSlice& slice, std::size_t idx);
+void cowAssignInputs(InputSlice& slice, std::vector<InputItem> items);
+void cowClearInputs(InputSlice& slice);
 } // namespace detail
+
+// Immutable copy-on-write shared slice backed by std::shared_ptr<const std::vector<T>>.
+// Copying a Snapshot bumps refcounts in O(1) without cloning underlying vectors or strings.
+template <typename T> class SharedSlice {
+public:
+    using value_type = T;
+    using vec_type = std::vector<T>;
+    using ptr_type = std::shared_ptr<const vec_type>;
+
+    SharedSlice() : ptr_(emptyPtr()) {}
+    explicit SharedSlice(ptr_type ptr) : ptr_(ptr ? std::move(ptr) : emptyPtr()) {}
+
+    SharedSlice(const SharedSlice&) = default;
+    SharedSlice& operator=(const SharedSlice&) = default;
+    SharedSlice(SharedSlice&&) noexcept = default;
+    SharedSlice& operator=(SharedSlice&&) noexcept = default;
+
+    const vec_type& vec() const noexcept { return *ptr_; }
+    const ptr_type& shared() const noexcept { return ptr_; }
+    bool empty() const noexcept { return ptr_->empty(); }
+    std::size_t size() const noexcept { return ptr_->size(); }
+    const T& operator[](std::size_t i) const noexcept { return (*ptr_)[i]; }
+    const T& front() const noexcept { return ptr_->front(); }
+    const T& back() const noexcept { return ptr_->back(); }
+    typename vec_type::const_iterator begin() const noexcept { return ptr_->begin(); }
+    typename vec_type::const_iterator end() const noexcept { return ptr_->end(); }
+    typename vec_type::const_iterator cbegin() const noexcept { return ptr_->cbegin(); }
+    typename vec_type::const_iterator cend() const noexcept { return ptr_->cend(); }
+    const T* data() const noexcept { return ptr_->data(); }
+
+    bool operator==(const SharedSlice& other) const { return ptr_ == other.ptr_ || *ptr_ == *other.ptr_; }
+    bool operator==(const vec_type& other) const { return *ptr_ == other; }
+
+private:
+    template <typename U> friend std::vector<U>& detail::cowMutate(SharedSlice<U>& slice);
+    template <typename U> friend void detail::cowAssign(SharedSlice<U>& slice, std::vector<U> value);
+    template <typename U> friend void detail::cowClear(SharedSlice<U>& slice);
+
+    static const ptr_type& emptyPtr() {
+        static const ptr_type kEmpty = std::make_shared<const vec_type>();
+        return kEmpty;
+    }
+
+    ptr_type ptr_;
+};
+
+struct InputItem;
+
+// Immutable copy-on-write slice of InputItems where each element is individually
+// shared via std::shared_ptr<const InputItem>, so per-item status mutations only
+// clone the modified InputItem instead of copying strings for untouched items.
+class InputSlice {
+public:
+    using item_ptr = std::shared_ptr<const InputItem>;
+    using vec_type = std::vector<item_ptr>;
+    using ptr_type = std::shared_ptr<const vec_type>;
+
+    class const_iterator {
+    public:
+        using iterator_category = std::random_access_iterator_tag;
+        using value_type = InputItem;
+        using difference_type = std::ptrdiff_t;
+        using pointer = const InputItem*;
+        using reference = const InputItem&;
+
+        const_iterator() = default;
+        explicit const_iterator(vec_type::const_iterator it) : it_(it) {}
+
+        reference operator*() const noexcept { return **it_; }
+        pointer operator->() const noexcept { return it_->get(); }
+        reference operator[](difference_type n) const noexcept { return *(*(it_ + n)); }
+
+        const_iterator& operator++() noexcept {
+            ++it_;
+            return *this;
+        }
+        const_iterator operator++(int) noexcept {
+            auto tmp = *this;
+            ++it_;
+            return tmp;
+        }
+        const_iterator& operator--() noexcept {
+            --it_;
+            return *this;
+        }
+        const_iterator operator--(int) noexcept {
+            auto tmp = *this;
+            --it_;
+            return tmp;
+        }
+        const_iterator& operator+=(difference_type n) noexcept {
+            it_ += n;
+            return *this;
+        }
+        const_iterator& operator-=(difference_type n) noexcept {
+            it_ -= n;
+            return *this;
+        }
+
+        friend const_iterator operator+(const_iterator a, difference_type n) noexcept {
+            return const_iterator(a.it_ + n);
+        }
+        friend const_iterator operator+(difference_type n, const_iterator a) noexcept {
+            return const_iterator(a.it_ + n);
+        }
+        friend const_iterator operator-(const_iterator a, difference_type n) noexcept {
+            return const_iterator(a.it_ - n);
+        }
+        friend difference_type operator-(const_iterator a, const_iterator b) noexcept { return a.it_ - b.it_; }
+
+        bool operator==(const const_iterator& o) const noexcept { return it_ == o.it_; }
+        auto operator<=>(const const_iterator& o) const noexcept { return it_ <=> o.it_; }
+
+    private:
+        vec_type::const_iterator it_{};
+    };
+
+    InputSlice() : ptr_(emptyPtr()) {}
+    explicit InputSlice(ptr_type ptr) : ptr_(ptr ? std::move(ptr) : emptyPtr()) {}
+
+    InputSlice(const InputSlice&) = default;
+    InputSlice& operator=(const InputSlice&) = default;
+    InputSlice(InputSlice&&) noexcept = default;
+    InputSlice& operator=(InputSlice&&) noexcept = default;
+
+    const ptr_type& shared() const noexcept { return ptr_; }
+    const item_ptr& itemPtr(std::size_t i) const noexcept { return (*ptr_)[i]; }
+    bool empty() const noexcept { return ptr_->empty(); }
+    std::size_t size() const noexcept { return ptr_->size(); }
+    const InputItem& operator[](std::size_t i) const noexcept { return *(*ptr_)[i]; }
+    const InputItem& front() const noexcept { return *ptr_->front(); }
+    const InputItem& back() const noexcept { return *ptr_->back(); }
+    const_iterator begin() const noexcept { return const_iterator(ptr_->begin()); }
+    const_iterator end() const noexcept { return const_iterator(ptr_->end()); }
+    const_iterator cbegin() const noexcept { return const_iterator(ptr_->cbegin()); }
+    const_iterator cend() const noexcept { return const_iterator(ptr_->cend()); }
+
+private:
+    friend std::vector<item_ptr>& detail::cowMutateInputsVec(InputSlice& slice);
+    friend InputItem& detail::cowMutateInputItem(InputSlice& slice, std::size_t idx);
+    friend void detail::cowAssignInputs(InputSlice& slice, std::vector<InputItem> items);
+    friend void detail::cowClearInputs(InputSlice& slice);
+
+    static const ptr_type& emptyPtr() {
+        static const ptr_type kEmpty = std::make_shared<const vec_type>();
+        return kEmpty;
+    }
+
+    ptr_type ptr_;
+};
 
 struct InputItem {
     std::uint64_t id = 0;
@@ -92,7 +258,8 @@ struct JobState {
     int eta_sec = 0;
     double elapsed_sec = 0.0;
     std::string current_file;
-    std::vector<std::string> outputs;
+    SharedSlice<std::string> outputs;
+    std::uint64_t outputs_seq = 0;
     int in_w = 0, in_h = 0;
     int out_w = 0, out_h = 0;
     std::string out_size_str;
@@ -109,15 +276,15 @@ struct HostState {
     bool running = false;
     std::string qr_payload;
     std::string fingerprint;
-    std::vector<std::string> ips;
+    SharedSlice<std::string> ips;
     int selected_ip_idx = 0;
     int port = 9527;
     int task_percent = -1;
-    std::vector<std::string> logs;
+    SharedSlice<std::string> logs;
     std::uint64_t logs_seq = 0;
     std::string pending_device;
     std::string pending_fp;
-    std::vector<TrustedDeviceItem> trusted_devices;
+    SharedSlice<TrustedDeviceItem> trusted_devices;
 };
 
 struct DaemonState {
@@ -169,7 +336,7 @@ struct Snapshot {
     static constexpr const char* kDefaultModel = "Real-ESRGANv3-anime-x2";
 
     std::string version = "0.2.0";
-    std::vector<InputItem> inputs;
+    InputSlice inputs;
     int active_input = 0;
     std::string model = kDefaultModel;
     std::string format = ""; // "" (跟随), "png", "jpg", "webp", "gif", "avif", "tiff", "bmp"
@@ -195,8 +362,8 @@ struct Snapshot {
     bool gpu = true;
     int gpu_id = -1;                  // -1 = auto, >= 0 = explicit Vulkan GPU index
     bool auto_multi_gpu = false;      // true = automatic multi-GPU across eligible discrete GPUs
-    std::vector<int> gpu_ids;         // explicit multi-GPU device indices
-    std::vector<upix::DeviceCapability> gpu_devices;
+    SharedSlice<int> gpu_ids;         // explicit multi-GPU device indices
+    SharedSlice<upix::DeviceCapability> gpu_devices;
     int tile_size = 0;                // 0 = 自动, 512, 256, 128
     bool tta_mode = false;
     bool double_upscale = false;
@@ -205,17 +372,17 @@ struct Snapshot {
     bool reduce_motion = false;
     std::string language = "auto";    // "auto" | "zh-CN" | "en"
 
-    std::vector<WorkflowPreset> presets;
+    SharedSlice<WorkflowPreset> presets;
     std::string active_preset_id;
     bool preset_modified = false;
 
     std::string models_dir;
     std::string logs_dir;
     std::string model_source;         // "hf-mirror", "hf", "github"
-    std::vector<ModelItem> installed;
-    std::vector<ModelFamily> installed_groups;
-    std::vector<ModelItem> remote;
-    std::vector<ModelFamily> remote_groups;
+    SharedSlice<ModelItem> installed;
+    SharedSlice<ModelFamily> installed_groups;
+    SharedSlice<ModelItem> remote;
+    SharedSlice<ModelFamily> remote_groups;
     std::string remote_error;
     std::string models_status;
     std::string downloading;
@@ -370,13 +537,22 @@ private:
     void assignScanNotice(int skipped, bool emptyDir);
     void mergeScannedItems(std::vector<InputItem>& items, int skipped, bool emptyDir);
     void assignNotice(std::string msg, NoticeSeverity severity);
+    void resetJobState(bool preserveOutputs = false);
+    bool appendJobOutput(const std::string& path);
+    void setJobOutputs(std::vector<std::string> outputs);
+    void recomputeInputCountersLocked();
+    void resetFailedInputsLocked();
+    template <typename Fn> void mutateInputItem(std::size_t idx, Fn&& fn);
     void publishLocked();
     void notifyWakeup();
     std::string resolvePrefsPath() const;
 
     mutable std::mutex mtx_;
     Snapshot snap_;
+    std::size_t batch_root_count_ = 0;
     std::unordered_set<std::string> input_paths_;
+    std::unordered_set<std::string> job_outputs_set_;
+    std::uint64_t outputs_seq_ = 0;
     std::shared_ptr<const Snapshot> published_ = std::make_shared<const Snapshot>();
     std::vector<std::function<void()>> queue_;
     std::atomic<bool> dirty_{true};

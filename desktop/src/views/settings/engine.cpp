@@ -292,7 +292,7 @@ void drawEngineSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const E
         }
         keepNavFocusInView(fx.rect(s.gpu_multi_auto_sw), sc);
 
-        const std::vector<int>& activeIds = snap.auto_multi_gpu ? autoIds : snap.gpu_ids;
+        const std::vector<int>& activeIds = snap.auto_multi_gpu ? autoIds : snap.gpu_ids.vec();
         for (size_t i = 0; i < snap.gpu_devices.size() && i < s.gpu_item_rows.size(); ++i) {
             const auto& dev = snap.gpu_devices[i];
             const flex::Rect rowR = s.gpu_item_rows[i].rect();

@@ -2143,6 +2143,189 @@ int main() {
         }
     }
 
+    // 22. CoW snapshot slices, O(1) progress-only publishes, incremental counters, and outputs_seq
+    {
+        static_assert(sizeof(upix::gui::Snapshot) < 65536, "Snapshot must remain compact");
+        static_assert(sizeof(upix::gui::JobState) < 1024, "JobState must remain compact");
+        static_assert(sizeof(upix::gui::InputItem) < 512, "InputItem must remain compact");
+
+        auto checkCounterParity = [](const upix::gui::Snapshot& s) {
+            std::size_t expectedDone = 0;
+            std::size_t expectedFailed = 0;
+            bool expectedBatchRoot = false;
+            for (const auto& item : s.inputs) {
+                if (item.status_kind == 2 && !item.skipped) ++expectedDone;
+                if (item.status_kind == 3) ++expectedFailed;
+                if (!item.batch_root.empty()) expectedBatchRoot = true;
+            }
+            CHECK(s.done_count == expectedDone);
+            CHECK(s.failed_count == expectedFailed);
+            CHECK(s.has_batch_root == expectedBatchRoot);
+        };
+
+        // 22a. 1,000 queued inputs + 1,000 non-input publishes share identical slice pointers in O(1)
+        {
+            const fs::path benchDir = tmpRoot / "cow_bench_inputs";
+            fs::create_directories(benchDir, ec);
+            std::vector<std::string> benchPaths;
+            benchPaths.reserve(1000);
+            for (int i = 0; i < 1000; ++i) {
+                const fs::path p = benchDir / ("img_" + std::to_string(i) + ".png");
+                writeDummyFile(p, "png");
+                benchPaths.push_back(p.string());
+            }
+
+            const fs::path benchPrefs = tmpRoot / "cow_bench_prefs.json";
+            upix::gui::AppState app(benchPrefs.string());
+            app.addPaths(benchPaths);
+
+            const auto before = app.snapshotPtr();
+            CHECK(before != nullptr);
+            CHECK(before->inputs.size() == 1000);
+            checkCounterParity(*before);
+
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 1000; ++i) {
+                app.setActiveInput(i % 1000);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+
+            const auto after = app.snapshotPtr();
+            CHECK(after != nullptr);
+            CHECK(after.get() != before.get());
+            CHECK(app.snapshotPtr().get() == after.get());
+            CHECK(before->inputs.shared().get() == after->inputs.shared().get());
+            CHECK(before->installed.shared().get() == after->installed.shared().get());
+            CHECK(before->remote.shared().get() == after->remote.shared().get());
+            CHECK(before->presets.shared().get() == after->presets.shared().get());
+            CHECK(before->host.logs.shared().get() == after->host.logs.shared().get());
+            CHECK(before->job.outputs.shared().get() == after->job.outputs.shared().get());
+            CHECK(elapsedMs < 500);
+            std::println("cow_publish_benchmark: 1000 publishes x 1000 inputs in {} ms", elapsedMs);
+        }
+
+        // 22b. CoW single-item mutation isolation & monotonic outputs_seq across retry/completion
+        {
+            setEnvVar("UPIX_FAKE", "1");
+            const fs::path cowPrefs = tmpRoot / "cow_isolation_prefs.json";
+            upix::gui::AppState app(cowPrefs.string());
+            app.applyFixture("partial-failure");
+
+            const auto before = app.snapshotPtr();
+            CHECK(before->inputs.size() == 5);
+            CHECK(before->done_count == 3);
+            CHECK(before->failed_count == 2);
+            CHECK(before->job.outputs.size() == 3);
+            const std::uint64_t seqBefore = before->job.outputs_seq;
+            CHECK(seqBefore > 0);
+            checkCounterParity(*before);
+
+            app.retryItem(before->inputs[2].id);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (app.snapshotPtr()->job.phase == upix::gui::JobPhase::Running) {
+                app.pollEvents();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                CHECK(std::chrono::steady_clock::now() < deadline);
+            }
+            app.pollEvents();
+
+            const auto after = app.snapshotPtr();
+            // Prior snapshot remains completely immutable
+            CHECK(before->inputs[2].status_kind == 3);
+            CHECK(before->done_count == 3);
+            CHECK(before->failed_count == 2);
+            // Modified item was cloned; untouched items share exact pointers
+            CHECK(after->inputs.itemPtr(2).get() != before->inputs.itemPtr(2).get());
+            CHECK(after->inputs.itemPtr(0).get() == before->inputs.itemPtr(0).get());
+            CHECK(after->inputs.itemPtr(1).get() == before->inputs.itemPtr(1).get());
+            CHECK(after->inputs.itemPtr(3).get() == before->inputs.itemPtr(3).get());
+            CHECK(after->inputs.itemPtr(4).get() == before->inputs.itemPtr(4).get());
+            // Failed retry did not add any new output, so outputs_seq is unchanged
+            CHECK(after->job.outputs_seq == seqBefore);
+            checkCounterParity(*after);
+
+            // Clearing non-empty outputs bumps outputs_seq monotonically
+            app.clearInputs();
+            const auto cleared = app.snapshotPtr();
+            CHECK(cleared->inputs.empty());
+            CHECK(cleared->job.outputs.empty());
+            CHECK(cleared->job.outputs_seq > seqBefore);
+            checkCounterParity(*cleared);
+
+            // No-op clear when outputs are already empty does not spuriously bump outputs_seq
+            const std::uint64_t seqAfterClear = cleared->job.outputs_seq;
+            app.clearInputs();
+            CHECK(app.snapshotPtr()->job.outputs_seq == seqAfterClear);
+            unsetEnvVar("UPIX_FAKE");
+        }
+
+        // 22c. Incremental counter parity across add (files + folders), remove, error reset, and clear
+        {
+            const fs::path parityPrefs = tmpRoot / "counter_parity_prefs.json";
+            upix::gui::AppState app(parityPrefs.string());
+            checkCounterParity(*app.snapshotPtr());
+
+            const fs::path folderA = tmpRoot / "parity_folder_a";
+            const fs::path folderB = tmpRoot / "parity_folder_b";
+            fs::create_directories(folderA, ec);
+            fs::create_directories(folderB, ec);
+            writeDummyFile(folderA / "a1.png", "png");
+            writeDummyFile(folderB / "b1.png", "png");
+            const fs::path singleFile = tmpRoot / "parity_single.png";
+            writeDummyFile(singleFile, "png");
+
+            app.addPaths({singleFile.string(), folderA.string(), folderB.string()});
+            {
+                const auto s = app.snapshotPtr();
+                CHECK(s->inputs.size() == 3);
+                CHECK(s->has_batch_root);
+                checkCounterParity(*s);
+            }
+
+            // Removing one of two batch folders keeps has_batch_root == true
+            app.removeInput(app.snapshotPtr()->inputs[1].path);
+            {
+                const auto s = app.snapshotPtr();
+                CHECK(s->inputs.size() == 2);
+                CHECK(s->has_batch_root);
+                checkCounterParity(*s);
+            }
+
+            // Removing the last batch folder flips has_batch_root -> false
+            app.removeInput(app.snapshotPtr()->inputs[1].path);
+            {
+                const auto s = app.snapshotPtr();
+                CHECK(s->inputs.size() == 1);
+                CHECK(!s->has_batch_root);
+                checkCounterParity(*s);
+            }
+
+            // Transitions through partial-failure, remove done, remove failed, setModel, dismissError, done, clear
+            app.applyFixture("partial-failure");
+            checkCounterParity(*app.snapshotPtr());
+            app.removeInput("shot_01.png");
+            checkCounterParity(*app.snapshotPtr());
+            app.removeInput("shot_03.png");
+            checkCounterParity(*app.snapshotPtr());
+            app.setModel("UltraSharp-x4");
+            CHECK(app.snapshotPtr()->failed_count == 1);
+            checkCounterParity(*app.snapshotPtr());
+
+            app.dismissError();
+            CHECK(app.snapshotPtr()->failed_count == 0);
+            checkCounterParity(*app.snapshotPtr());
+
+            const std::uint64_t seqBeforeDone = app.snapshotPtr()->job.outputs_seq;
+            app.applyFixture("done");
+            CHECK(app.snapshotPtr()->job.outputs_seq > seqBeforeDone);
+            checkCounterParity(*app.snapshotPtr());
+
+            app.clearInputs();
+            checkCounterParity(*app.snapshotPtr());
+        }
+    }
+
     fs::remove_all(tmpRoot, ec);
     std::println("test_app_state_jobs: PASS");
     return 0;

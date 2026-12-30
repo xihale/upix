@@ -788,7 +788,7 @@ bool ensureStageTextures(UiViewState& ui, const upix::gui::Snapshot& snap, bool 
         int active = std::clamp(snap.active_input, 0, static_cast<int>(snap.inputs.size()) - 1);
         activeOutputPath = snap.inputs[static_cast<size_t>(active)].output_path;
     }
-    ui.outputExistsCache.syncOutputs(snap.job.outputs, activeOutputPath);
+    ui.outputExistsCache.syncOutputs(snap.job.outputs.vec(), activeOutputPath);
     if (!snap.inputs.empty()) {
         int active = std::clamp(snap.active_input, 0, static_cast<int>(snap.inputs.size()) - 1);
         const auto& inp = snap.inputs[static_cast<size_t>(active)];
