@@ -70,220 +70,6 @@ static auto publish_float_band_copies(std::vector<FloatBandFlushCopy>& copies) -
     return {};
 }
 
-// Reusable ordered host publisher pooled per NCNNEngineImpl: offloads
-// direct-staging float band copies and progress_callback off the Vulkan
-// recording thread while preserving strict chunk order, synchronizing at the
-// end of every process_tiles_gpu call without respawning the worker thread.
-class FloatPooledHostPublisher {
-public:
-    FloatPooledHostPublisher() = default;
-    ~FloatPooledHostPublisher() { shutdown(); }
-
-    FloatPooledHostPublisher(const FloatPooledHostPublisher&) = delete;
-    FloatPooledHostPublisher& operator=(const FloatPooledHostPublisher&) = delete;
-
-    void begin_call(std::function<void(const FloatPublishJob&)> progress_fn) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        progress_fn_ = std::move(progress_fn);
-        call_cancelled_ = false;
-        error_.reset();
-        uncaught_exc_ = nullptr;
-        has_error_.store(false, std::memory_order_release);
-    }
-
-    void enqueue(FloatPublishJob job) {
-        ensure_started();
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            queue_.push_back(std::move(job));
-        }
-        cv_.notify_one();
-    }
-
-    auto check_error() -> std::optional<EngineError> {
-        if (!has_error_.load(std::memory_order_acquire)) {
-            return std::nullopt;
-        }
-        std::lock_guard<std::mutex> lock(mutex_);
-        return error_;
-    }
-
-    // Reclaim completed staging VkMats on the producer thread so
-    // VkStagingAllocator::fastFree() never races with fastMalloc().
-    void reclaim_retired_staging() {
-        std::vector<ncnn::VkMat> to_release;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            to_release.swap(retired_staging_);
-        }
-    }
-
-    std::vector<ncnn::VkMat> take_retired_staging() {
-        std::vector<ncnn::VkMat> out;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            out.swap(retired_staging_);
-        }
-        return out;
-    }
-
-    auto finish_call() -> std::optional<EngineError> {
-        std::optional<EngineError> err;
-        std::exception_ptr exc;
-        std::vector<ncnn::VkMat> to_release;
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            done_cv_.wait(lock, [&] { return queue_.empty() && !worker_busy_; });
-            to_release.swap(retired_staging_);
-            progress_fn_ = {};
-            err = std::move(error_);
-            error_.reset();
-            exc = uncaught_exc_;
-            uncaught_exc_ = nullptr;
-            has_error_.store(false, std::memory_order_release);
-        }
-        to_release.clear();
-        if (err.has_value()) {
-            return err;
-        }
-        if (exc) {
-            std::rethrow_exception(exc);
-        }
-        return std::nullopt;
-    }
-
-    void cancel_call() {
-        std::deque<FloatPublishJob> cancelled_jobs;
-        std::vector<ncnn::VkMat> to_release;
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            call_cancelled_ = true;
-            cancelled_jobs.swap(queue_);
-            done_cv_.wait(lock, [&] { return queue_.empty() && !worker_busy_; });
-            to_release.swap(retired_staging_);
-            progress_fn_ = {};
-            error_.reset();
-            uncaught_exc_ = nullptr;
-            has_error_.store(false, std::memory_order_release);
-        }
-        cancelled_jobs.clear();
-        to_release.clear();
-    }
-
-    void detach_for_leak() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            call_cancelled_ = true;
-            shutdown_requested_ = true;
-            queue_.clear();
-            progress_fn_ = {};
-        }
-        cv_.notify_all();
-        if (worker_.joinable()) {
-            worker_.detach();
-        }
-    }
-
-    void shutdown() {
-        if (worker_.joinable()) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                call_cancelled_ = true;
-                shutdown_requested_ = true;
-                queue_.clear();
-            }
-            cv_.notify_all();
-            worker_.join();
-        }
-    }
-
-private:
-    void ensure_started() {
-        if (worker_.joinable()) {
-            return;
-        }
-        worker_ = std::jthread([this]() { run(); });
-    }
-
-    void run() {
-        while (true) {
-            FloatPublishJob job;
-            {
-                std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [&] { return shutdown_requested_ || !queue_.empty(); });
-                if (shutdown_requested_) {
-                    queue_.clear();
-                    done_cv_.notify_all();
-                    return;
-                }
-                if (queue_.empty()) {
-                    continue;
-                }
-                job = std::move(queue_.front());
-                queue_.pop_front();
-                worker_busy_ = true;
-            }
-            if (!has_error_.load(std::memory_order_acquire)) {
-                bool cancelled = false;
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    cancelled = call_cancelled_;
-                }
-                if (!cancelled) {
-                    if (!job.band_flush_copies.empty()) {
-                        if (auto published = publish_float_band_copies(job.band_flush_copies); !published.has_value()) {
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            if (!error_.has_value()) {
-                                error_ = published.error();
-                            }
-                            has_error_.store(true, std::memory_order_release);
-                        }
-                    }
-                    if (!has_error_.load(std::memory_order_acquire)) {
-                        try {
-                            if (progress_fn_) {
-                                progress_fn_(job);
-                            }
-                        } catch (...) {
-                            std::lock_guard<std::mutex> lock(mutex_);
-                            if (!uncaught_exc_) {
-                                uncaught_exc_ = std::current_exception();
-                            }
-                            has_error_.store(true, std::memory_order_release);
-                        }
-                    }
-                }
-            }
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                for (auto& copy : job.band_flush_copies) {
-                    if (!copy.staging.empty()) {
-                        retired_staging_.push_back(std::move(copy.staging));
-                    }
-                }
-                worker_busy_ = false;
-                if (queue_.empty()) {
-                    done_cv_.notify_all();
-                }
-            }
-        }
-    }
-
-    std::function<void(const FloatPublishJob&)> progress_fn_;
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    std::condition_variable done_cv_;
-    std::deque<FloatPublishJob> queue_;
-    std::vector<ncnn::VkMat> retired_staging_;
-    bool worker_busy_ = false;
-    bool call_cancelled_ = false;
-    bool shutdown_requested_ = false;
-    std::atomic<bool> has_error_{false};
-    std::optional<EngineError> error_;
-    std::exception_ptr uncaught_exc_;
-    std::jthread worker_;
-};
-
 struct FloatTileRuntimeState {
     // Command buffers are declared BEFORE watchdog_submitter so
     // ~WatchdogSubmitter() always joins its FIFO worker thread before any
@@ -291,7 +77,7 @@ struct FloatTileRuntimeState {
     std::unique_ptr<ncnn::VkCompute> init_cmd;
     std::array<std::unique_ptr<ncnn::VkCompute>, 2> chunk_cmds;
     WatchdogSubmitter watchdog_submitter;
-    FloatPooledHostPublisher host_publisher;
+    PooledHostPublisher<FloatPublishJob, publish_float_band_copies> host_publisher;
 
     explicit FloatTileRuntimeState(const ncnn::VulkanDevice* vkdev)
         : watchdog_submitter(1, acquire_vulkan_device_submit_mutex(vkdev)) {}
@@ -480,15 +266,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         }
     });
 
-    struct HostPublisherCallGuard {
-        detail::FloatTileRuntimeState*& runtime_ref;
-        bool finished = false;
-        ~HostPublisherCallGuard() {
-            if (!finished && runtime_ref != nullptr) {
-                runtime_ref->host_publisher.cancel_call();
-            }
-        }
-    } host_publisher_guard{runtime};
+    detail::HostPublisherCallGuard<detail::FloatTileRuntimeState> host_publisher_guard{runtime};
 
     auto leak_float_resources = [&](std::unique_ptr<ncnn::VkCompute> hung_cmd, std::vector<ncnn::VkMat> extra_mats) {
         struct StalledFloatContext {
@@ -550,56 +328,18 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
 
     size_t last_submitted_slot = 1;
     auto drain_pending_slots = [&]() -> std::optional<EngineError> {
-        if (runtime == nullptr) {
-            return std::nullopt;
-        }
-        if (init_pending) {
-            auto wait_res = runtime->watchdog_submitter.wait_inflight(init_future);
-            if (!wait_res.has_value()) {
-                leak_float_resources({}, {});
-                return wait_res.error();
-            }
-            init_pending = false;
-            float_upload_staging.clear();
-            if (runtime->init_cmd && runtime->init_cmd->reset() != 0) {
-                runtime->init_cmd.reset();
-            }
-        }
-        // Drain older submitted slot first so watchdog timeout applies per-slot.
-        for (size_t offset = 1; offset <= 2; ++offset) {
-            ChunkSlot& slot = chunk_slots[(last_submitted_slot + offset) & 1];
-            if (!slot.pending) {
-                continue;
-            }
-            auto wait_res = runtime->watchdog_submitter.wait_inflight(slot.pending_future);
-            if (!wait_res.has_value()) {
-                leak_float_resources({}, {});
-                return wait_res.error();
-            }
-            slot.pending = false;
-        }
-        return std::nullopt;
+        return detail::drain_pending_slots(runtime, init_pending, init_future, float_upload_staging, chunk_slots,
+                                           last_submitted_slot, leak_float_resources);
     };
 
     // Declared AFTER band_slots, in_gpu_full, float_upload_staging, chunk_slots,
     // progress, and host_publisher_guard so any unwinding exit drains every
     // pending GPU submit via bounded wait_inflight() (+ leak on timeout) before
     // host_publisher_guard cancels or any VkMat or allocator is destroyed.
-    struct PendingSlotsGuard {
-        decltype(drain_pending_slots)& drain;
-        ~PendingSlotsGuard() { (void)drain(); }
-    } pending_slots_guard{drain_pending_slots};
+    detail::PendingSlotsGuard pending_slots_guard{drain_pending_slots};
 
     auto fail_with_drain = [&](EngineError err) -> std::expected<void, EngineError> {
-        auto stall = drain_pending_slots();
-        if (runtime != nullptr) {
-            runtime->host_publisher.cancel_call();
-            host_publisher_guard.finished = true;
-        }
-        if (stall) {
-            return std::unexpected(*stall);
-        }
-        return std::unexpected(std::move(err));
+        return detail::fail_with_drain(runtime, host_publisher_guard, drain_pending_slots, std::move(err));
     };
 
     const detail::NetIoIndexes net_io = detail::resolve_net_io_indexes(*net_);
@@ -677,7 +417,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         const size_t band_elems =
             static_cast<size_t>(rows) * static_cast<size_t>(out_width) * static_cast<size_t>(channels);
 
-        // Reclaim any staging buffers already copied by FloatPooledHostPublisher
+        // Reclaim any staging buffers already copied by PooledHostPublisher
         // so VkStagingAllocator can reuse them on the producer thread.
         runtime->host_publisher.reclaim_retired_staging();
 
@@ -773,84 +513,24 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
             cs.keepalive.reserve(submit_budget);
         }
 
-        auto acquire_slot_in_chw = [&](ChunkSlot& cs, ncnn::VkAllocator* slot_blob, int w, int h,
-                                       int c) -> std::expected<ncnn::VkMat, EngineError> {
-            for (size_t i = 0; i < cs.in_chw_pool.size(); ++i) {
-                ncnn::VkMat& cand = cs.in_chw_pool[i];
-                if (cand.w == w && cand.h == h && cand.c == c && cand.elemsize == in_elemsize && cand.elempack == 1) {
-                    ncnn::VkMat reused = std::move(cand);
-                    if (i + 1 < cs.in_chw_pool.size()) {
-                        cand = std::move(cs.in_chw_pool.back());
-                    }
-                    cs.in_chw_pool.pop_back();
-                    return reused;
-                }
-            }
-            ncnn::VkMat fresh;
-            fresh.create(w, h, c, in_elemsize, 1, slot_blob);
-            if (auto oom = detail::check_vkmat_allocated(fresh, "tile net input")) {
-                return std::unexpected(*oom);
-            }
-            return fresh;
-        };
-
+        const size_t pool_cap = submit_budget * (config.tta_mode ? size_t{2} : size_t{1});
         auto flush_chunk_slot = [&](size_t s) -> std::expected<void, EngineError> {
-            ChunkSlot& cs = chunk_slots[s];
-            if (!cs.pending) {
-                return {};
-            }
-            auto wait_res = runtime->watchdog_submitter.wait_inflight(cs.pending_future);
-            if (!wait_res.has_value()) {
-                leak_float_resources({}, {});
-                return std::unexpected(wait_res.error());
-            }
-            cs.pending = false;
-            const uint8_t completed_bit = static_cast<uint8_t>(1u << s);
-            for (auto& bslot : band_slots) {
-                bslot.inflight_slot_mask &= static_cast<uint8_t>(~completed_bit);
-            }
-            const int submit_ret = wait_res.value();
-            if (submit_ret != 0) {
-                if (cs.all_tiles_scheduled) {
-                    return std::unexpected(
-                        EngineError{214, std::format("Vulkan normalize/download failed (error {})", submit_ret),
-                                    /*transient_gpu=*/true});
-                }
-                return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret),
-                                                   /*transient_gpu=*/true});
-            }
-
-            if (auto pub_err = runtime->host_publisher.check_error()) {
-                return std::unexpected(*pub_err);
-            }
-            runtime->host_publisher.reclaim_retired_staging();
-            detail::FloatPublishJob pub_job;
-            pub_job.band_flush_copies = std::move(cs.band_flush_copies);
-            cs.band_flush_copies.clear();
-            pub_job.region_begin = cs.region_begin;
-            pub_job.region_end = cs.region_end;
-            runtime->host_publisher.enqueue(std::move(pub_job));
-
-            // Fence signaled: return in_chw_used back to this slot's scratch pool
-            // and release out_gpu keepalives before resetting the command buffer.
-            const size_t pool_cap = submit_budget * (config.tta_mode ? size_t{2} : size_t{1});
-            for (auto& m : cs.in_chw_used) {
-                if (cs.in_chw_pool.size() < pool_cap) {
-                    cs.in_chw_pool.push_back(std::move(m));
-                }
-            }
-            cs.in_chw_used.clear();
-            cs.keepalive.clear();
-            if (runtime->chunk_cmds[s]) {
-                const int reset_ret = runtime->chunk_cmds[s]->reset();
-                if (reset_ret != 0) {
-                    runtime->chunk_cmds[s].reset();
-                    return std::unexpected(
-                        EngineError{210, std::format("Vulkan command buffer reset failed (error {})", reset_ret),
-                                    /*transient_gpu=*/true});
-                }
-            }
-            return {};
+            return detail::flush_chunk_slot(
+                runtime, chunk_slots, s, pool_cap, "Vulkan normalize/download failed",
+                [&](uint8_t completed_bit) {
+                    for (auto& bslot : band_slots) {
+                        bslot.inflight_slot_mask &= static_cast<uint8_t>(~completed_bit);
+                    }
+                },
+                [](ChunkSlot& cs) {
+                    detail::FloatPublishJob pub_job;
+                    pub_job.band_flush_copies = std::move(cs.band_flush_copies);
+                    cs.band_flush_copies.clear();
+                    pub_job.region_begin = cs.region_begin;
+                    pub_job.region_end = cs.region_end;
+                    return pub_job;
+                },
+                leak_float_resources);
         };
 
         size_t region_cursor = 0;
@@ -936,8 +616,8 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                 }
 
                 if (!config.tta_mode) {
-                    auto in_chw_res =
-                        acquire_slot_in_chw(cs, slot_ctx.blob, pad_info.net_in_w, pad_info.net_in_h, channels);
+                    auto in_chw_res = detail::acquire_slot_in_chw(cs.in_chw_pool, slot_ctx.blob, pad_info.net_in_w,
+                                                                  pad_info.net_in_h, channels, in_elemsize);
                     if (!in_chw_res.has_value()) {
                         return fail_with_drain(in_chw_res.error());
                     }
@@ -972,7 +652,8 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                         ncnn::VkMat& in_chw = use_odd ? in_gpu_chw_odd : in_gpu_chw_even;
                         if (in_chw.empty()) {
                             const auto [net_w, net_h] = tta::transformed_dims(t, pad_info.net_in_w, pad_info.net_in_h);
-                            auto in_chw_res = acquire_slot_in_chw(cs, slot_ctx.blob, net_w, net_h, channels);
+                            auto in_chw_res = detail::acquire_slot_in_chw(cs.in_chw_pool, slot_ctx.blob, net_w, net_h,
+                                                                          channels, in_elemsize);
                             if (!in_chw_res.has_value()) {
                                 return fail_with_drain(in_chw_res.error());
                             }
