@@ -736,14 +736,17 @@ export function createActions({
         if (!live) continue;
         const alreadyPersistedQueued = live.status === 'queued' && !live.error && !live.result;
         if (live.result?.url) URL.revokeObjectURL(live.result.url);
-        patchItem(item.id, { status: 'processing', error: '', result: null });
+        store.set(s => ({
+          queue: s.queue.map(q => (q.id === item.id ? { ...q, status: 'processing', error: '', result: null } : q)),
+          activeId: item.id,
+          progress: {
+            itemId: item.id, phase: 'decode', completedTiles: 0, totalTiles: 0, percentage: 0,
+            queueIndex: index, queueTotal: items.length,
+          },
+        }));
         if (!alreadyPersistedQueued) {
           persistItemOutput(item.id, null);
         }
-        store.set({ activeId: item.id, progress: {
-          itemId: item.id, phase: 'decode', completedTiles: 0, totalTiles: 0, percentage: 0,
-          queueIndex: index, queueTotal: items.length,
-        } });
         try {
           const res = await runtime.processImage(live.file, {
             ...buildOptions(live, controller.signal),
