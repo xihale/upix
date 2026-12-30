@@ -4,7 +4,7 @@
 // ZIP archives for instant zero-recompression batch image export.
 
 import { t } from '../i18n/index.js';
-import { dedupeArchivePath } from '../ui/folder-import.js';
+import { dedupeArchivePath } from '../ui/folder-paths.js';
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);

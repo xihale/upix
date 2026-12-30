@@ -41,7 +41,7 @@ def run(binary, corpus, work_dir, checks: Checks, models_dir, model,
     d = spawn("l1")
     ok, detail = serve_ok(d, "l1a")
     checks.check("L1 serves before kill", ok, detail)
-    os.kill(d.pid(), signal.SIGKILL)
+    d.signal(signal.SIGKILL)
     time.sleep(0.5)
     checks.check("L1 stale socket+pidfile remain",
                  os.path.exists(d.sock) and os.path.exists(d.pidfile))
@@ -114,7 +114,7 @@ def run(binary, corpus, work_dir, checks: Checks, models_dir, model,
         MODEL_NAME, b"png", 0, 16, 90, str(big).encode(),
         os.path.join(out, "lc_term.png").encode())))
     time.sleep(0.05)
-    os.kill(d.pid(), signal.SIGTERM)
+    d.signal(signal.SIGTERM)
     try:
         s.recv(4096)
         checks.check("L6 client sees clean close", True)
@@ -195,7 +195,7 @@ def run(binary, corpus, work_dir, checks: Checks, models_dir, model,
     # Give the daemon a moment to enter inference and fill the send buffer.
     time.sleep(0.3)
     t0 = time.monotonic()
-    os.kill(d.pid(), signal.SIGTERM)
+    d.signal(signal.SIGTERM)
     exited = False
     try:
         d.proc.wait(timeout=15)

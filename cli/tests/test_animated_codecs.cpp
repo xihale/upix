@@ -7,6 +7,7 @@
 #include "core/tile_processor.hpp"
 #include "utils/animated_image.hpp"
 #include "utils/image.hpp"
+#include "utils/image_internal.hpp"
 #include "utils/sr_marker.hpp"
 
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <limits>
 #include <print>
 #include <string>
 #include <thread>
@@ -1081,12 +1083,422 @@ void test_pipeline_stage_overlap_and_bounded_inflight() {
                  elapsed_ms, max_in_flight.load(), kFrames);
 }
 
+// Reference linear scan matching the baseline weighted squared RGB distance.
+auto reference_nearest_palette_index(const uint8_t* palette_rgb, int palette_size,
+                                     uint8_t r, uint8_t g, uint8_t b) -> uint8_t {
+    int best = 0;
+    int best_dist = std::numeric_limits<int>::max();
+    for (int i = 0; i < palette_size; ++i) {
+        const int dr = static_cast<int>(r) - static_cast<int>(palette_rgb[static_cast<size_t>(i) * 3u + 0u]);
+        const int dg = static_cast<int>(g) - static_cast<int>(palette_rgb[static_cast<size_t>(i) * 3u + 1u]);
+        const int db = static_cast<int>(b) - static_cast<int>(palette_rgb[static_cast<size_t>(i) * 3u + 2u]);
+        const int dist = dr * dr * 2 + dg * dg * 4 + db * db;
+        if (dist < best_dist) {
+            best_dist = dist;
+            best = i;
+            if (dist == 0) {
+                break;
+            }
+        }
+    }
+    return static_cast<uint8_t>(best);
+}
+
+void test_gif_palette_kd_tree_parity() {
+    auto verify_palette = [](const std::vector<uint8_t>& pal, int pal_size) {
+        detail::GifPaletteKdTree tree;
+        tree.build(pal.data(), pal_size);
+
+        // Exhaustively verify all 32,768 RGB555 query points (r<<3, g<<3, b<<3).
+        for (int r5 = 0; r5 < 32; ++r5) {
+            for (int g5 = 0; g5 < 32; ++g5) {
+                for (int b5 = 0; b5 < 32; ++b5) {
+                    const uint8_t r = static_cast<uint8_t>(r5 << 3);
+                    const uint8_t g = static_cast<uint8_t>(g5 << 3);
+                    const uint8_t b = static_cast<uint8_t>(b5 << 3);
+                    const uint8_t expected = reference_nearest_palette_index(pal.data(), pal_size, r, g, b);
+                    const uint8_t actual = tree.nearest(r, g, b);
+                    CHECK(actual == expected);
+                }
+            }
+        }
+        // Also verify representative off-grid 8-bit RGB queries including exact corners.
+        for (int r = 0; r <= 255; r += 51) {
+            for (int g = 0; g <= 255; g += 51) {
+                for (int b = 0; b <= 255; b += 51) {
+                    const uint8_t expected = reference_nearest_palette_index(
+                        pal.data(), pal_size, static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b));
+                    const uint8_t actual = tree.nearest(
+                        static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b));
+                    CHECK(actual == expected);
+                }
+            }
+        }
+    };
+
+    // Edge sizes: 1, 2, 17, 255, 256 with deterministic pseudo-random RGB entries.
+    for (int pal_size : {1, 2, 17, 255, 256}) {
+        std::vector<uint8_t> pal(static_cast<size_t>(pal_size) * 3u, 0u);
+        uint32_t state = 0x12345678u + static_cast<uint32_t>(pal_size) * 997u;
+        for (size_t i = 0; i < pal.size(); ++i) {
+            state = state * 1664525u + 1013904223u;
+            pal[i] = static_cast<uint8_t>((state >> 24) & 0xFFu);
+        }
+        verify_palette(pal, pal_size);
+    }
+
+    // Duplicate colors and exact equidistant tie-breaking (smaller index must win).
+    {
+        std::vector<uint8_t> tie_pal = {
+            100, 100, 100,  // idx 0
+            100, 100, 100,  // idx 1 (duplicate of 0)
+            108, 100, 100,  // idx 2 (equidistant with idx 0 at r=104)
+            100, 108, 100,  // idx 3
+            100, 100, 108,  // idx 4
+            92,  100, 100,  // idx 5
+        };
+        verify_palette(tie_pal, 6);
+    }
+
+    std::println("OK gif palette k-d tree exact nearest-index parity");
+}
+
+struct GifFrameDescriptorInfo {
+    int left = 0;
+    int top = 0;
+    int width = 0;
+    int height = 0;
+    int lct_entries = 0;
+    uint8_t disposal = 0;
+    bool has_transparency = false;
+};
+
+auto parse_gif_frame_descriptors(std::span<const uint8_t> data) -> std::vector<GifFrameDescriptorInfo> {
+    std::vector<GifFrameDescriptorInfo> out;
+    if (data.size() < 13u) {
+        return out;
+    }
+    auto rd16 = [&](size_t off) -> int {
+        return static_cast<int>(static_cast<unsigned>(data[off]) |
+                                (static_cast<unsigned>(data[off + 1u]) << 8));
+    };
+    auto skip_sb = [&](size_t& p) -> bool {
+        while (p < data.size()) {
+            const uint8_t len = data[p++];
+            if (len == 0u) return true;
+            if (static_cast<size_t>(len) > data.size() - p) return false;
+            p += len;
+        }
+        return false;
+    };
+
+    size_t pos = 13u;
+    if ((data[10] & 0x80u) != 0u) {
+        pos += (size_t{1} << ((data[10] & 0x07u) + 1u)) * 3u;
+    }
+    uint8_t cur_disposal = 0u;
+    bool cur_trans = false;
+    while (pos < data.size()) {
+        const uint8_t b = data[pos++];
+        if (b == 0x3Bu) break;
+        if (b == 0x21u) {
+            if (pos >= data.size()) break;
+            const uint8_t label = data[pos++];
+            if (label == 0xF9u && pos + 5u <= data.size() && data[pos] == 4u) {
+                cur_disposal = static_cast<uint8_t>((data[pos + 1u] >> 2) & 0x07u);
+                cur_trans = (data[pos + 1u] & 0x01u) != 0u;
+            }
+            if (!skip_sb(pos)) break;
+        } else if (b == 0x2Cu) {
+            if (pos + 9u > data.size()) break;
+            GifFrameDescriptorInfo info;
+            info.left = rd16(pos);
+            info.top = rd16(pos + 2u);
+            info.width = rd16(pos + 4u);
+            info.height = rd16(pos + 6u);
+            const uint8_t packed = data[pos + 8u];
+            pos += 9u;
+            if ((packed & 0x80u) != 0u) {
+                info.lct_entries = static_cast<int>(size_t{1} << ((packed & 0x07u) + 1u));
+                pos += static_cast<size_t>(info.lct_entries) * 3u;
+            }
+            info.disposal = cur_disposal;
+            info.has_transparency = cur_trans;
+            out.push_back(info);
+            if (pos >= data.size()) break;
+            ++pos;  // min_code_size
+            if (!skip_sb(pos)) break;
+            cur_disposal = 0u;
+            cur_trans = false;
+        }
+    }
+    return out;
+}
+
+void test_gif_delta_crop_and_disposal_roundtrip() {
+    auto px3 = [](const Image& img, int x, int y) -> std::array<uint8_t, 3> {
+        const size_t i = (static_cast<size_t>(y) * static_cast<size_t>(img.width()) + static_cast<size_t>(x)) * 3u;
+        return {img.data()[i], img.data()[i + 1], img.data()[i + 2]};
+    };
+    auto px4 = [](const Image& img, int x, int y) -> std::array<uint8_t, 4> {
+        const size_t i = (static_cast<size_t>(y) * static_cast<size_t>(img.width()) + static_cast<size_t>(x)) * 4u;
+        return {img.data()[i], img.data()[i + 1], img.data()[i + 2], img.data()[i + 3]};
+    };
+    auto paint_rect = [](Image& img, int rx, int ry, int rw, int rh,
+                         uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255u) {
+        const int ch = img.channels();
+        for (int y = ry; y < ry + rh; ++y) {
+            for (int x = rx; x < rx + rw; ++x) {
+                const size_t i =
+                    (static_cast<size_t>(y) * static_cast<size_t>(img.width()) + static_cast<size_t>(x)) *
+                    static_cast<size_t>(ch);
+                img.data()[i + 0] = r;
+                img.data()[i + 1] = g;
+                img.data()[i + 2] = b;
+                if (ch == 4) {
+                    img.data()[i + 3] = a;
+                }
+            }
+        }
+    };
+
+    // 1. Static background + moving sub-region (opaque RGB)
+    {
+        constexpr int W = 64;
+        constexpr int H = 48;
+        AnimatedImage anim;
+        anim.width = W;
+        anim.height = H;
+        anim.loop_count = 0;
+
+        for (int f = 0; f < 4; ++f) {
+            Image frame = make_solid_frame(W, H, 3, 25, 50, 90);
+            paint_rect(frame, 8 + f * 6, 10 + f * 4, 8, 8, 230, 40, 40);
+            anim.frames.push_back({std::move(frame), 50 + f * 20});
+        }
+
+        auto encoded = save_animated_to_memory(anim, "gif");
+        CHECK(encoded.has_value());
+
+        const auto descs = parse_gif_frame_descriptors(*encoded);
+        CHECK(descs.size() == 4u);
+        // Frame 0 is full canvas; frames 1..3 must be delta-cropped sub-frames with compact LCT.
+        CHECK(descs[0].width == W && descs[0].height == H);
+        for (size_t f = 1; f < descs.size(); ++f) {
+            CHECK(descs[f].width < W && descs[f].height < H);
+            CHECK(descs[f].lct_entries <= 4);
+            CHECK(descs[f].disposal == 1u);
+        }
+
+        auto decoded = load_animated_from_memory("gif", *encoded);
+        CHECK(decoded.has_value());
+        CHECK(decoded->frames.size() == 4u);
+        for (int f = 0; f < 4; ++f) {
+            const auto& img = decoded->frames[static_cast<size_t>(f)].image;
+            CHECK(img.channels() == 3);
+            // Static corner stays background color.
+            CHECK((px3(img, 0, 0) == std::array<uint8_t, 3>{25, 50, 90}));
+            // Current sprite position is red.
+            CHECK((px3(img, 10 + f * 6, 12 + f * 4) == std::array<uint8_t, 3>{230, 40, 40}));
+            // Previous sprite position (if non-overlapping) restored to background.
+            if (f >= 2) {
+                CHECK((px3(img, 8, 10) == std::array<uint8_t, 3>{25, 50, 90}));
+            }
+        }
+    }
+
+    // 2. Identical consecutive frames (opaque RGB): preserves frame count, delays, has_alpha=false, 1x1 delta
+    {
+        AnimatedImage anim;
+        anim.width = 32;
+        anim.height = 24;
+        anim.loop_count = 1;
+        const std::array<int, 4> delays = {40, 80, 120, 160};
+        for (int d : delays) {
+            anim.frames.push_back({make_solid_frame(32, 24, 3, 100, 150, 200), d});
+        }
+
+        auto encoded = save_animated_to_memory(anim, "gif");
+        CHECK(encoded.has_value());
+        const auto info = probe_animation("gif", *encoded);
+        CHECK(info.frame_count == 4);
+        CHECK(!info.has_alpha);
+
+        const auto descs = parse_gif_frame_descriptors(*encoded);
+        CHECK(descs.size() == 4u);
+        for (size_t f = 1; f < 4u; ++f) {
+            CHECK(descs[f].width == 1 && descs[f].height == 1);
+            CHECK(descs[f].lct_entries == 2);
+        }
+
+        auto decoded = load_animated_from_memory("gif", *encoded);
+        CHECK(decoded.has_value());
+        CHECK(decoded->frames.size() == 4u);
+        for (size_t f = 0; f < 4u; ++f) {
+            CHECK(decoded->frames[f].delay_ms == delays[f]);
+            CHECK(decoded->frames[f].image.channels() == 3);
+            CHECK((px3(decoded->frames[f].image, 0, 0) == std::array<uint8_t, 3>{100, 150, 200}));
+            CHECK((px3(decoded->frames[f].image, 16, 12) == std::array<uint8_t, 3>{100, 150, 200}));
+        }
+    }
+
+    // 3. Opaque-to-transparent transitions: moving sprite on transparent background
+    {
+        constexpr int W = 32;
+        constexpr int H = 32;
+        AnimatedImage anim;
+        anim.width = W;
+        anim.height = H;
+        anim.loop_count = 0;
+
+        // Frame 0: sprite at (2, 2, 8, 8)
+        Image f0 = make_solid_frame(W, H, 4, 0, 0, 0, 0);
+        paint_rect(f0, 2, 2, 8, 8, 250, 30, 30, 255);
+        anim.frames.push_back({std::move(f0), 60});
+
+        // Frame 1: sprite moves to (18, 18, 8, 8) -> old (2, 2, 8, 8) becomes transparent
+        Image f1 = make_solid_frame(W, H, 4, 0, 0, 0, 0);
+        paint_rect(f1, 18, 18, 8, 8, 30, 240, 30, 255);
+        anim.frames.push_back({std::move(f1), 70});
+
+        // Frame 2: identical to Frame 1
+        Image f2 = make_solid_frame(W, H, 4, 0, 0, 0, 0);
+        paint_rect(f2, 18, 18, 8, 8, 30, 240, 30, 255);
+        anim.frames.push_back({std::move(f2), 80});
+
+        // Frame 3: completely transparent canvas
+        Image f3 = make_solid_frame(W, H, 4, 0, 0, 0, 0);
+        anim.frames.push_back({std::move(f3), 90});
+
+        auto encoded = save_animated_to_memory(anim, "gif");
+        CHECK(encoded.has_value());
+
+        const auto descs = parse_gif_frame_descriptors(*encoded);
+        CHECK(descs.size() == 4u);
+        // Frame 0 must have been patched to disposal=2 when Frame 1 cleared (2,2,8,8).
+        CHECK(descs[0].disposal == 2u);
+
+        auto decoded = load_animated_from_memory("gif", *encoded);
+        CHECK(decoded.has_value());
+        CHECK(decoded->frames.size() == 4u);
+
+        // Frame 0: (4,4) red opaque, (20,20) transparent
+        CHECK((px4(decoded->frames[0].image, 4, 4) == std::array<uint8_t, 4>{250, 30, 30, 255}));
+        CHECK(px4(decoded->frames[0].image, 20, 20)[3] == 0);
+        // Frame 1: (4,4) cleared to transparent, (20,20) green opaque
+        CHECK(px4(decoded->frames[1].image, 4, 4)[3] == 0);
+        CHECK((px4(decoded->frames[1].image, 20, 20) == std::array<uint8_t, 4>{30, 240, 30, 255}));
+        // Frame 2: identical to Frame 1
+        CHECK(px4(decoded->frames[2].image, 4, 4)[3] == 0);
+        CHECK((px4(decoded->frames[2].image, 20, 20) == std::array<uint8_t, 4>{30, 240, 30, 255}));
+        // Frame 3: all transparent
+        CHECK(px4(decoded->frames[3].image, 4, 4)[3] == 0);
+        CHECK(px4(decoded->frames[3].image, 20, 20)[3] == 0);
+    }
+
+    // 4. Opaque-to-transparent OUTSIDE previous delta sub-frame + opaque-to-alpha first transition
+    {
+        constexpr int W = 24;
+        constexpr int H = 24;
+        AnimatedImage anim;
+        anim.width = W;
+        anim.height = H;
+        anim.loop_count = 0;
+
+        // Frame 0: completely opaque red
+        anim.frames.push_back({make_solid_frame(W, H, 4, 200, 40, 40, 255), 50});
+
+        // Frame 1: small green delta at (14, 14, 6, 6), rest stays opaque red
+        Image f1 = make_solid_frame(W, H, 4, 200, 40, 40, 255);
+        paint_rect(f1, 14, 14, 6, 6, 40, 200, 40, 255);
+        anim.frames.push_back({std::move(f1), 60});
+
+        // Frame 2: pixel region (2, 2, 4, 4) — OUTSIDE Frame 1's (14,14,6,6) delta — becomes transparent!
+        Image f2 = make_solid_frame(W, H, 4, 200, 40, 40, 255);
+        paint_rect(f2, 14, 14, 6, 6, 40, 200, 40, 255);
+        paint_rect(f2, 2, 2, 4, 4, 0, 0, 0, 0);
+        anim.frames.push_back({std::move(f2), 70});
+
+        auto encoded = save_animated_to_memory(anim, "gif");
+        CHECK(encoded.has_value());
+
+        auto decoded = load_animated_from_memory("gif", *encoded);
+        CHECK(decoded.has_value());
+        CHECK(decoded->frames.size() == 3u);
+        CHECK(decoded->frames[0].image.channels() == 4);
+        CHECK((px4(decoded->frames[0].image, 3, 3) == std::array<uint8_t, 4>{200, 40, 40, 255}));
+        CHECK((px4(decoded->frames[1].image, 3, 3) == std::array<uint8_t, 4>{200, 40, 40, 255}));
+        CHECK((px4(decoded->frames[1].image, 16, 16) == std::array<uint8_t, 4>{40, 200, 40, 255}));
+        CHECK(px4(decoded->frames[2].image, 3, 3)[3] == 0);
+        CHECK((px4(decoded->frames[2].image, 16, 16) == std::array<uint8_t, 4>{40, 200, 40, 255}));
+        CHECK((px4(decoded->frames[2].image, 0, 0) == std::array<uint8_t, 4>{200, 40, 40, 255}));
+    }
+
+    std::println("OK gif delta-crop, compact LCT, identical frames, & alpha disposal roundtrip");
+}
+
+void run_gif_1080p_benchmark() {
+    constexpr int W = 1920;
+    constexpr int H = 1080;
+    constexpr int kFrames = 100;
+
+    Image bg(W, H, 3);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t i = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+            bg.data()[i + 0] = static_cast<uint8_t>((x * 255) / W);
+            bg.data()[i + 1] = static_cast<uint8_t>((y * 255) / H);
+            bg.data()[i + 2] = static_cast<uint8_t>(((x + y) * 127) / (W + H));
+        }
+    }
+
+    Image frame(W, H, 3);
+    auto enc_res = AnimatedEncoder::open("gif", W, H, 0);
+    CHECK(enc_res.has_value());
+    auto& enc = *enc_res.value();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < kFrames; ++f) {
+        std::copy_n(bg.data(), bg.size(), frame.data());
+        const int sx = 100 + (f * 14) % (W - 400);
+        const int sy = 100 + (f * 7) % (H - 400);
+        constexpr int sz = 240;
+        for (int y = sy; y < sy + sz; ++y) {
+            for (int x = sx; x < sx + sz; ++x) {
+                const size_t i = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+                const int lx = x - sx;
+                const int ly = y - sy;
+                frame.data()[i + 0] = static_cast<uint8_t>((lx * 255 / sz + f * 7) & 255);
+                frame.data()[i + 1] = static_cast<uint8_t>((ly * 255 / sz + f * 13) & 255);
+                frame.data()[i + 2] = static_cast<uint8_t>(((lx ^ ly) + f * 19) & 255);
+            }
+        }
+        auto r = enc.add_frame(frame, 40);
+        CHECK(r.has_value());
+    }
+    auto out = enc.finish();
+    const auto t1 = std::chrono::steady_clock::now();
+    CHECK(out.has_value());
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::println("BENCH gif 100x1080p: {:.2f} ms ({:.2f} ms/frame), {} bytes",
+                 ms, ms / static_cast<double>(kFrames), out->size());
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool run_bench = (std::getenv("UPIX_GIF_BENCH") != nullptr);
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) {
+            run_bench = true;
+        }
+    }
+
     test_gif_header_probing();
     test_gif_disposal_and_subframes();
     test_static_and_animated_gif_roundtrip();
+    test_gif_palette_kd_tree_parity();
+    test_gif_delta_crop_and_disposal_roundtrip();
     test_animated_webp_roundtrip_and_single_frame_load();
     test_corrupt_and_budget_limits();
     test_frame_sequence_upscale_pipeline();
@@ -1094,6 +1506,9 @@ int main() {
     test_multiframe_strict_ordering_and_metadata();
     test_pipeline_cancellation_and_stage_errors();
     test_pipeline_stage_overlap_and_bounded_inflight();
+    if (run_bench) {
+        run_gif_1080p_benchmark();
+    }
     std::println("test_animated_codecs: all OK");
     return 0;
 }

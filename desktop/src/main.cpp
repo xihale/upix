@@ -623,21 +623,7 @@ int main(int argc, char** argv) {
                             upix::app::copyImageFileToClipboard(outPath, app);
                         }
                     } else if (ctrl && event.key.key == SDLK_V && !io.WantTextInput) {
-                        bool pasted = false;
-                        if (SDL_HasClipboardText()) {
-                            char* clip = SDL_GetClipboardText();
-                            if (clip) {
-                                pasted = app.addFromClipboardText(clip);
-                                SDL_free(clip);
-                            }
-                        }
-                        if (!pasted) {
-                            pasted = upix::app::pasteImageFromClipboard(app);
-                        }
-                        if (!pasted) {
-                            app.setNotice(upix::i18n::tr(upix::i18n::Key::NoticeClipboardEmpty),
-                                          upix::gui::NoticeSeverity::Warning);
-                        }
+                        upix::app::pasteFromClipboard(app);
                     } else if (event.key.key == SDLK_ESCAPE) {
                         auto cur = app.snapshot();
                         if (!cur.host.pending_device.empty()) {

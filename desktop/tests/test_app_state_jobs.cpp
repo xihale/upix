@@ -1,3 +1,4 @@
+#include "app/clipboard_codec.hpp"
 #include "app/idle_wait.hpp"
 #include "app_state.hpp"
 #include "app_state/internal.hpp"
@@ -2140,6 +2141,203 @@ int main() {
                 CHECK(diag.find("Multi-GPU [2]: 0: GPU 0, 1: GPU 1") != std::string::npos);
                 CHECK(diag.find("Bit Depth: 16-bit") != std::string::npos);
             }
+        }
+
+        // 18. Async clipboard paste & copy pipeline regression tests
+        {
+            const fs::path clipPrefs = tmpRoot / "clip_prefs.json";
+            const fs::path clipDir = tmpRoot / "clip_assets";
+            const fs::path bigFolder = clipDir / "folder_1000";
+            fs::create_directories(bigFolder, ec);
+            for (int i = 0; i < 1000; ++i) {
+                writeDummyFile(bigFolder / ("img_" + std::to_string(i) + ".png"), "x");
+            }
+
+            // Build a valid 64x64 PNG and WebP in memory (and a larger 1024x1024 JPEG for async copy timing)
+            upix::Image smallImg(16, 12, 4);
+            for (size_t i = 0; i < smallImg.size(); ++i) {
+                smallImg.data()[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+            }
+            auto smallPng = smallImg.save_to_memory("png");
+            CHECK(smallPng.has_value() && !smallPng->empty());
+            auto smallWebp = smallImg.save_to_memory("webp", 90);
+            CHECK(smallWebp.has_value() && !smallWebp->empty());
+
+            const fs::path largeJpgPath = clipDir / "large_copy.jpg";
+            {
+                upix::Image largeImg(1024, 1024, 3);
+                for (size_t i = 0; i < largeImg.size(); ++i) {
+                    largeImg.data()[i] = static_cast<uint8_t>((i * 13u) & 0xFFu);
+                }
+                CHECK(largeImg.save(largeJpgPath, 88).has_value());
+            }
+
+            setEnvVar("UPIX_FAKE", "1");
+            upix::gui::AppState clipApp(clipPrefs.string());
+            clipApp.clearInputs();
+
+            // 18a. Async folder paste with 1,000 files returns quickly on main thread (< 16 ms)
+            {
+                const std::string folderClip = "  \"file://" + bigFolder.string() + "\"  \n";
+                const auto t0 = std::chrono::steady_clock::now();
+                clipApp.pasteFromClipboardAsync(folderClip);
+                const double dispatchMs =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                CHECK(dispatchMs < 16.0);
+
+                waitUntil(clipApp, [&]() { return clipApp.snapshot().inputs.size() == 1; });
+                const auto snap = clipApp.snapshot();
+                CHECK(snap.inputs[0].is_dir);
+                CHECK(snap.inputs[0].count == 1000);
+            }
+
+            // 18b. Async raw PNG passthrough skips PNG re-encoding (file bytes == clipboard bytes)
+            std::vector<fs::path> cleanupTempClips;
+            {
+                clipApp.clearInputs();
+                std::vector<upix::gui::ClipboardImageBuffer> imgs;
+                imgs.push_back({"png", *smallPng});
+
+                const auto t0 = std::chrono::steady_clock::now();
+                clipApp.pasteFromClipboardAsync("", std::move(imgs));
+                const double dispatchMs =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                CHECK(dispatchMs < 16.0);
+
+                waitUntil(clipApp, [&]() { return clipApp.snapshot().inputs.size() == 1; });
+                const fs::path queuedPath = clipApp.snapshot().inputs[0].path;
+                cleanupTempClips.push_back(queuedPath);
+                CHECK(queuedPath.extension() == ".png");
+                auto onDisk = upix::Image::load_raw(queuedPath);
+                CHECK(onDisk.has_value() && *onDisk == *smallPng);
+            }
+
+            // 18c. Async raw WebP passthrough preserves .webp bytes verbatim (zero PNG re-encoding)
+            {
+                clipApp.clearInputs();
+                std::vector<upix::gui::ClipboardImageBuffer> imgs;
+                imgs.push_back({"webp", *smallWebp});
+                clipApp.pasteFromClipboardAsync("not-a-real-path.png", std::move(imgs));
+
+                waitUntil(clipApp, [&]() { return clipApp.snapshot().inputs.size() == 1; });
+                const fs::path queuedPath = clipApp.snapshot().inputs[0].path;
+                cleanupTempClips.push_back(queuedPath);
+                CHECK(queuedPath.extension() == ".webp");
+                auto onDisk = upix::Image::load_raw(queuedPath);
+                CHECK(onDisk.has_value() && *onDisk == *smallWebp);
+            }
+
+            // 18d. Text-to-image fallback order: valid text wins over image bytes
+            {
+                clipApp.clearInputs();
+                const fs::path textImgPath = bigFolder / "img_0.png";
+                std::vector<upix::gui::ClipboardImageBuffer> imgs;
+                imgs.push_back({"png", *smallPng});
+                clipApp.pasteFromClipboardAsync(textImgPath.string(), std::move(imgs));
+
+                waitUntil(clipApp, [&]() { return clipApp.snapshot().inputs.size() == 1; });
+                CHECK(fs::path(clipApp.snapshot().inputs[0].path).filename() == "img_0.png");
+            }
+
+            // 18e. BMP fallback callback runs off the main thread when load_from_memory("bmp") fails
+            {
+                clipApp.clearInputs();
+                const auto mainTid = std::this_thread::get_id();
+                std::atomic<bool> fallbackRanOffMainThread{false};
+                std::vector<upix::gui::ClipboardImageBuffer> imgs;
+                imgs.push_back({"bmp", {0x42, 0x4D, 0x00, 0x00}}); // intentionally malformed BMP
+
+                clipApp.pasteFromClipboardAsync(
+                    "", std::move(imgs),
+                    [mainTid, &fallbackRanOffMainThread](std::span<const std::uint8_t>) -> std::optional<upix::Image> {
+                        fallbackRanOffMainThread.store(std::this_thread::get_id() != mainTid,
+                                                       std::memory_order_release);
+                        upix::Image decoded(4, 4, 4);
+                        std::fill_n(decoded.data(), decoded.size(), std::uint8_t{200});
+                        return decoded;
+                    });
+
+                waitUntil(clipApp, [&]() { return clipApp.snapshot().inputs.size() == 1; });
+                CHECK(fallbackRanOffMainThread.load(std::memory_order_acquire));
+                const fs::path queuedPath = clipApp.snapshot().inputs[0].path;
+                cleanupTempClips.push_back(queuedPath);
+                CHECK(queuedPath.extension() == ".png");
+            }
+
+            // 18f. Empty or invalid clipboard posts NoticeClipboardEmpty; running job posts NoticeJobRunning
+            {
+                clipApp.clearInputs();
+                const int seqBefore = clipApp.snapshot().notice_seq;
+                clipApp.pasteFromClipboardAsync("nonexistent-clipboard-text");
+                waitUntil(clipApp, [&]() { return clipApp.snapshot().notice_seq > seqBefore; });
+                const auto s = clipApp.snapshot();
+                CHECK(s.notice == upix::i18n::tr(upix::i18n::Key::NoticeClipboardEmpty));
+                CHECK(s.notice_severity == upix::gui::NoticeSeverity::Warning);
+
+                clipApp.applyFixture("running");
+                const int seqRunning = clipApp.snapshot().notice_seq;
+                clipApp.pasteFromClipboardAsync(bigFolder.string());
+                const auto sRun = clipApp.snapshot();
+                CHECK(sRun.notice_seq == seqRunning + 1);
+                CHECK(sRun.notice == upix::i18n::tr(upix::i18n::Key::NoticeJobRunning));
+                CHECK(sRun.notice_severity == upix::gui::NoticeSeverity::Warning);
+            }
+
+            // 18g. Copy generation counter drops superseded async copy results & returns < 16 ms
+            {
+                clipApp.applyFixture("empty");
+                std::atomic<int> publishedCount{0};
+                std::uint64_t publishedGen = 0;
+
+                const auto t0 = std::chrono::steady_clock::now();
+                const std::uint64_t gen1 = clipApp.beginClipboardCopyGeneration();
+                clipApp.spawnWorker([&clipApp, gen1, largeJpgPath, &publishedCount,
+                                     &publishedGen](std::shared_ptr<std::atomic<bool>> alive) {
+                    auto encoded = upix::app::encodeFileForClipboard(largeJpgPath);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    if (!alive->load(std::memory_order_acquire)) return;
+                    clipApp.post(
+                        [&clipApp, gen1, encoded = std::move(encoded), &publishedCount, &publishedGen]() mutable {
+                            if (clipApp.clipboardCopyGeneration() != gen1) return;
+                            if (encoded && !encoded->png.empty() && !encoded->bmp.empty()) {
+                                publishedGen = gen1;
+                                publishedCount.fetch_add(1, std::memory_order_release);
+                            }
+                        });
+                });
+                const double dispatchMs =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                CHECK(dispatchMs < 16.0);
+
+                // Supersede gen1 immediately with gen2
+                const std::uint64_t gen2 = clipApp.beginClipboardCopyGeneration();
+                CHECK(gen2 == gen1 + 1);
+                clipApp.spawnWorker([&clipApp, gen2, largeJpgPath, &publishedCount,
+                                     &publishedGen](std::shared_ptr<std::atomic<bool>> alive) {
+                    auto encoded = upix::app::encodeFileForClipboard(largeJpgPath);
+                    if (!alive->load(std::memory_order_acquire)) return;
+                    clipApp.post(
+                        [&clipApp, gen2, encoded = std::move(encoded), &publishedCount, &publishedGen]() mutable {
+                            if (clipApp.clipboardCopyGeneration() != gen2) return;
+                            if (encoded && !encoded->png.empty() && !encoded->bmp.empty()) {
+                                publishedGen = gen2;
+                                publishedCount.fetch_add(1, std::memory_order_release);
+                            }
+                        });
+                });
+
+                waitUntil(clipApp, [&]() { return publishedCount.load(std::memory_order_acquire) >= 1; });
+                // Drain any late gen1 callback and confirm it was dropped
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                clipApp.pollEvents();
+                CHECK(publishedCount.load(std::memory_order_acquire) == 1);
+                CHECK(publishedGen == gen2);
+            }
+
+            for (const auto& p : cleanupTempClips) {
+                fs::remove(p, ec);
+            }
+            unsetEnvVar("UPIX_FAKE");
         }
     }
 
