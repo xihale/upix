@@ -105,21 +105,46 @@ async function entryExistsInDir(dirHandle, filename) {
   }
 }
 
-export async function resolveFolderFilename(dirHandle, rawFilename, policy = 'rename', reserved = new Set()) {
+async function snapshotDirEntries(dirHandle) {
+  if (typeof dirHandle?.keys !== 'function') return null;
+  const names = new Set();
+  for await (const name of dirHandle.keys()) {
+    names.add(name);
+  }
+  return names;
+}
+
+function isFatalFolderExportError(error) {
+  return isAbort(error)
+    || error?.name === 'QuotaExceededError'
+    || error?.name === 'NotAllowedError'
+    || error?.name === 'SecurityError';
+}
+
+export async function resolveFolderFilename(
+  dirHandle,
+  rawFilename,
+  policy = 'rename',
+  reserved = new Set(),
+  existingEntries = null,
+) {
   const baseName = sanitizeFilename(rawFilename, 'image.png');
   if (policy === 'overwrite') {
     reserved.add(baseName);
     return { action: 'write', filename: baseName };
   }
+  const hasEntry = existingEntries
+    ? name => existingEntries.has(name)
+    : name => entryExistsInDir(dirHandle, name);
   if (policy === 'skip') {
-    if (reserved.has(baseName) || await entryExistsInDir(dirHandle, baseName)) {
+    if (reserved.has(baseName) || await hasEntry(baseName)) {
       return { action: 'skip', filename: baseName };
     }
     reserved.add(baseName);
     return { action: 'write', filename: baseName };
   }
   let candidate = baseName;
-  for (let n = 2; reserved.has(candidate) || await entryExistsInDir(dirHandle, candidate); n += 1) {
+  for (let n = 2; reserved.has(candidate) || await hasEntry(candidate); n += 1) {
     candidate = appendFilenameSuffix(baseName, n);
   }
   reserved.add(candidate);
@@ -186,6 +211,7 @@ async function blobToPng(blob) {
 }
 
 export const DEFAULT_PROBE_CONCURRENCY = 4;
+export const DEFAULT_FOLDER_EXPORT_CONCURRENCY = 4;
 
 export async function runWithConcurrency(items, limit, worker) {
   const list = [...(items ?? [])];
@@ -202,7 +228,13 @@ export async function runWithConcurrency(items, limit, worker) {
   await Promise.all(workers);
 }
 
-export function createActions({ runtime, store, toast, probeConcurrency = DEFAULT_PROBE_CONCURRENCY }) {
+export function createActions({
+  runtime,
+  store,
+  toast,
+  probeConcurrency = DEFAULT_PROBE_CONCURRENCY,
+  folderExportConcurrency = DEFAULT_FOLDER_EXPORT_CONCURRENCY,
+}) {
   const downloadAborts = new Map();
   const downloadProgress = new Map();
   let runAbort = null;
@@ -1040,63 +1072,166 @@ export function createActions({ runtime, store, toast, probeConcurrency = DEFAUL
     }
 
     const policy = get().settings?.fileConflictPolicy || 'rename';
+    const needsSnapshot = policy === 'rename' || policy === 'skip';
     const dirHandleCache = new Map([['', dirHandle]]);
+    const snapshotByDir = new Map();
     const reservedByDir = new Map();
     const touchedDirs = new Set();
+    const writtenIds = [];
     let written = 0;
     let renamed = 0;
     let skipped = 0;
     let failed = 0;
     let firstError = '';
+    let fatalError = null;
+    let completed = 0;
+    let lastReported = 1;
+
+    const advanceProgress = () => {
+      completed += 1;
+      if (completed > lastReported) {
+        lastReported = completed;
+        store.set({ folderExport: { active: true, current: completed, total: done.length } });
+      }
+    };
 
     try {
+      store.set({ folderExport: { active: true, current: 1, total: done.length } });
+
+      // Phase 1: pre-resolve target directories, snapshots, and filenames in queue order.
+      const writeTasks = [];
       for (const [index, item] of done.entries()) {
-        store.set({ folderExport: { active: true, current: index + 1, total: done.length } });
         const rawName = item.result.filename || `${stripExt(item.name)}-upix.png`;
         const baseName = sanitizeFilename(rawName, 'image.png');
         const relDir = getRelativeDir(item.relativePath);
         try {
           const targetDirHandle = await resolveSubdirHandle(dirHandle, relDir, dirHandleCache);
+          let existingEntries = null;
+          if (needsSnapshot) {
+            if (!snapshotByDir.has(relDir)) {
+              snapshotByDir.set(relDir, await snapshotDirEntries(targetDirHandle));
+            }
+            existingEntries = snapshotByDir.get(relDir);
+          }
           let reserved = reservedByDir.get(relDir);
           if (!reserved) {
             reserved = new Set();
             reservedByDir.set(relDir, reserved);
           }
-          const resolved = await resolveFolderFilename(targetDirHandle, rawName, policy, reserved);
+          const resolved = await resolveFolderFilename(
+            targetDirHandle,
+            rawName,
+            policy,
+            reserved,
+            existingEntries,
+          );
           if (resolved.action === 'skip') {
             skipped += 1;
+            advanceProgress();
             continue;
           }
-          const fileHandle = await targetDirHandle.getFileHandle(resolved.filename, { create: true });
-          const writable = await fileHandle.createWritable();
-          try {
-            await writable.write(item.result.blob);
-            await writable.close();
-          } catch (writeError) {
-            await writable.abort?.().catch(() => {});
-            throw writeError;
-          }
-          written += 1;
-          touchedDirs.add(relDir);
-          if (policy === 'rename' && resolved.filename !== baseName) {
-            renamed += 1;
-          }
-          forgetItems([item.id]);
+          writeTasks.push({
+            item,
+            targetDirHandle,
+            relDir,
+            filename: resolved.filename,
+            wasRenamed: policy === 'rename' && resolved.filename !== baseName,
+          });
         } catch (error) {
           failed += 1;
           if (!firstError) firstError = errorMessage(error);
-          if (
-            isAbort(error)
-            || error?.name === 'QuotaExceededError'
-            || error?.name === 'NotAllowedError'
-            || error?.name === 'SecurityError'
-          ) {
-            failed += done.length - index - 1;
+          if (isFatalFolderExportError(error)) {
+            fatalError = error;
+            failed += (done.length - index - 1) + writeTasks.length;
+            writeTasks.length = 0;
             break;
           }
         }
       }
+
+      // Phase 2: write resolved files concurrently with bounded worker pool.
+      if (!fatalError && writeTasks.length > 0) {
+        const concurrency = Math.max(
+          1,
+          Math.min(writeTasks.length, Math.floor(Number(folderExportConcurrency) || DEFAULT_FOLDER_EXPORT_CONCURRENCY)),
+        );
+        const pathLocks = new Map();
+        let nextIndex = 0;
+
+        const writeOneTask = async (task) => {
+          if (fatalError) {
+            failed += 1;
+            return;
+          }
+          try {
+            const fileHandle = await task.targetDirHandle.getFileHandle(task.filename, { create: true });
+            if (fatalError) {
+              failed += 1;
+              return;
+            }
+            const writable = await fileHandle.createWritable();
+            if (fatalError) {
+              await writable.abort?.().catch(() => {});
+              failed += 1;
+              return;
+            }
+            try {
+              await writable.write(task.item.result.blob);
+              if (fatalError) {
+                await writable.abort?.().catch(() => {});
+                failed += 1;
+                return;
+              }
+              await writable.close();
+            } catch (writeError) {
+              if (!firstError) firstError = errorMessage(writeError);
+              if (isFatalFolderExportError(writeError) && !fatalError) {
+                fatalError = writeError;
+              }
+              await writable.abort?.().catch(() => {});
+              throw writeError;
+            }
+            written += 1;
+            writtenIds.push(task.item.id);
+            touchedDirs.add(task.relDir);
+            if (task.wasRenamed) {
+              renamed += 1;
+            }
+            advanceProgress();
+          } catch (error) {
+            failed += 1;
+            if (!firstError) firstError = errorMessage(error);
+            if (isFatalFolderExportError(error) && !fatalError) {
+              fatalError = error;
+            }
+          }
+        };
+
+        const workers = Array.from({ length: concurrency }, async () => {
+          while (!fatalError && nextIndex < writeTasks.length) {
+            const task = writeTasks[nextIndex];
+            nextIndex += 1;
+            const pathKey = task.relDir ? `${task.relDir}/${task.filename}` : task.filename;
+            const prevLock = pathLocks.get(pathKey);
+            const run = prevLock ? prevLock.then(() => writeOneTask(task)) : writeOneTask(task);
+            pathLocks.set(pathKey, run);
+            try {
+              await run;
+            } finally {
+              if (pathLocks.get(pathKey) === run) pathLocks.delete(pathKey);
+            }
+          }
+        });
+        await Promise.all(workers);
+
+        if (nextIndex < writeTasks.length) {
+          failed += writeTasks.length - nextIndex;
+        }
+      }
     } finally {
+      if (writtenIds.length) {
+        forgetItems(writtenIds);
+      }
       folderExportActive = false;
       store.set({ folderExport: null });
     }
