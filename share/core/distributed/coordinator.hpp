@@ -66,7 +66,6 @@ struct PendingApproval {
     uint64_t id = 0;                       // monotonic id for resolve()
     std::string device_name;               // human-readable, from the request
     std::string fingerprint;               // 16-char hex of the phone's identity
-    std::array<uint8_t, 32> identity_pub;  // to add to TrustStore on approval
     // Resolution channel: set by resolve_approval(), read by the blocked handler.
     std::shared_ptr<std::promise<uint8_t>> verdict;  // 0=denied, 1=approved
 };
@@ -192,7 +191,6 @@ private:
     //                      handler's polled read fails, or the worker's
     //                      response send fails) or coordinator stop(); the
     //                      worker aborts inference at the next tile boundary.
-    //   connection_lost  — the transport failed mid-task (diagnostics only).
     //   done             — the worker finished its terminal response send.
     //   progress_pct/eta — latest inference progress written by the worker;
     //                      transmitted by the handler, one frame per poll tick.
@@ -204,7 +202,6 @@ private:
     // every socket write while a task is in flight.
     struct ClientTaskRun {
         std::atomic<bool> cancel{false};
-        std::atomic<bool> connection_lost{false};
         std::atomic<bool> done{false};
         std::atomic<int> progress_pct{-1};      // -1 = nothing new to send
         std::atomic<uint32_t> progress_eta{0};

@@ -1234,7 +1234,6 @@ void Coordinator::handle_client(std::stop_token st,
                     PendingApproval pa;
                     pa.device_name = req_device_name;
                     pa.fingerprint = req_fingerprint;
-                    pa.identity_pub = conn.peer_id_pub;
                     pa.verdict = std::make_shared<std::promise<uint8_t>>();
                     auto verdict = pa.verdict->get_future();
                     auto approval_wake = std::make_shared<WakeSignal>();
