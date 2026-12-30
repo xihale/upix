@@ -6,7 +6,7 @@ import { clamp, h, text } from './dom.js';
 import { COMPARE_MODES, computeLensGeometry, nextCompareMode } from './compare.js';
 import { icon } from './icons.js';
 import { formatDims, formatNum, formatSizeDelta, getBackends } from './format.js';
-import { extractDroppedFiles } from './folder-import.js';
+import { captureDroppedDataTransfer } from './folder-paths.js';
 import { progressBar } from './controls.js';
 import { formatPercent, t } from '../i18n/index.js';
 import { DEMO_SAMPLES } from '../sample.js';
@@ -1043,7 +1043,9 @@ export function mountStage({ host, dropTarget, store, actions }) {
     e.preventDefault();
     dragDepth = 0;
     delete host.dataset.drag;
-    const { files, fromDirectory } = await extractDroppedFiles(e.dataTransfer);
+    const snapshot = captureDroppedDataTransfer(e.dataTransfer);
+    const { walkDroppedSnapshot } = await import('./folder-import.js');
+    const { files, fromDirectory } = await walkDroppedSnapshot(snapshot);
     actions.addFiles(files, { fromDirectory });
   });
 }
