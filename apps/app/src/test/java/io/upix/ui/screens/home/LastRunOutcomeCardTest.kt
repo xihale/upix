@@ -291,4 +291,105 @@ class LastRunOutcomeCardTest {
         assertEquals("batch-fail", retriedFullBatchId)
         assertTrue(retriedFailedOnlyBatchId == null)
     }
+
+    @Test
+    fun completedOutcomeCardDisplaysGalleryStripAndActionCallbacks() {
+        val previewIndices = mutableListOf<Int>()
+        var shareCount = 0
+        var openOutputCount = 0
+        var dismissCount = 0
+
+        val outcome = LastRunOutcome(
+            taskId = "task-completed-1",
+            batchId = "batch-completed",
+            status = ProcessingStatus.COMPLETED,
+            modelName = "RealESRGAN_x4plus",
+            completedItems = 2,
+            totalItems = 2,
+            failedItems = 0,
+            outputUri = "content://outputs/1.png",
+            outputUris = listOf("content://outputs/1.png", "content://outputs/2.png"),
+            lastErrorMessage = null
+        )
+
+        composeRule.setContent {
+            UpixTheme(darkTheme = true) {
+                LastRunOutcomeCard(
+                    outcome = outcome,
+                    onPreview = { previewIndices += it },
+                    onShare = { shareCount += 1 },
+                    onOpenOutput = { openOutputCount += 1 },
+                    onRetry = {},
+                    onDismiss = { dismissCount += 1 }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("home_outcome_completed_card").assertIsDisplayed()
+        composeRule.onNodeWithText(appContext.getString(R.string.common_status_completed))
+            .assertIsDisplayed()
+        composeRule.onNodeWithTag("home_outcome_gallery_strip").assertIsDisplayed()
+
+        composeRule.onNodeWithText("2/2").performClick()
+        composeRule.onNodeWithText(appContext.getString(R.string.home_outcome_share_all))
+            .performClick()
+        composeRule.onNodeWithText(appContext.getString(R.string.hero_thumbnail_preview))
+            .performClick()
+        composeRule.onNodeWithText(appContext.getString(R.string.queue_open_output))
+            .performClick()
+        composeRule.onNodeWithText(appContext.getString(R.string.common_dismiss))
+            .performClick()
+
+        assertEquals(listOf(1, 0), previewIndices)
+        assertEquals(1, shareCount)
+        assertEquals(1, openOutputCount)
+        assertEquals(1, dismissCount)
+    }
+
+    @Test
+    fun pausedThermalOutcomeCardDisplaysSummaryAndActionCallbacks() {
+        var resumeCount = 0
+        var dismissCount = 0
+
+        val outcome = LastRunOutcome(
+            taskId = "task-paused-thermal-1",
+            batchId = "batch-paused",
+            status = ProcessingStatus.PAUSED_THERMAL,
+            modelName = "Real-ESRGANv3-anime",
+            completedItems = 4,
+            totalItems = 12,
+            pendingItems = 8,
+            failedItems = 0,
+            outputUri = null,
+            lastErrorMessage = null
+        )
+
+        composeRule.setContent {
+            UpixTheme(darkTheme = true) {
+                LastRunOutcomeCard(
+                    outcome = outcome,
+                    onPreview = {},
+                    onShare = {},
+                    onOpenOutput = {},
+                    onRetry = {},
+                    onResume = { resumeCount += 1 },
+                    onDismiss = { dismissCount += 1 }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("home_outcome_paused_thermal_card").assertIsDisplayed()
+        composeRule.onNodeWithText(appContext.getString(R.string.home_outcome_paused_thermal_title))
+            .assertIsDisplayed()
+        composeRule.onNodeWithText(appContext.getString(R.string.home_outcome_paused_thermal_body))
+            .assertIsDisplayed()
+
+        composeRule.onNodeWithText(appContext.getString(R.string.checkpoint_resume))
+            .performClick()
+        composeRule.onNodeWithText(appContext.getString(R.string.common_dismiss))
+            .performClick()
+
+        assertEquals(1, resumeCount)
+        assertEquals(1, dismissCount)
+    }
 }

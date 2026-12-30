@@ -3,7 +3,6 @@
 
 #include "ui/geist.hpp"
 #include "ui/icon_svg.hpp"
-#include "ui/motion.hpp"
 
 #include "imgui.h"
 
@@ -95,23 +94,16 @@ inline void drawIcon(ImDrawList* dl, const char* kind, ImVec2 center, float size
     };
     const float unit = size / 24.0f;
 
-    // Built-in dynamic (spinner) and custom procedural glyphs with no upstream
-    // Lucide SVG file are dispatched first so persistent UI controls never hit
-    // the SVG cache or filesystem. Static kinds fall through to
-    // desktop/assets/icons/<kind>.svg via drawSvgIconIfAvailable().
+    // Built-in custom procedural glyphs with no upstream Lucide SVG file are
+    // dispatched first so persistent UI controls never hit the SVG cache or
+    // filesystem. Static kinds fall through to desktop/assets/icons/<kind>.svg
+    // via drawSvgIconIfAvailable().
     if (std::strcmp(kind, "zoom-1x") == 0) {
         dl->AddRect(pt(3.5f, 5.5f), pt(20.5f, 18.5f), col, 3.0f * unit, 0, stroke);
         dl->AddLine(pt(8.5f, 9.0f), pt(8.5f, 15.0f), col, stroke);
         dl->AddCircleFilled(pt(12.0f, 10.5f), 0.9f * unit, col);
         dl->AddCircleFilled(pt(12.0f, 13.8f), 0.9f * unit, col);
         dl->AddLine(pt(15.5f, 9.0f), pt(15.5f, 15.0f), col, stroke);
-    } else if (std::strcmp(kind, "spinner") == 0) {
-        const bool animating = ImGui::GetCurrentContext() && !motion::reduceMotion();
-        const float a0 = animating ? static_cast<float>(ImGui::GetTime()) * 5.0f : 0.0f;
-        if (animating) motion::markMotionActive();
-        dl->PathClear();
-        dl->PathArcTo(center, 8.0f * unit, a0, a0 + 2.2f, 18);
-        dl->PathStroke(col, 0, stroke);
     } else if (std::strcmp(kind, "play-outline") == 0) {
         ImVec2 p[3] = {pt(6.5f, 4.8f), pt(19.0f, 12.0f), pt(6.5f, 19.2f)};
         dl->AddPolyline(p, 3, col, ImDrawFlags_Closed, stroke);

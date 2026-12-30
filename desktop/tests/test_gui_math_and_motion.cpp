@@ -1194,7 +1194,7 @@ int main() {
 
     // 13. Event-driven inference redraw gating: inference springs settle to
     //     hasActiveMotion() == false, and reduceMotion suppresses all motion
-    //     activity for springs, spinner icons, and busyArc.
+    //     activity for springs.
     {
         motion::beginHeadlessMotion(1);
         motion::reduceMotion() = false;
@@ -1269,40 +1269,6 @@ int main() {
 
         motion::reduceMotion() = false;
         motion::endHeadlessMotion();
-
-        // Spinner icon and busyArc gate markMotionActive() on !reduceMotion().
-        ImGuiContext* spinCtx = ImGui::CreateContext();
-        ImGuiIO& spinIo = ImGui::GetIO();
-        spinIo.DisplaySize = ImVec2(200.0f, 200.0f);
-        spinIo.DeltaTime = 1.0f / 60.0f;
-        spinIo.Fonts->AddFontDefault();
-        spinIo.Fonts->Build();
-
-        ImGui::NewFrame();
-        ImGui::Begin("##spin_probe");
-        ImDrawList* spinDl = ImGui::GetWindowDrawList();
-
-        motion::reduceMotion() = true;
-        motion::beginMotionFrame();
-        drawIcon(spinDl, "spinner", ImVec2(40.0f, 40.0f), 16.0f, hex(0xFFFFFF));
-        CHECK(!motion::hasActiveMotion());
-
-        motion::beginMotionFrame();
-        ctl::busyArc(spinDl, ImVec2(80.0f, 40.0f), 8.0f, hex(0xFFFFFF));
-        CHECK(!motion::hasActiveMotion());
-
-        motion::reduceMotion() = false;
-        motion::beginMotionFrame();
-        drawIcon(spinDl, "spinner", ImVec2(40.0f, 40.0f), 16.0f, hex(0xFFFFFF));
-        CHECK(motion::hasActiveMotion());
-
-        motion::beginMotionFrame();
-        ctl::busyArc(spinDl, ImVec2(80.0f, 40.0f), 8.0f, hex(0xFFFFFF));
-        CHECK(motion::hasActiveMotion());
-
-        ImGui::End();
-        ImGui::EndFrame();
-        ImGui::DestroyContext(spinCtx);
     }
 
     // 14. SVG negative cache & procedural-first icon dispatch:
@@ -1372,8 +1338,7 @@ int main() {
 
         // 14c. Procedural icons dispatch before SVG lookup even if matching .svg files exist.
         const char* const kProceduralIcons[] = {
-            "zoom-1x", "spinner", "play-outline", "win-minimize",
-            "win-maximize", "win-restore", "export",
+            "zoom-1x", "play-outline", "win-minimize", "win-maximize", "win-restore", "export",
         };
         for (const char* icon : kProceduralIcons) {
             writeSvg(icon, kMinimalSvg);

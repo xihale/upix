@@ -7,11 +7,10 @@ import { t } from '../../i18n/index.js';
 
 export const MAX_WASM_WORKERS = 16;
 export const DEFAULT_WASM_MEMORY_BUDGET_BYTES = 512 * 1024 * 1024;
-export const MIN_WASM_MEMORY_BUDGET_BYTES = 192 * 1024 * 1024;
-export const MAX_WASM_MEMORY_BUDGET_BYTES = 512 * 1024 * 1024;
-export const WASM_WORKER_OVERHEAD_BYTES = 32 * 1024 * 1024;
-export const WASM_WEIGHT_EXPANSION_FACTOR = 2;
-export const POWER_PREFERENCES = ['default', 'low-power', 'high-performance'];
+const MIN_WASM_MEMORY_BUDGET_BYTES = 192 * 1024 * 1024;
+const MAX_WASM_MEMORY_BUDGET_BYTES = 512 * 1024 * 1024;
+const WASM_WORKER_OVERHEAD_BYTES = 32 * 1024 * 1024;
+const WASM_WEIGHT_EXPANSION_FACTOR = 2;
 
 export function normalizePowerPreference(value) {
   const key = typeof value === 'string' ? value.trim().toLowerCase() : '';

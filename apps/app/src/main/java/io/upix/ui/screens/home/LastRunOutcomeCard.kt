@@ -6,7 +6,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.FlowRowScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.contentColorFor
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,10 +46,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.upix.R
 import io.upix.data.model.ProcessingStatus
@@ -111,152 +117,66 @@ private fun CompletedOutcomeCard(
     onOpenOutput: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val outputs = outcome.resolvedOutputUris
-    val isMultiOutput = outputs.size > 1
-    val canPreview = outputs.isNotEmpty() || outcome.batchId != null
-    val canShare = outputs.isNotEmpty() || outcome.batchId != null
-    val canOpenOutput = outcome.batchId != null
+    val capabilities = OutcomeOutputCapabilities.from(outcome)
 
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("home_outcome_completed_card"),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainer
+    OutcomeCardShell(
+        testTag = "home_outcome_completed_card",
+        containerColor = MaterialTheme.colorScheme.surfaceContainer
     ) {
-        Column(
-            modifier = Modifier.padding(Spacing.lg),
-            verticalArrangement = Arrangement.spacedBy(Spacing.md)
+        OutcomeCardHeader(
+            leadingIcon = {
+                OutcomeBadgeIcon(
+                    imageVector = Icons.Outlined.CheckCircle,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(Spacing.md),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.primaryContainer,
+            Text(
+                text = stringResource(R.string.common_status_completed),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = stringResource(
+                    R.string.home_outcome_completed_summary,
+                    outcome.completedItems,
+                    outcome.totalItems,
+                    outcome.modelName
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (capabilities.isMultiOutput) {
+            OutcomeGalleryStrip(
+                outputs = capabilities.outputs,
+                onPreview = onPreview
+            )
+        }
+
+        OutcomeActionFlowRow {
+            if (capabilities.canShare) {
+                OutcomeShareButton(
+                    isMultiOutput = capabilities.isMultiOutput,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Outlined.CheckCircle,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.xs)
-                ) {
-                    Text(
-                        text = stringResource(R.string.common_status_completed),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = stringResource(
-                            R.string.home_outcome_completed_summary,
-                            outcome.completedItems,
-                            outcome.totalItems,
-                            outcome.modelName
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                    onClick = onShare
+                )
             }
-
-            if (isMultiOutput) {
-                LazyRow(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("home_outcome_gallery_strip"),
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
-                ) {
-                    itemsIndexed(
-                        items = outputs,
-                        key = { index, uri -> "$index:$uri" }
-                    ) { index, uri ->
-                        OutputGalleryThumbnailTile(
-                            source = uri,
-                            index = index,
-                            total = outputs.size,
-                            size = 84.dp,
-                            onClick = { onPreview(index) }
-                        )
-                    }
-                }
+            if (capabilities.canPreview) {
+                OutcomePreviewButton(onClick = { onPreview(0) })
             }
-
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
-                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
-                itemVerticalAlignment = Alignment.CenterVertically
-            ) {
-                if (canShare) {
-                    FilledTonalButton(
-                        onClick = onShare,
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                        ),
-                        contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Share,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(Spacing.xs))
-                        Text(
-                            text = stringResource(
-                                if (isMultiOutput) R.string.home_outcome_share_all else R.string.common_share
-                            ),
-                            maxLines = 1
-                        )
-                    }
-                }
-                if (canPreview) {
-                    TextButton(
-                        onClick = { onPreview(0) },
-                        contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs)
-                    ) {
-                        Text(
-                            text = stringResource(R.string.hero_thumbnail_preview),
-                            maxLines = 1
-                        )
-                    }
-                }
-                if (canOpenOutput) {
-                    TextButton(
-                        onClick = onOpenOutput,
-                        contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs)
-                    ) {
-                        Text(
-                            text = stringResource(R.string.queue_open_output),
-                            maxLines = 1
-                        )
-                    }
-                }
-                TextButton(
-                    onClick = onDismiss,
-                    colors = ButtonDefaults.textButtonColors(
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                    ),
-                    contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs)
-                ) {
-                    Text(
-                        text = stringResource(R.string.common_dismiss),
-                        maxLines = 1
-                    )
-                }
+            if (capabilities.canOpenOutput) {
+                OutcomeOpenOutputButton(onClick = onOpenOutput)
             }
+            OutcomeDismissButton(
+                onClick = onDismiss,
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
@@ -266,7 +186,7 @@ internal fun OutputGalleryThumbnailTile(
     source: String,
     index: Int,
     total: Int,
-    size: androidx.compose.ui.unit.Dp,
+    size: Dp,
     onClick: () -> Unit
 ) {
     Box(modifier = Modifier.size(size)) {
@@ -308,11 +228,7 @@ private fun PartialFailureOutcomeCard(
     onRetry: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val outputs = outcome.resolvedOutputUris
-    val isMultiOutput = outputs.size > 1
-    val canPreview = outputs.isNotEmpty() || outcome.batchId != null
-    val canShare = outputs.isNotEmpty() || outcome.batchId != null
-    val canOpenOutput = outcome.batchId != null
+    val capabilities = OutcomeOutputCapabilities.from(outcome)
     val errorMessage = outcome.lastErrorMessage?.takeIf { it.isNotBlank() }
         ?: outcome.failureDetails.firstOrNull()?.errorMessage?.takeIf { it.isNotBlank() }
         ?: stringResource(R.string.processing_error_unknown_failure)
@@ -323,305 +239,203 @@ private fun PartialFailureOutcomeCard(
     }
     var detailsExpanded by rememberSaveable(outcome.taskId) { mutableStateOf(false) }
 
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("home_outcome_partial_failure_card"),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.tertiaryContainer,
+    OutcomeCardShell(
+        testTag = "home_outcome_partial_failure_card",
+        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
         contentColor = MaterialTheme.colorScheme.onTertiaryContainer
     ) {
-        Column(
-            modifier = Modifier.padding(Spacing.lg),
-            verticalArrangement = Arrangement.spacedBy(Spacing.md)
+        OutcomeCardHeader(
+            leadingIcon = {
+                OutcomeBadgeIcon(
+                    imageVector = Icons.Outlined.WarningAmber,
+                    containerColor = MaterialTheme.colorScheme.tertiary,
+                    contentColor = MaterialTheme.colorScheme.onTertiary
+                )
+            }
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(Spacing.md),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.tertiary,
-                    contentColor = MaterialTheme.colorScheme.onTertiary,
-                    modifier = Modifier.size(32.dp)
+            Text(
+                text = stringResource(R.string.common_status_partial_failure),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onTertiaryContainer
+            )
+            Text(
+                text = stringResource(
+                    R.string.home_outcome_partial_summary,
+                    outcome.completedItems,
+                    outcome.totalItems,
+                    failedCount,
+                    outcome.modelName
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (capabilities.isMultiOutput) {
+            OutcomeGalleryStrip(
+                outputs = capabilities.outputs,
+                onPreview = onPreview
+            )
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.72f),
+            contentColor = MaterialTheme.colorScheme.onSurface
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { detailsExpanded = !detailsExpanded }
+                        .testTag("home_outcome_failure_details_toggle")
+                        .padding(horizontal = Spacing.md, vertical = Spacing.sm),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = pluralStringResource(
+                            R.plurals.home_outcome_partial_failure_summary,
+                            failedCount,
+                            failedCount,
+                            errorMessage
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = stringResource(
+                                if (detailsExpanded) {
+                                    R.string.home_outcome_failure_details_hide
+                                } else {
+                                    R.string.home_outcome_failure_details_show
+                                }
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            maxLines = 1
+                        )
                         Icon(
-                            imageVector = Icons.Outlined.WarningAmber,
+                            imageVector = if (detailsExpanded) {
+                                Icons.Outlined.ExpandLess
+                            } else {
+                                Icons.Outlined.ExpandMore
+                            },
                             contentDescription = null,
-                            modifier = Modifier.size(20.dp)
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
-                Column(
+
+                AnimatedVisibility(visible = detailsExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("home_outcome_failure_details_list")
+                            .padding(
+                                start = Spacing.md,
+                                end = Spacing.md,
+                                bottom = Spacing.sm
+                            ),
+                        verticalArrangement = Arrangement.spacedBy(Spacing.xs)
+                    ) {
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                        )
+                        if (outcome.failureDetails.isNotEmpty()) {
+                            outcome.failureDetails.forEach { detail ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Text(
+                                        text = detail.displayName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = detail.errorMessage,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        } else {
+                            Text(
+                                text = errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(Spacing.xs)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutcomeRetryButton(
+                    isRetryFailedOnly = isRetryFailedOnly,
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    onClick = onRetry,
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.xs)
-                ) {
-                    Text(
-                        text = stringResource(R.string.common_status_partial_failure),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer
-                    )
-                    Text(
-                        text = stringResource(
-                            R.string.home_outcome_partial_summary,
-                            outcome.completedItems,
-                            outcome.totalItems,
-                            failedCount,
-                            outcome.modelName
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
-                        maxLines = 1,
+                    showIcon = true,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (capabilities.canShare) {
+                    OutcomeShareButton(
+                        isMultiOutput = capabilities.isMultiOutput,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        onClick = onShare,
+                        modifier = Modifier.weight(1f),
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
 
-            if (isMultiOutput) {
-                LazyRow(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("home_outcome_gallery_strip"),
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
-                ) {
-                    itemsIndexed(
-                        items = outputs,
-                        key = { index, uri -> "$index:$uri" }
-                    ) { index, uri ->
-                        OutputGalleryThumbnailTile(
-                            source = uri,
-                            index = index,
-                            total = outputs.size,
-                            size = 84.dp,
-                            onClick = { onPreview(index) }
-                        )
-                    }
+            OutcomeActionFlowRow {
+                if (capabilities.canPreview) {
+                    OutcomePreviewButton(
+                        onClick = { onPreview(0) },
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
                 }
-            }
-
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.72f),
-                contentColor = MaterialTheme.colorScheme.onSurface
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { detailsExpanded = !detailsExpanded }
-                            .testTag("home_outcome_failure_details_toggle")
-                            .padding(horizontal = Spacing.md, vertical = Spacing.sm),
-                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = pluralStringResource(
-                                R.plurals.home_outcome_partial_failure_summary,
-                                failedCount,
-                                failedCount,
-                                errorMessage
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = stringResource(
-                                    if (detailsExpanded) {
-                                        R.string.home_outcome_failure_details_hide
-                                    } else {
-                                        R.string.home_outcome_failure_details_show
-                                    }
-                                ),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.tertiary,
-                                maxLines = 1
-                            )
-                            Icon(
-                                imageVector = if (detailsExpanded) {
-                                    Icons.Outlined.ExpandLess
-                                } else {
-                                    Icons.Outlined.ExpandMore
-                                },
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.tertiary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-
-                    AnimatedVisibility(visible = detailsExpanded) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("home_outcome_failure_details_list")
-                                .padding(
-                                    start = Spacing.md,
-                                    end = Spacing.md,
-                                    bottom = Spacing.sm
-                                ),
-                            verticalArrangement = Arrangement.spacedBy(Spacing.xs)
-                        ) {
-                            HorizontalDivider(
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-                            )
-                            if (outcome.failureDetails.isNotEmpty()) {
-                                outcome.failureDetails.forEach { detail ->
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                                        verticalAlignment = Alignment.Top
-                                    ) {
-                                        Text(
-                                            text = detail.displayName,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Text(
-                                            text = detail.errorMessage,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.error,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            } else {
-                                Text(
-                                    text = errorMessage,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error
-                                )
-                            }
-                        }
-                    }
+                if (capabilities.canOpenOutput) {
+                    OutcomeOpenOutputButton(
+                        onClick = onOpenOutput,
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
                 }
-            }
-
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(Spacing.xs)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Button(
-                        onClick = onRetry,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("home_outcome_retry_button"),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                        ),
-                        contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Refresh,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(Spacing.xs))
-                        Text(
-                            text = stringResource(
-                                if (isRetryFailedOnly) {
-                                    R.string.queue_retry_failed_only
-                                } else {
-                                    R.string.common_retry
-                                }
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (canShare) {
-                        FilledTonalButton(
-                            onClick = onShare,
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                contentColor = MaterialTheme.colorScheme.onSurface
-                            ),
-                            contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Share,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(Spacing.xs))
-                            Text(
-                                text = stringResource(
-                                    if (isMultiOutput) R.string.home_outcome_share_all else R.string.common_share
-                                ),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
-                    itemVerticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (canPreview) {
-                        TextButton(
-                            onClick = { onPreview(0) },
-                            colors = ButtonDefaults.textButtonColors(
-                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer
-                            ),
-                            contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs)
-                        ) {
-                            Text(
-                                text = stringResource(R.string.hero_thumbnail_preview),
-                                maxLines = 1
-                            )
-                        }
-                    }
-                    if (canOpenOutput) {
-                        TextButton(
-                            onClick = onOpenOutput,
-                            colors = ButtonDefaults.textButtonColors(
-                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer
-                            ),
-                            contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs)
-                        ) {
-                            Text(
-                                text = stringResource(R.string.queue_open_output),
-                                maxLines = 1
-                            )
-                        }
-                    }
-                    TextButton(
-                        onClick = onDismiss,
-                        colors = ButtonDefaults.textButtonColors(
-                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.8f)
-                        ),
-                        contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs)
-                    ) {
-                        Text(
-                            text = stringResource(R.string.common_dismiss),
-                            maxLines = 1
-                        )
-                    }
-                }
+                OutcomeDismissButton(
+                    onClick = onDismiss,
+                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.8f)
+                )
             }
         }
     }
@@ -637,23 +451,13 @@ private fun FailedOutcomeCard(
     val errorMessage = outcome.lastErrorMessage?.takeIf { it.isNotBlank() }
         ?: stringResource(R.string.processing_error_unknown_failure)
 
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("home_outcome_failed_card"),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.errorContainer,
+    OutcomeCardShell(
+        testTag = "home_outcome_failed_card",
+        containerColor = MaterialTheme.colorScheme.errorContainer,
         contentColor = MaterialTheme.colorScheme.onErrorContainer
     ) {
-        Column(
-            modifier = Modifier.padding(Spacing.lg),
-            verticalArrangement = Arrangement.spacedBy(Spacing.md)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(Spacing.md),
-                verticalAlignment = Alignment.Top
-            ) {
+        OutcomeCardHeader(
+            leadingIcon = {
                 Icon(
                     imageVector = Icons.Outlined.ErrorOutline,
                     contentDescription = null,
@@ -662,78 +466,48 @@ private fun FailedOutcomeCard(
                         .padding(top = 2.dp)
                         .size(22.dp)
                 )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.xs)
-                ) {
-                    Text(
-                        text = stringResource(R.string.common_status_failed),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onErrorContainer
-                    )
-                    if (outcome.totalItems > 0) {
-                        Text(
-                            text = stringResource(
-                                R.string.home_outcome_failed_counts,
-                                outcome.completedItems,
-                                outcome.totalItems,
-                                outcome.failedItems
-                            ),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Text(
-                        text = errorMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+            },
+            verticalAlignment = Alignment.Top
+        ) {
+            Text(
+                text = stringResource(R.string.common_status_failed),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+            if (outcome.totalItems > 0) {
+                Text(
+                    text = stringResource(
+                        R.string.home_outcome_failed_counts,
+                        outcome.completedItems,
+                        outcome.totalItems,
+                        outcome.failedItems
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
+            Text(
+                text = errorMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Button(
-                    onClick = onRetry,
-                    modifier = Modifier.testTag("home_outcome_retry_button"),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError
-                    ),
-                    contentPadding = PaddingValues(horizontal = Spacing.lg, vertical = Spacing.xs)
-                ) {
-                    Text(
-                        text = stringResource(
-                            if (isRetryFailedOnly) {
-                                R.string.queue_retry_failed_only
-                            } else {
-                                R.string.common_retry
-                            }
-                        ),
-                        maxLines = 1
-                    )
-                }
-                Spacer(modifier = Modifier.weight(1f))
-                TextButton(
-                    onClick = onDismiss,
-                    colors = ButtonDefaults.textButtonColors(
-                        contentColor = MaterialTheme.colorScheme.onErrorContainer
-                    ),
-                    contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs)
-                ) {
-                    Text(
-                        text = stringResource(R.string.common_dismiss),
-                        maxLines = 1
-                    )
-                }
-            }
+        OutcomePrimaryWithDismissRow(
+            onDismiss = onDismiss,
+            dismissContentColor = MaterialTheme.colorScheme.onErrorContainer
+        ) {
+            OutcomeRetryButton(
+                isRetryFailedOnly = isRetryFailedOnly,
+                containerColor = MaterialTheme.colorScheme.error,
+                contentColor = MaterialTheme.colorScheme.onError,
+                onClick = onRetry,
+                horizontalPadding = Spacing.lg
+            )
         }
     }
 }
@@ -746,106 +520,351 @@ private fun PausedThermalOutcomeCard(
 ) {
     val pendingItems = outcome.pendingItems.coerceAtLeast(0)
 
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("home_outcome_paused_thermal_card"),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainer
+    OutcomeCardShell(
+        testTag = "home_outcome_paused_thermal_card",
+        containerColor = MaterialTheme.colorScheme.surfaceContainer
     ) {
-        Column(
-            modifier = Modifier.padding(Spacing.lg),
-            verticalArrangement = Arrangement.spacedBy(Spacing.md)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(Spacing.md),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.secondaryContainer,
+        OutcomeCardHeader(
+            leadingIcon = {
+                OutcomeBadgeIcon(
+                    imageVector = Icons.Outlined.DeviceThermostat,
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Outlined.DeviceThermostat,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.xs)
-                ) {
-                    Text(
-                        text = stringResource(R.string.home_outcome_paused_thermal_title),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = pluralStringResource(
-                            R.plurals.home_outcome_paused_thermal_summary,
-                            pendingItems,
-                            outcome.completedItems,
-                            outcome.totalItems,
-                            pendingItems,
-                            outcome.modelName
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                    badgeSize = 36.dp
+                )
             }
-
+        ) {
             Text(
-                text = stringResource(R.string.home_outcome_paused_thermal_body),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = stringResource(R.string.home_outcome_paused_thermal_title),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface
             )
+            Text(
+                text = pluralStringResource(
+                    R.plurals.home_outcome_paused_thermal_summary,
+                    pendingItems,
+                    outcome.completedItems,
+                    outcome.totalItems,
+                    pendingItems,
+                    outcome.modelName
+                ),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                verticalAlignment = Alignment.CenterVertically
+        Text(
+            text = stringResource(R.string.home_outcome_paused_thermal_body),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        OutcomePrimaryWithDismissRow(
+            onDismiss = onDismiss,
+            dismissContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+        ) {
+            FilledTonalButton(
+                onClick = onResume,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                ),
+                contentPadding = PaddingValues(horizontal = Spacing.lg, vertical = Spacing.xs)
             ) {
-                FilledTonalButton(
-                    onClick = onResume,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                    ),
-                    contentPadding = PaddingValues(horizontal = Spacing.lg, vertical = Spacing.xs)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.PlayArrow,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(Spacing.xs))
-                    Text(
-                        text = stringResource(R.string.checkpoint_resume),
-                        maxLines = 1
-                    )
-                }
-                Spacer(modifier = Modifier.weight(1f))
-                TextButton(
-                    onClick = onDismiss,
-                    colors = ButtonDefaults.textButtonColors(
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                    ),
-                    contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs)
-                ) {
-                    Text(
-                        text = stringResource(R.string.common_dismiss),
-                        maxLines = 1
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Outlined.PlayArrow,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(Spacing.xs))
+                Text(
+                    text = stringResource(R.string.checkpoint_resume),
+                    maxLines = 1
+                )
             }
         }
     }
+}
+
+private data class OutcomeOutputCapabilities(
+    val outputs: List<String>,
+    val isMultiOutput: Boolean,
+    val canPreview: Boolean,
+    val canShare: Boolean,
+    val canOpenOutput: Boolean
+) {
+    companion object {
+        fun from(outcome: LastRunOutcome): OutcomeOutputCapabilities {
+            val outputs = outcome.resolvedOutputUris
+            val hasOutputOrBatch = outputs.isNotEmpty() || outcome.batchId != null
+            return OutcomeOutputCapabilities(
+                outputs = outputs,
+                isMultiOutput = outputs.size > 1,
+                canPreview = hasOutputOrBatch,
+                canShare = hasOutputOrBatch,
+                canOpenOutput = outcome.batchId != null
+            )
+        }
+    }
+}
+
+@Composable
+private fun OutcomeCardShell(
+    testTag: String,
+    containerColor: Color,
+    contentColor: Color = contentColorFor(containerColor),
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(testTag),
+        shape = MaterialTheme.shapes.medium,
+        color = containerColor,
+        contentColor = contentColor
+    ) {
+        Column(
+            modifier = Modifier.padding(Spacing.lg),
+            verticalArrangement = Arrangement.spacedBy(Spacing.md),
+            content = content
+        )
+    }
+}
+
+@Composable
+private fun OutcomeCardHeader(
+    leadingIcon: @Composable () -> Unit,
+    verticalAlignment: Alignment.Vertical = Alignment.CenterVertically,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+        verticalAlignment = verticalAlignment
+    ) {
+        leadingIcon()
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+            content = content
+        )
+    }
+}
+
+@Composable
+private fun OutcomeBadgeIcon(
+    imageVector: ImageVector,
+    containerColor: Color,
+    contentColor: Color,
+    badgeSize: Dp = 32.dp
+) {
+    Surface(
+        shape = CircleShape,
+        color = containerColor,
+        contentColor = contentColor,
+        modifier = Modifier.size(badgeSize)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = imageVector,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun OutcomeGalleryStrip(
+    outputs: List<String>,
+    onPreview: (Int) -> Unit
+) {
+    LazyRow(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("home_outcome_gallery_strip"),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+    ) {
+        itemsIndexed(
+            items = outputs,
+            key = { index, uri -> "$index:$uri" }
+        ) { index, uri ->
+            OutputGalleryThumbnailTile(
+                source = uri,
+                index = index,
+                total = outputs.size,
+                size = 84.dp,
+                onClick = { onPreview(index) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun OutcomeActionFlowRow(
+    content: @Composable FlowRowScope.() -> Unit
+) {
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+        itemVerticalAlignment = Alignment.CenterVertically,
+        content = content
+    )
+}
+
+@Composable
+private fun OutcomePrimaryWithDismissRow(
+    onDismiss: () -> Unit,
+    dismissContentColor: Color,
+    primaryAction: @Composable () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        primaryAction()
+        Spacer(modifier = Modifier.weight(1f))
+        OutcomeDismissButton(
+            onClick = onDismiss,
+            contentColor = dismissContentColor,
+            horizontalPadding = Spacing.md
+        )
+    }
+}
+
+@Composable
+private fun OutcomeShareButton(
+    isMultiOutput: Boolean,
+    containerColor: Color,
+    contentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    overflow: TextOverflow = TextOverflow.Clip
+) {
+    FilledTonalButton(
+        onClick = onClick,
+        modifier = modifier,
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = containerColor,
+            contentColor = contentColor
+        ),
+        contentPadding = PaddingValues(horizontal = Spacing.md, vertical = Spacing.xs)
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.Share,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp)
+        )
+        Spacer(modifier = Modifier.width(Spacing.xs))
+        Text(
+            text = stringResource(
+                if (isMultiOutput) R.string.home_outcome_share_all else R.string.common_share
+            ),
+            maxLines = 1,
+            overflow = overflow
+        )
+    }
+}
+
+@Composable
+private fun OutcomeRetryButton(
+    isRetryFailedOnly: Boolean,
+    containerColor: Color,
+    contentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    showIcon: Boolean = false,
+    horizontalPadding: Dp = Spacing.md,
+    overflow: TextOverflow = TextOverflow.Clip
+) {
+    Button(
+        onClick = onClick,
+        modifier = modifier.testTag("home_outcome_retry_button"),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = containerColor,
+            contentColor = contentColor
+        ),
+        contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = Spacing.xs)
+    ) {
+        if (showIcon) {
+            Icon(
+                imageVector = Icons.Outlined.Refresh,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(Spacing.xs))
+        }
+        Text(
+            text = stringResource(
+                if (isRetryFailedOnly) {
+                    R.string.queue_retry_failed_only
+                } else {
+                    R.string.common_retry
+                }
+            ),
+            maxLines = 1,
+            overflow = overflow
+        )
+    }
+}
+
+@Composable
+private fun OutcomeTextActionButton(
+    label: String,
+    onClick: () -> Unit,
+    contentColor: Color = Color.Unspecified,
+    horizontalPadding: Dp = Spacing.sm
+) {
+    TextButton(
+        onClick = onClick,
+        colors = ButtonDefaults.textButtonColors(contentColor = contentColor),
+        contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = Spacing.xs)
+    ) {
+        Text(
+            text = label,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun OutcomePreviewButton(
+    onClick: () -> Unit,
+    contentColor: Color = Color.Unspecified
+) {
+    OutcomeTextActionButton(
+        label = stringResource(R.string.hero_thumbnail_preview),
+        onClick = onClick,
+        contentColor = contentColor
+    )
+}
+
+@Composable
+private fun OutcomeOpenOutputButton(
+    onClick: () -> Unit,
+    contentColor: Color = Color.Unspecified
+) {
+    OutcomeTextActionButton(
+        label = stringResource(R.string.queue_open_output),
+        onClick = onClick,
+        contentColor = contentColor
+    )
+}
+
+@Composable
+private fun OutcomeDismissButton(
+    onClick: () -> Unit,
+    contentColor: Color,
+    horizontalPadding: Dp = Spacing.sm
+) {
+    OutcomeTextActionButton(
+        label = stringResource(R.string.common_dismiss),
+        onClick = onClick,
+        contentColor = contentColor,
+        horizontalPadding = horizontalPadding
+    )
 }

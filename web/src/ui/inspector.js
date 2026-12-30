@@ -41,6 +41,12 @@ export function shouldShowAvifFallbackNotice(outputFormat, activeItem) {
   return isFollowOutputFormat(outputFormat) && inferInputFormat(activeItem) === 'avif';
 }
 
+export function getCopyShortcutText(nav) {
+  const target = arguments.length > 0 ? nav : (typeof navigator !== 'undefined' ? navigator : undefined);
+  const isMac = Boolean(target && /Mac|iPhone|iPad|iPod/i.test(target.userAgentData?.platform || target.userAgent || ''));
+  return isMac ? '⌘C' : 'Ctrl+C';
+}
+
 export function mountInspector({ host, store, actions }) {
   host.classList.add('inspector');
   const picker = mountModelPicker({ store, actions });
@@ -437,8 +443,7 @@ export function mountInspector({ host, store, actions }) {
       actions.startProcessing();
     },
   }, ctaLabel);
-  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
-  const copyShortcutText = isMac ? '⌘C' : 'Ctrl+C';
+  const copyShortcutText = getCopyShortcutText();
   const copyLabel = h('span', {}, t('inspector.copyImage'));
   const copyKbd = h('span', { class: 'btn-kbd mono', 'aria-hidden': 'true' }, copyShortcutText);
   const copyBtn = h('button', {

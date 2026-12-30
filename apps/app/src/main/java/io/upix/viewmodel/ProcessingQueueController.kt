@@ -548,7 +548,6 @@ internal class ProcessingQueueController(
         val started = viewModel.startProcessingInternal(
             imagePath = nextBatch.source,
             modelName = nextBatch.modelName,
-            distributedMode = effectiveDistributedMode,
             outputDirectoryUri = nextBatch.outputDirectoryUri,
             overwriteOriginal = nextBatch.overwriteOriginal,
             backupOriginal = nextBatch.backupOriginal,

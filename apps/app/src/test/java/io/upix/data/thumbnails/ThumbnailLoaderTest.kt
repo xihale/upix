@@ -477,6 +477,108 @@ class ThumbnailLoaderTest {
         assertEquals(IntSize(3840, 2160), dimensions)
     }
 
+    @Test
+    fun readImageDimensionsWithLimit_seekableExifRotatedContentUri_usesSingleOpenFileDescriptor() {
+        val context = RuntimeEnvironment.getApplication()
+        val authority = "io.upix.test.dims.seekable.exif"
+        val imageFile = createGridJpeg("dims_rotated90.jpg", ExifInterface.ORIENTATION_ROTATE_90)
+        val openFileCalls = AtomicInteger(0)
+        ThumbnailMemoryCache.evictAll()
+
+        registerProvider(
+            context = context,
+            authority = authority,
+            onOpenFile = { _ ->
+                openFileCalls.incrementAndGet()
+                ParcelFileDescriptor.open(imageFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+        )
+
+        val uri = Uri.parse("content://$authority/dims_rotated90.jpg")
+        val dimensions = runBlocking {
+            readImageDimensionsWithLimit(context = context, source = uri.toString())
+        }
+
+        assertEquals(IntSize(16, 24), dimensions)
+        assertEquals(
+            "Seekable EXIF-rotated dimension read should open exactly one file descriptor",
+            1,
+            openFileCalls.get()
+        )
+    }
+
+    @Test
+    fun readImageDimensionsWithLimit_nonSeekablePipe_fallsBackToStreamsWithExifRotation() {
+        val context = RuntimeEnvironment.getApplication()
+        val authority = "io.upix.test.dims.pipe.exif"
+        val imageBytes = createGridJpeg("dims_pipe_rotated90.jpg", ExifInterface.ORIENTATION_ROTATE_90).readBytes()
+        val openFileCalls = AtomicInteger(0)
+        ThumbnailMemoryCache.evictAll()
+
+        registerProvider(
+            context = context,
+            authority = authority,
+            onOpenFile = { _ ->
+                val callIdx = openFileCalls.incrementAndGet()
+                val fifo = File(tempFolder.root, "dims-pipe-$callIdx.fifo")
+                val mkfifoExit = ProcessBuilder("mkfifo", fifo.absolutePath).start().waitFor()
+                assertEquals("mkfifo should succeed", 0, mkfifoExit)
+                thread(start = true, isDaemon = true) {
+                    runCatching {
+                        fifo.outputStream().use { out ->
+                            out.write(imageBytes)
+                        }
+                    }
+                }
+                ParcelFileDescriptor.open(fifo, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+        )
+
+        val uri = Uri.parse("content://$authority/dims_pipe_rotated90.jpg")
+        val dimensions = runBlocking {
+            readImageDimensionsWithLimit(context = context, source = uri.toString())
+        }
+
+        assertEquals(IntSize(16, 24), dimensions)
+        assertTrue(
+            "Non-seekable pipe dimension read should fall back to stream opens, got ${openFileCalls.get()}",
+            openFileCalls.get() >= 3
+        )
+    }
+
+    @Test
+    fun readImageDimensionsWithLimit_nullOpenFileDescriptor_fallsBackToStreamsWithExifRotation() {
+        val context = RuntimeEnvironment.getApplication()
+        val authority = "io.upix.test.dims.nullfd.exif"
+        val imageFile = createGridJpeg("dims_nullfd_rotated90.jpg", ExifInterface.ORIENTATION_ROTATE_90)
+        val openCalls = AtomicInteger(0)
+        ThumbnailMemoryCache.evictAll()
+
+        registerProvider(
+            context = context,
+            authority = authority,
+            onOpenFile = { _ ->
+                if (openCalls.incrementAndGet() == 1) {
+                    null
+                } else {
+                    ParcelFileDescriptor.open(imageFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                }
+            }
+        )
+
+        val uri = Uri.parse("content://$authority/dims_nullfd_rotated90.jpg")
+        val dimensions = runBlocking {
+            readImageDimensionsWithLimit(context = context, source = uri.toString())
+        }
+
+        assertEquals(IntSize(16, 24), dimensions)
+        assertEquals(
+            "Expected 1 null openFileDescriptor attempt plus 2 fallback stream opens",
+            3,
+            openCalls.get()
+        )
+    }
+
     private fun createSolidJpeg(name: String, width: Int, height: Int, orientation: Int): File {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
             eraseColor(Color.rgb(42, 128, 200))
