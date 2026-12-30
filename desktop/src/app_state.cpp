@@ -80,9 +80,9 @@ void AppState::initRuntime() {
             post([this, fp = std::move(card.fingerprint), ips = std::move(card.addresses),
                   trusted = std::move(trusted)]() mutable {
                 if (snap_.host.fingerprint.empty()) snap_.host.fingerprint = std::move(fp);
-                if (snap_.host.ips.empty()) snap_.host.ips = std::move(ips);
+                if (snap_.host.ips.empty()) detail::cowAssign(snap_.host.ips, std::move(ips));
                 if (snap_.host.trusted_devices.empty() && !snap_.host.running) {
-                    snap_.host.trusted_devices = std::move(trusted);
+                    detail::cowAssign(snap_.host.trusted_devices, std::move(trusted));
                 }
             });
         } catch (...) {}
@@ -131,19 +131,76 @@ void AppState::notifyWakeup() {
     if (cb) cb();
 }
 
-void AppState::publishLocked() {
-    updatePresetDirtyLocked();
+void AppState::resetJobState(bool preserveOutputs) {
+    SharedSlice<std::string> prevOutputs;
+    const bool hadOutputs = !snap_.job.outputs.empty();
+    const std::uint64_t prevSeq = snap_.job.outputs_seq;
+    if (preserveOutputs) {
+        prevOutputs = snap_.job.outputs;
+    }
+    snap_.job = JobState{};
+    if (preserveOutputs) {
+        snap_.job.outputs = std::move(prevOutputs);
+        snap_.job.outputs_seq = prevSeq;
+    } else {
+        job_outputs_set_.clear();
+        snap_.job.outputs_seq = hadOutputs ? ++outputs_seq_ : prevSeq;
+    }
+}
+
+bool AppState::appendJobOutput(const std::string& path) {
+    if (!job_outputs_set_.insert(path).second) {
+        return false;
+    }
+    detail::cowMutate(snap_.job.outputs).push_back(path);
+    snap_.job.outputs_seq = ++outputs_seq_;
+    return true;
+}
+
+void AppState::setJobOutputs(std::vector<std::string> outputs) {
+    job_outputs_set_.clear();
+    job_outputs_set_.reserve(outputs.size());
+    std::vector<std::string> deduped;
+    deduped.reserve(outputs.size());
+    for (auto& out : outputs) {
+        if (job_outputs_set_.insert(out).second) {
+            deduped.push_back(std::move(out));
+        }
+    }
+    detail::cowAssign(snap_.job.outputs, std::move(deduped));
+    snap_.job.outputs_seq = ++outputs_seq_;
+}
+
+void AppState::recomputeInputCountersLocked() {
     std::size_t doneCnt = 0;
     std::size_t failedCnt = 0;
-    bool hasBatch = false;
+    std::size_t batchCnt = 0;
     for (const auto& it : snap_.inputs) {
         if (it.status_kind == 2 && !it.skipped) ++doneCnt;
         if (it.status_kind == 3) ++failedCnt;
-        if (!it.batch_root.empty()) hasBatch = true;
+        if (!it.batch_root.empty()) ++batchCnt;
     }
     snap_.done_count = doneCnt;
     snap_.failed_count = failedCnt;
-    snap_.has_batch_root = hasBatch;
+    batch_root_count_ = batchCnt;
+    snap_.has_batch_root = (batchCnt > 0);
+}
+
+void AppState::resetFailedInputsLocked() {
+    for (std::size_t i = 0; i < snap_.inputs.size(); ++i) {
+        if (snap_.inputs[i].status_kind == 3) {
+            mutateInputItem(i, [](InputItem& inp) {
+                inp.status_kind = 0;
+                inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
+                inp.error_message.clear();
+                inp.error_detail.clear();
+            });
+        }
+    }
+}
+
+void AppState::publishLocked() {
+    updatePresetDirtyLocked();
     published_ = std::make_shared<const Snapshot>(snap_);
     dirty_.store(true, std::memory_order_release);
     notifyWakeup();
@@ -282,7 +339,7 @@ void AppState::ensureGpuDevicesLoaded() {
             }
             if (!alive->load(std::memory_order_acquire)) return;
             post([this, gpus = std::move(gpus)]() mutable {
-                snap_.gpu_devices = std::move(gpus);
+                detail::cowAssign(snap_.gpu_devices, std::move(gpus));
                 if (snap_.gpu_id >= 0) {
                     const bool found = std::any_of(
                         snap_.gpu_devices.begin(), snap_.gpu_devices.end(),
@@ -302,7 +359,7 @@ void AppState::ensureGpuDevicesLoaded() {
                         if (found) validIds.push_back(id);
                     }
                     if (validIds.size() != snap_.gpu_ids.size()) {
-                        snap_.gpu_ids = std::move(validIds);
+                        detail::cowAssign(snap_.gpu_ids, std::move(validIds));
                         scheduleSavePrefs();
                     }
                 }
@@ -313,21 +370,21 @@ void AppState::ensureGpuDevicesLoaded() {
 }
 
 std::string AppState::buildDiagnosticReport() const {
-    const Snapshot cur = snapshot();
+    const auto cur = snapshotPtr();
     DiagnosticInfo info;
-    info.version = cur.version;
-    info.gpu = cur.gpu;
-    info.gpu_id = cur.gpu_id;
-    info.auto_multi_gpu = cur.auto_multi_gpu;
-    info.gpu_ids = cur.gpu_ids;
-    info.bit_depth = cur.bit_depth;
-    info.gpu_devices.reserve(cur.gpu_devices.size());
-    for (const auto& d : cur.gpu_devices) {
+    info.version = cur->version;
+    info.gpu = cur->gpu;
+    info.gpu_id = cur->gpu_id;
+    info.auto_multi_gpu = cur->auto_multi_gpu;
+    info.gpu_ids = cur->gpu_ids.vec();
+    info.bit_depth = cur->bit_depth;
+    info.gpu_devices.reserve(cur->gpu_devices.size());
+    for (const auto& d : cur->gpu_devices) {
         info.gpu_devices.push_back({d.device_index, d.name, d.memory_mb});
     }
-    info.tile_size = cur.tile_size;
-    info.models_dir = cur.models_dir;
-    info.logs_dir = cur.logs_dir;
+    info.tile_size = cur->tile_size;
+    info.models_dir = cur->models_dir;
+    info.logs_dir = cur->logs_dir;
     return formatDiagnosticReport(info, upix::Logger::instance().recent_lines());
 }
 
@@ -336,217 +393,222 @@ void AppState::applyFixture(const std::string& state) {
     fake_mode_ = true;
     const std::string keepLang = snap_.language;
     snap_ = Snapshot{};
+    job_outputs_set_.clear();
+    batch_root_count_ = 0;
+    snap_.job.outputs_seq = ++outputs_seq_;
     snap_.language = keepLang;
 #ifdef UPIX_VERSION
     snap_.version = UPIX_VERSION;
 #endif
     snap_.models_dir = "/home/xihale/.local/share/upix/models";
     snap_.logs_dir = "/home/xihale/.config/upix/logs";
-    snap_.presets = detail::builtinWorkflowPresets();
+    detail::cowAssign(snap_.presets, detail::builtinWorkflowPresets());
     snap_.active_preset_id = "builtin:anime-2x-webp";
     snap_.model = "AnimeSharp-x4";
-    snap_.installed = {
-        {"Real-ESRGANv3-anime-x2", "anime-x2", 2, "1.8 MB", "动漫", false, false},
-        {"Real-ESRGANv3-anime-x4", "anime-x4", 4, "31.4 MB", "动漫", true, false},
-        {"Real-ESRGANv3-general-x4", "general-x4", 4, "32.0 MB", "综合", false, false},
-        {"AnimeSharp-x4", "AnimeSharp-x4", 4, "31.2 MB", "动漫", true, false},
-        {"Real-CUGAN-denoise-x2", "Real-CUGAN-denoise-x2", 2, "2.4 MB", "动漫", false, false},
-        {"Remacri-x4", "Remacri-x4", 4, "31.1 MB", "照片", false, false},
-    };
-    snap_.remote = {
-        {"Real-CUGAN-pro-conservative-x2", "conservative-x2", 2, "2.4 MB", "动漫", false, true},
-        {"Real-CUGAN-pro-denoise-x3", "denoise-x3", 3, "4.1 MB", "动漫", false, true},
-        {"BSRGAN-x4", "BSRGAN-x4", 4, "32.0 MB", "修复", false, true},
-        {"DeJPG-RealPLKSR-x1", "DeJPG-RealPLKSR-x1", 1, "13.0 MB", "修复", false, true},
-        {"UltraSharp-x4", "UltraSharp-x4", 4, "31.2 MB", "照片", true, true},
-    };
+    detail::cowAssign(snap_.installed,
+                      {
+                          {"Real-ESRGANv3-anime-x2", "anime-x2", 2, "1.8 MB", "动漫", false, false},
+                          {"Real-ESRGANv3-anime-x4", "anime-x4", 4, "31.4 MB", "动漫", true, false},
+                          {"Real-ESRGANv3-general-x4", "general-x4", 4, "32.0 MB", "综合", false, false},
+                          {"AnimeSharp-x4", "AnimeSharp-x4", 4, "31.2 MB", "动漫", true, false},
+                          {"Real-CUGAN-denoise-x2", "Real-CUGAN-denoise-x2", 2, "2.4 MB", "动漫", false, false},
+                          {"Remacri-x4", "Remacri-x4", 4, "31.1 MB", "照片", false, false},
+                      });
+    detail::cowAssign(snap_.remote,
+                      {
+                          {"Real-CUGAN-pro-conservative-x2", "conservative-x2", 2, "2.4 MB", "动漫", false, true},
+                          {"Real-CUGAN-pro-denoise-x3", "denoise-x3", 3, "4.1 MB", "动漫", false, true},
+                          {"BSRGAN-x4", "BSRGAN-x4", 4, "32.0 MB", "修复", false, true},
+                          {"DeJPG-RealPLKSR-x1", "DeJPG-RealPLKSR-x1", 1, "13.0 MB", "修复", false, true},
+                          {"UltraSharp-x4", "UltraSharp-x4", 4, "31.2 MB", "照片", true, true},
+                      });
     rebuildModelGroups();
     snap_.daemon = {true, false, 4321, 300, upix::i18n::tr(upix::i18n::Key::DaemonReady), -1};
     snap_.host.fingerprint = "EC61F2B66D4C25C4";
-    snap_.host.ips = {"192.168.0.126", "10.210.210.2"};
+    detail::cowAssign(snap_.host.ips, {"192.168.0.126", "10.210.210.2"});
     snap_.host.port = 9527;
-    snap_.host.trusted_devices = {
-        {"Pixel 9 Pro", "EC61 · F2B6 · 6D4C · 25C4", true},
-        {"Xiaomi 14 Ultra", "89A4 · C012 · 77D1 · 11F0", false},
-    };
+    detail::cowAssign(snap_.host.trusted_devices, {
+                                                      {"Pixel 9 Pro", "EC61 · F2B6 · 6D4C · 25C4", true},
+                                                      {"Xiaomi 14 Ultra", "89A4 · C012 · 77D1 · 11F0", false},
+                                                  });
 
     if (state == "default" || state == "picked") {
-        snap_.inputs = {
-            {1,
-             "scene.png",
-             "scene.png",
-             "",
-             "",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             upix::i18n::tr(upix::i18n::Key::StatusPending),
-             0,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {2,
-             "portrait_02.jpg",
-             "portrait_02.jpg",
-             "",
-             "",
-             false,
-             1,
-             1280,
-             720,
-             false,
-             0,
-             false,
-             0,
-             upix::i18n::tr(upix::i18n::Key::StatusPending),
-             0,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {3,
-             "wallpaper_03.webp",
-             "wallpaper_03.webp",
-             "",
-             "",
-             false,
-             1,
-             1920,
-             1080,
-             false,
-             0,
-             false,
-             0,
-             upix::i18n::tr(upix::i18n::Key::StatusPending),
-             0,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-        };
+        detail::cowAssignInputs(snap_.inputs, {
+                                                  {1,
+                                                   "scene.png",
+                                                   "scene.png",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::StatusPending),
+                                                   0,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {2,
+                                                   "portrait_02.jpg",
+                                                   "portrait_02.jpg",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   1280,
+                                                   720,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::StatusPending),
+                                                   0,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {3,
+                                                   "wallpaper_03.webp",
+                                                   "wallpaper_03.webp",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   1920,
+                                                   1080,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::StatusPending),
+                                                   0,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                              });
     } else if (state == "running") {
         snap_.format = "avif";
         snap_.quality = 88;
         snap_.custom_out_dir = "~/Pictures/Exports";
-        snap_.inputs = {
-            {1,
-             "shot_01.png",
-             "shot_01.png",
-             "",
-             "shot_01_out.avif",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             "4× · 0.8s",
-             2,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {2,
-             "shot_02.png",
-             "shot_02.png",
-             "",
-             "shot_02_out.avif",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             "4× · 0.9s",
-             2,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {3,
-             "shot_03.png",
-             "shot_03.png",
-             "",
-             "",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             "75% · 18/24",
-             1,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {4,
-             "shot_04.png",
-             "shot_04.png",
-             "",
-             "",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             "640×427",
-             0,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {5,
-             "shot_05.png",
-             "shot_05.png",
-             "",
-             "",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             "640×427",
-             0,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-        };
+        detail::cowAssignInputs(snap_.inputs, {
+                                                  {1,
+                                                   "shot_01.png",
+                                                   "shot_01.png",
+                                                   "",
+                                                   "shot_01_out.avif",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   "4× · 0.8s",
+                                                   2,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {2,
+                                                   "shot_02.png",
+                                                   "shot_02.png",
+                                                   "",
+                                                   "shot_02_out.avif",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   "4× · 0.9s",
+                                                   2,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {3,
+                                                   "shot_03.png",
+                                                   "shot_03.png",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   "75% · 18/24",
+                                                   1,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {4,
+                                                   "shot_04.png",
+                                                   "shot_04.png",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   "640×427",
+                                                   0,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {5,
+                                                   "shot_05.png",
+                                                   "shot_05.png",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   "640×427",
+                                                   0,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                              });
         snap_.active_input = 2;
         snap_.job.phase = JobPhase::Running;
         snap_.job.index = 3;
@@ -557,29 +619,29 @@ void AppState::applyFixture(const std::string& state) {
         snap_.job.eta_sec = 2;
         snap_.job.current_file = "shot_03.png";
     } else if (state == "done") {
-        snap_.inputs = {
-            {1,
-             "__fixture_before__",
-             "scene.png",
-             "",
-             "__fixture_after__",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             "4× · 0.84s",
-             2,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-        };
+        detail::cowAssignInputs(snap_.inputs, {
+                                                  {1,
+                                                   "__fixture_before__",
+                                                   "scene.png",
+                                                   "",
+                                                   "__fixture_after__",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   "4× · 0.84s",
+                                                   2,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                              });
         snap_.job.phase = JobPhase::Done;
         snap_.job.index = 1;
         snap_.job.total = 1;
@@ -590,121 +652,121 @@ void AppState::applyFixture(const std::string& state) {
         snap_.job.out_w = 2560;
         snap_.job.out_h = 1708;
         snap_.job.out_size_str = "14.2 MB";
-        snap_.job.outputs = {"__fixture_after__"};
+        setJobOutputs({"__fixture_after__"});
     } else if (state == "animated" || state == "animated-warn") {
         snap_.format = "png";
-        snap_.inputs = {
-            {1,
-             "__fixture_before__",
-             "dance_loop.gif",
-             "",
-             "__fixture_after__",
-             false,
-             1,
-             640,
-             427,
-             true,
-             24,
-             false,
-             0,
-             upix::i18n::tr(upix::i18n::Key::StatusPending),
-             0,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {2,
-             "sticker_anim.webp",
-             "sticker_anim.webp",
-             "",
-             "",
-             false,
-             1,
-             512,
-             512,
-             true,
-             16,
-             false,
-             0,
-             upix::i18n::tr(upix::i18n::Key::StatusPending),
-             0,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {3,
-             "scene.png",
-             "scene.png",
-             "",
-             "",
-             false,
-             1,
-             1280,
-             720,
-             false,
-             0,
-             false,
-             0,
-             upix::i18n::tr(upix::i18n::Key::StatusPending),
-             0,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-        };
+        detail::cowAssignInputs(snap_.inputs, {
+                                                  {1,
+                                                   "__fixture_before__",
+                                                   "dance_loop.gif",
+                                                   "",
+                                                   "__fixture_after__",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   true,
+                                                   24,
+                                                   false,
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::StatusPending),
+                                                   0,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {2,
+                                                   "sticker_anim.webp",
+                                                   "sticker_anim.webp",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   512,
+                                                   512,
+                                                   true,
+                                                   16,
+                                                   false,
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::StatusPending),
+                                                   0,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {3,
+                                                   "scene.png",
+                                                   "scene.png",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   1280,
+                                                   720,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::StatusPending),
+                                                   0,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                              });
         snap_.active_input = 0;
     } else if (state == "animated-fallback") {
         snap_.format = "png";
-        snap_.inputs = {
-            {1,
-             "__fixture_before__",
-             "dance_loop.gif",
-             "",
-             "__fixture_after__",
-             false,
-             1,
-             640,
-             427,
-             true,
-             24,
-             true,
-             1,
-             "4× · 1.2s (1st frame)",
-             2,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {2,
-             "sticker_anim.webp",
-             "sticker_anim.webp",
-             "",
-             "",
-             false,
-             1,
-             512,
-             512,
-             true,
-             16,
-             false,
-             0,
-             upix::i18n::tr(upix::i18n::Key::StatusPending),
-             0,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-        };
+        detail::cowAssignInputs(snap_.inputs, {
+                                                  {1,
+                                                   "__fixture_before__",
+                                                   "dance_loop.gif",
+                                                   "",
+                                                   "__fixture_after__",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   true,
+                                                   24,
+                                                   true,
+                                                   1,
+                                                   "4× · 1.2s (1st frame)",
+                                                   2,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {2,
+                                                   "sticker_anim.webp",
+                                                   "sticker_anim.webp",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   512,
+                                                   512,
+                                                   true,
+                                                   16,
+                                                   false,
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::StatusPending),
+                                                   0,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                              });
         snap_.active_input = 0;
         snap_.job.phase = JobPhase::Done;
         snap_.job.index = 1;
@@ -715,115 +777,115 @@ void AppState::applyFixture(const std::string& state) {
         snap_.job.in_h = 427;
         snap_.job.out_w = 2560;
         snap_.job.out_h = 1708;
-        snap_.job.outputs = {"__fixture_after__"};
+        setJobOutputs({"__fixture_after__"});
     } else if (state == "partial-failure" || state == "partial_failure") {
-        snap_.inputs = {
-            {1,
-             "__fixture_before__",
-             "shot_01.png",
-             "",
-             "__fixture_after__",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             "4× · 0.8s",
-             2,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {2,
-             "shot_02.png",
-             "shot_02.png",
-             "",
-             "shot_02_out.png",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             "4× · 0.9s",
-             2,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {3,
-             "shot_03.png",
-             "shot_03.png",
-             "",
-             "",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             upix::i18n::tr(upix::i18n::Key::StatusFailed),
-             3,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             upix::i18n::tr(upix::i18n::Key::JobErrInferFailed),
-             "Unsupported or corrupted image data"},
-            {4,
-             "shot_04.png",
-             "shot_04.png",
-             "",
-             "shot_04_out.png",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             "4× · 0.7s",
-             2,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {5,
-             "shot_05.png",
-             "shot_05.png",
-             "",
-             "",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             upix::i18n::tr(upix::i18n::Key::StatusFailed),
-             3,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             upix::i18n::tr(upix::i18n::Key::JobErrInferFailed),
-             "No space left on device while saving output"},
-        };
+        detail::cowAssignInputs(snap_.inputs, {
+                                                  {1,
+                                                   "__fixture_before__",
+                                                   "shot_01.png",
+                                                   "",
+                                                   "__fixture_after__",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   "4× · 0.8s",
+                                                   2,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {2,
+                                                   "shot_02.png",
+                                                   "shot_02.png",
+                                                   "",
+                                                   "shot_02_out.png",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   "4× · 0.9s",
+                                                   2,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {3,
+                                                   "shot_03.png",
+                                                   "shot_03.png",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::StatusFailed),
+                                                   3,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::JobErrInferFailed),
+                                                   "Unsupported or corrupted image data"},
+                                                  {4,
+                                                   "shot_04.png",
+                                                   "shot_04.png",
+                                                   "",
+                                                   "shot_04_out.png",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   "4× · 0.7s",
+                                                   2,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {5,
+                                                   "shot_05.png",
+                                                   "shot_05.png",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::StatusFailed),
+                                                   3,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::JobErrInferFailed),
+                                                   "No space left on device while saving output"},
+                                              });
         snap_.active_input = 2;
         snap_.job.phase = JobPhase::PartialFailure;
         snap_.job.index = 5;
@@ -834,117 +896,117 @@ void AppState::applyFixture(const std::string& state) {
         snap_.job.in_h = 427;
         snap_.job.out_w = 2560;
         snap_.job.out_h = 1708;
-        snap_.job.outputs = {"__fixture_after__", "shot_02_out.png", "shot_04_out.png"};
+        setJobOutputs({"__fixture_after__", "shot_02_out.png", "shot_04_out.png"});
         snap_.job.message = upix::i18n::fmt(upix::i18n::Key::JobPartialFailureSummaryFmt, 3, 2);
         snap_.job.diag_detail = "No space left on device while saving output";
     } else if (state == "error") {
-        snap_.inputs = {
-            {1,
-             "shot_01.png",
-             "shot_01.png",
-             "",
-             "shot_01_out.png",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             "4× · 0.8s",
-             2,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {2,
-             "shot_02.png",
-             "shot_02.png",
-             "",
-             "shot_02_out.png",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             "4× · 0.9s",
-             2,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {3,
-             "shot_03.png",
-             "shot_03.png",
-             "",
-             "",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             upix::i18n::tr(upix::i18n::Key::FixtureErrOutOfVram),
-             3,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             upix::i18n::tr(upix::i18n::Key::FixtureErrVramAlloc),
-             "VK_ERROR_OUT_OF_DEVICE_MEMORY · tile 512px"},
-            {4,
-             "shot_04.png",
-             "shot_04.png",
-             "",
-             "",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             "640×427",
-             0,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-            {5,
-             "shot_05.png",
-             "shot_05.png",
-             "",
-             "",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             "640×427",
-             0,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-        };
+        detail::cowAssignInputs(snap_.inputs, {
+                                                  {1,
+                                                   "shot_01.png",
+                                                   "shot_01.png",
+                                                   "",
+                                                   "shot_01_out.png",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   "4× · 0.8s",
+                                                   2,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {2,
+                                                   "shot_02.png",
+                                                   "shot_02.png",
+                                                   "",
+                                                   "shot_02_out.png",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   "4× · 0.9s",
+                                                   2,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {3,
+                                                   "shot_03.png",
+                                                   "shot_03.png",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::FixtureErrOutOfVram),
+                                                   3,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::FixtureErrVramAlloc),
+                                                   "VK_ERROR_OUT_OF_DEVICE_MEMORY · tile 512px"},
+                                                  {4,
+                                                   "shot_04.png",
+                                                   "shot_04.png",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   "640×427",
+                                                   0,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                                  {5,
+                                                   "shot_05.png",
+                                                   "shot_05.png",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   "640×427",
+                                                   0,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                              });
         snap_.active_input = 2;
         snap_.job.phase = JobPhase::Error;
         snap_.job.index = 3;
@@ -955,29 +1017,29 @@ void AppState::applyFixture(const std::string& state) {
         snap_.model = "BSRGAN-x4";
         const std::string missMsg = upix::i18n::fmt(upix::i18n::Key::JobErrMissingModelFmt, std::string_view("BSRGAN-x4"));
         const std::string missDetail = upix::i18n::tr(upix::i18n::Key::FixtureMissingModelHint);
-        snap_.inputs = {
-            {1,
-             "shot_01.png",
-             "shot_01.png",
-             "",
-             "",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             upix::i18n::tr(upix::i18n::Key::StatusMissingModel),
-             3,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             missMsg,
-             missDetail},
-        };
+        detail::cowAssignInputs(snap_.inputs, {
+                                                  {1,
+                                                   "shot_01.png",
+                                                   "shot_01.png",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::StatusMissingModel),
+                                                   3,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   missMsg,
+                                                   missDetail},
+                                              });
         snap_.job.phase = JobPhase::Error;
         snap_.job.index = 1;
         snap_.job.total = 1;
@@ -989,62 +1051,67 @@ void AppState::applyFixture(const std::string& state) {
         snap_.download_pct = 60;
         snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadPctFmt, std::string_view("BSRGAN-x4"), 60);
     } else if (state == "models-error" || state == "models_error") {
-        snap_.installed.clear();
-        snap_.remote.clear();
+        detail::cowClear(snap_.installed);
+        detail::cowClear(snap_.remote);
         snap_.model_source = "hf-mirror";
         snap_.remote_error = "Connection timed out while contacting HF-Mirror";
         rebuildModelGroups();
         assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeClipboardEmpty), NoticeSeverity::Warning);
     } else if (state == "models-error-banner" || state == "models_error_banner") {
-        snap_.remote.clear();
+        detail::cowClear(snap_.remote);
         snap_.model_source = "hf-mirror";
         snap_.remote_error = "Connection timed out while contacting HF-Mirror";
         rebuildModelGroups();
         assignNotice(upix::i18n::fmt(upix::i18n::Key::HostStartFailedFmt, std::string_view("Address already in use")),
                      NoticeSeverity::Error);
     } else if (state == "picker") {
-        snap_.inputs = {
-            {1,
-             "scene.png",
-             "scene.png",
-             "",
-             "",
-             false,
-             1,
-             640,
-             427,
-             false,
-             0,
-             false,
-             0,
-             upix::i18n::tr(upix::i18n::Key::StatusPending),
-             0,
-             false,
-             upix::SkipReason::AlreadySuperResolved,
-             "",
-             0,
-             "",
-             ""},
-        };
+        detail::cowAssignInputs(snap_.inputs, {
+                                                  {1,
+                                                   "scene.png",
+                                                   "scene.png",
+                                                   "",
+                                                   "",
+                                                   false,
+                                                   1,
+                                                   640,
+                                                   427,
+                                                   false,
+                                                   0,
+                                                   false,
+                                                   0,
+                                                   upix::i18n::tr(upix::i18n::Key::StatusPending),
+                                                   0,
+                                                   false,
+                                                   upix::SkipReason::AlreadySuperResolved,
+                                                   "",
+                                                   0,
+                                                   "",
+                                                   ""},
+                                              });
     } else if (state == "host" || state == "pairing") {
         snap_.host.running = true;
         snap_.host.qr_payload =
             "{\"v\":2,\"ip\":\"192.168.0.126\",\"port\":9527,\"fp\":\"EC61F2B66D4C25C4\","
             "\"pk\":\"dGVzdCBwdWJsaWMga2V5IDMyIGJ5dGVzISE=\"}";
         snap_.host.task_percent = 78;
-        snap_.host.logs = {
-            std::string("12:28:04|HOST|") + upix::i18n::fmt(upix::i18n::Key::HostLogListeningFmt, std::string_view("192.168.0.126:9527")) + "|",
-            std::string("12:28:11|CODEC|") + upix::i18n::tr(upix::i18n::Key::FixtureHostLogCodecSummary) + "|" + upix::i18n::tr(upix::i18n::Key::FixtureHostLogCodecDetail),
-            std::string("12:28:19|TASK|") + upix::i18n::tr(upix::i18n::Key::FixtureHostLogTaskSummary) + "|" + upix::i18n::tr(upix::i18n::Key::FixtureHostLogTaskDetail),
-        };
+        detail::cowAssign(
+            snap_.host.logs,
+            {
+                std::string("12:28:04|HOST|") +
+                    upix::i18n::fmt(upix::i18n::Key::HostLogListeningFmt, std::string_view("192.168.0.126:9527")) + "|",
+                std::string("12:28:11|CODEC|") + upix::i18n::tr(upix::i18n::Key::FixtureHostLogCodecSummary) + "|" +
+                    upix::i18n::tr(upix::i18n::Key::FixtureHostLogCodecDetail),
+                std::string("12:28:19|TASK|") + upix::i18n::tr(upix::i18n::Key::FixtureHostLogTaskSummary) + "|" +
+                    upix::i18n::tr(upix::i18n::Key::FixtureHostLogTaskDetail),
+            });
         if (state == "pairing") {
             snap_.host.pending_device = "Pixel 9 Pro";
             snap_.host.pending_fp = "EC61F2B66D4C25C4";
         }
     } else if (state == "host-idle" || state == "host_idle") {
         snap_.host.running = false;
-        snap_.host.trusted_devices.clear();
-        snap_.host.logs.clear();
+        detail::cowClear(snap_.host.trusted_devices);
+        detail::cowClear(snap_.host.logs);
     } else if (state == "settings") {
         // Base populated state is ideal for settings
     }
@@ -1053,6 +1120,7 @@ void AppState::applyFixture(const std::string& state) {
     for (const auto& it : snap_.inputs) {
         input_paths_.insert(it.path);
     }
+    recomputeInputCountersLocked();
     snap_.models_seq++;
     snap_.host.logs_seq++;
     publishLocked();

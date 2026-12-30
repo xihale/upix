@@ -64,8 +64,8 @@ bool applyDownloadProgress(Snapshot& snap, const std::string& name, int pct, boo
 
 void AppState::rebuildModelGroups() {
     std::unordered_set<std::string> seen;
-    snap_.installed_groups = detail::buildGroups(snap_.installed, false, seen);
-    snap_.remote_groups = detail::buildGroups(snap_.remote, true, seen);
+    detail::cowAssign(snap_.installed_groups, detail::buildGroups(snap_.installed.vec(), false, seen));
+    detail::cowAssign(snap_.remote_groups, detail::buildGroups(snap_.remote.vec(), true, seen));
     if (snap_.model.empty() && !snap_.installed.empty()) {
         snap_.model = snap_.installed.front().name;
     }
@@ -120,7 +120,7 @@ void AppState::refreshModels() {
         }
         post([this, dir, inst = std::move(inst)]() mutable {
             snap_.models_dir = dir;
-            snap_.installed = std::move(inst);
+            detail::cowAssign(snap_.installed, std::move(inst));
             rebuildModelGroups();
         });
 
@@ -149,7 +149,7 @@ void AppState::refreshModels() {
         post([this, rem = std::move(rem), err = std::move(err),
               autoTarget = std::move(autoTarget)]() mutable {
             snap_.remote_error = std::move(err);
-            snap_.remote = std::move(rem);
+            detail::cowAssign(snap_.remote, std::move(rem));
             rebuildModelGroups();
             if (autoTarget && !auto_dl_default_attempted_ &&
                 snap_.model == Snapshot::kDefaultModel && snap_.downloading.empty()) {
@@ -308,15 +308,8 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
             if (res.ok) {
                 snap_.models_status.clear();
                 if (snap_.job.phase == JobPhase::Error && snap_.job.missing_model == name) {
-                    snap_.job = JobState{};
-                    for (auto& inp : snap_.inputs) {
-                        if (inp.status_kind == 3) {
-                            inp.status_kind = 0;
-                            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
-                            inp.error_message.clear();
-                            inp.error_detail.clear();
-                        }
-                    }
+                    resetJobState(false);
+                    resetFailedInputsLocked();
                 }
                 refreshModels();
             } else if (res.cancelled || cancelFlag->load(std::memory_order_acquire)) {

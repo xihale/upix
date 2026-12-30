@@ -190,17 +190,27 @@ void AppState::mergeScannedItems(std::vector<InputItem>& items, int skipped, boo
         return;
     }
     input_paths_.reserve(input_paths_.size() + items.size());
-    const std::size_t needed = snap_.inputs.size() + items.size();
-    if (needed > snap_.inputs.capacity()) {
-        snap_.inputs.reserve(std::max(snap_.inputs.capacity() * 2, needed));
-    }
+    std::vector<std::shared_ptr<const InputItem>>* inputsVec = nullptr;
 
     for (auto& item : items) {
         if (!input_paths_.insert(item.path).second) continue;
+        if (!inputsVec) {
+            inputsVec = &detail::cowMutateInputsVec(snap_.inputs);
+            const std::size_t needed = inputsVec->size() + items.size();
+            if (needed > inputsVec->capacity()) {
+                inputsVec->reserve(std::max(inputsVec->capacity() * 2, needed));
+            }
+        }
         item.id = next_input_id_++;
-        snap_.inputs.push_back(std::move(item));
+        if (item.status_kind == 2 && !item.skipped) ++snap_.done_count;
+        if (item.status_kind == 3) ++snap_.failed_count;
+        if (!item.batch_root.empty()) {
+            ++batch_root_count_;
+            snap_.has_batch_root = true;
+        }
+        inputsVec->push_back(detail::makeInputItem(std::move(item)));
     }
-    snap_.job = JobState{};
+    resetJobState(false);
     if (!snap_.inputs.empty()) {
         snap_.active_input = std::clamp(snap_.active_input, 0, static_cast<int>(snap_.inputs.size()) - 1);
     } else {
@@ -271,9 +281,9 @@ void AppState::addFolderAsync(const std::string& path, bool recursive) {
 bool AppState::addFromClipboardText(const std::string& text) {
     auto candidates = detail::extractClipboardCandidatePaths(text);
     if (candidates.empty()) return false;
-    const size_t before = snapshot().inputs.size();
+    const size_t before = snapshotPtr()->inputs.size();
     addPaths(candidates);
-    return snapshot().inputs.size() > before;
+    return snapshotPtr()->inputs.size() > before;
 }
 
 bool AppState::addFromClipboardRgba(int width, int height, const std::uint8_t* rgba, std::size_t bytes) {
@@ -390,24 +400,39 @@ void AppState::pasteFromClipboardAsync(std::string text, std::vector<ClipboardIm
 void AppState::clearInputs() {
     std::lock_guard<std::mutex> lk(mtx_);
     if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
-    snap_.inputs.clear();
+    detail::cowClearInputs(snap_.inputs);
     input_paths_.clear();
+    snap_.done_count = 0;
+    snap_.failed_count = 0;
+    batch_root_count_ = 0;
+    snap_.has_batch_root = false;
     snap_.active_input = 0;
-    snap_.job = JobState{};
+    resetJobState(false);
     publishLocked();
 }
 
 void AppState::removeInput(const std::string& path) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (snap_.job.phase == JobPhase::Running || snap_.job.phase == JobPhase::Cancelling) return;
-    snap_.inputs.erase(
-        std::remove_if(snap_.inputs.begin(), snap_.inputs.end(),
-                       [&](const InputItem& i) { return i.path == path; }),
-        snap_.inputs.end());
+    const bool hasMatch =
+        std::any_of(snap_.inputs.begin(), snap_.inputs.end(), [&](const InputItem& i) { return i.path == path; });
+    if (hasMatch) {
+        auto& vec = detail::cowMutateInputsVec(snap_.inputs);
+        vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                 [&](const std::shared_ptr<const InputItem>& i) {
+                                     if (i->path != path) return false;
+                                     if (i->status_kind == 2 && !i->skipped && snap_.done_count > 0) --snap_.done_count;
+                                     if (i->status_kind == 3 && snap_.failed_count > 0) --snap_.failed_count;
+                                     if (!i->batch_root.empty() && batch_root_count_ > 0) --batch_root_count_;
+                                     return true;
+                                 }),
+                  vec.end());
+        snap_.has_batch_root = (batch_root_count_ > 0);
+    }
     input_paths_.erase(path);
     if (snap_.inputs.empty()) {
         snap_.active_input = 0;
-        snap_.job = JobState{};
+        resetJobState(false);
     } else {
         snap_.active_input = std::clamp(snap_.active_input, 0, static_cast<int>(snap_.inputs.size()) - 1);
         if (snap_.job.phase == JobPhase::PartialFailure) {
