@@ -721,6 +721,88 @@ void test_rgba_batch_coalesce_parity(const fs::path& tmp) {
     std::println("j. RGBA + 3-channel model coalesces in GPU batch queue and matches single-image output");
 }
 
+// ── k. Batch TIFF and BMP streaming (pixel_bytes == 0 + failure cleanup) ────
+void test_tiff_bmp_batch_streaming(const fs::path& tmp) {
+    auto run_format = [&](const std::string& fmt, int channels) {
+        const fs::path out_dir = tmp / ("k_out_" + fmt + "_c" + std::to_string(channels));
+        fs::create_directories(out_dir);
+        const fs::path in_png = tmp / ("k_in_" + fmt + "_c" + std::to_string(channels) + ".png");
+        CHECK(write_image_png(in_png, make_pattern_image(13, 32, channels)));
+
+        RunnerHarness h;
+        h.cfg.tile_size = 16;
+        h.cfg.min_tile_size = 16;
+        h.cfg.tile_overlap = 4;
+        h.cfg.output_format = fmt;
+        auto runner = h.runner();
+        StubEngine engine(2, 3);
+
+        const fs::path out_path = out_dir / ("out." + fmt);
+        auto processed = runner.infer_prepared_task(
+            h.prepared(in_png, out_path, channels, 13, 32), engine);
+        CHECK(processed.has_value());
+        CHECK(processed->stream_encoder != nullptr);
+        CHECK(processed->pixel_bytes == 0);
+        CHECK(processed->output_image.size() == 0);
+        CHECK(h.error_count == 0);
+
+        const fs::path final_path = processed->final_out_path;
+        CHECK(runner.save_processed_task(std::move(*processed)));
+        CHECK(h.error_count == 0);
+        CHECK(entry_count(out_dir) == 1);
+
+        auto saved = Image::load(final_path);
+        CHECK(saved.has_value());
+        CHECK(saved->width() == 26 && saved->height() == 64 && saved->channels() == channels);
+
+        // Compare pixel-for-pixel against whole-frame reference.
+        const Image pattern = make_pattern_image(13, 32, channels);
+        Image reference(26, 64, channels);
+        TileProcessor processor;
+        const std::atomic<bool> cancel{false};
+        auto ref = processor.process_image_u8(
+            pattern.data(), reference.data(), 13, 32, channels, engine,
+            TileConfig{h.cfg.tile_size, h.cfg.tile_overlap, h.cfg.batch_size}, {}, cancel,
+            /*enable_alpha_bicubic=*/true);
+        CHECK(ref.has_value());
+        CHECK(std::memcmp(saved->data(), reference.data(), reference.size()) == 0);
+    };
+
+    auto run_mid_failure = [&](const std::string& fmt) {
+        const fs::path out_dir = tmp / ("k_fail_" + fmt);
+        fs::create_directories(out_dir);
+        const fs::path in_png = tmp / ("k_fail_in_" + fmt + ".png");
+        CHECK(write_image_png(in_png, make_pattern_image(12, 32, 3)));
+
+        RunnerHarness h;
+        h.cfg.tile_size = 16;
+        h.cfg.min_tile_size = 16;
+        h.cfg.tile_overlap = 4;
+        h.cfg.output_format = fmt;
+        auto runner = h.runner();
+        StubEngine engine(2, 3);
+        engine.fail_after_ = 1;
+
+        const fs::path final_path = out_dir / ("out." + fmt);
+        auto processed = runner.infer_prepared_task(
+            h.prepared(in_png, final_path, 3, 12, 32), engine);
+        CHECK(!processed.has_value());
+        CHECK(h.error_count == 1);
+        CHECK(!fs::exists(final_path));
+        CHECK(entry_count(out_dir) == 0);
+    };
+
+    run_format("bmp", 3);
+    run_format("bmp", 4);
+    run_mid_failure("bmp");
+#ifdef UPIX_WITH_TIFF
+    run_format("tiff", 3);
+    run_format("tif", 4);
+    run_mid_failure("tiff");
+#endif
+    std::println("k. batch TIFF and BMP stream with pixel_bytes==0 and clean staged files on failure");
+}
+
 }  // namespace
 
 int main() {
@@ -734,6 +816,7 @@ int main() {
     test_alpha_split_streams(tmp);
     test_gpu_pipeline_cancellation(tmp);
     test_rgba_batch_coalesce_parity(tmp);
+    test_tiff_bmp_batch_streaming(tmp);
 
     // ── model discovery (sections a–d) ──────────────────────────────────────
     const std::string models_dir = env_or("UPIX_TEST_MODELS_DIR", "./models");

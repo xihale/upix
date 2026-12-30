@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -40,16 +41,191 @@ inline auto read_le32_signed(const uint8_t* p) noexcept -> int32_t {
     return s;
 }
 
-inline void write_le16(std::vector<uint8_t>& out, uint16_t v) {
-    out.push_back(static_cast<uint8_t>(v & 0xFFu));
-    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+inline void put_le16(uint8_t* p, uint16_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
 }
 
-inline void write_le32(std::vector<uint8_t>& out, uint32_t v) {
-    out.push_back(static_cast<uint8_t>(v & 0xFFu));
-    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
-    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
-    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+inline void put_le32(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+inline auto file_seek64(std::FILE* fp, int64_t offset, int whence) noexcept -> int {
+#ifdef _WIN32
+    return ::_fseeki64(fp, offset, whence);
+#else
+    return ::fseeko(fp, static_cast<off_t>(offset), whence);
+#endif
+}
+
+struct BmpLayout {
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    bool has_alpha = false;
+    uint16_t bpp = 24;
+    uint64_t row_bytes_unpadded = 0;
+    uint64_t row_stride = 0;
+    size_t pad_bytes = 0;
+    uint64_t pixel_data_size = 0;
+    uint32_t dib_size = 40;
+    uint32_t pixel_offset = 54;
+    uint64_t file_size = 0;
+};
+
+auto compute_bmp_layout(int width, int height, int channels) -> std::expected<BmpLayout, ImageError> {
+    if (width <= 0 || height <= 0) {
+        return std::unexpected(ImageError{20, "Cannot save invalid image as BMP"});
+    }
+    if (channels < 1 || channels > 4) {
+        return std::unexpected(ImageError{21, "Unsupported channel count for BMP export"});
+    }
+
+    BmpLayout layout;
+    layout.width = width;
+    layout.height = height;
+    layout.channels = channels;
+    layout.has_alpha = (channels == 2 || channels == 4);
+    layout.bpp = layout.has_alpha ? 32u : 24u;
+    layout.row_bytes_unpadded = static_cast<uint64_t>(width) * (layout.bpp / 8u);
+    layout.row_stride = (layout.row_bytes_unpadded + 3u) & ~uint64_t{3u};
+    layout.pad_bytes = static_cast<size_t>(layout.row_stride - layout.row_bytes_unpadded);
+    layout.pixel_data_size = layout.row_stride * static_cast<uint64_t>(height);
+
+    // 24-bit uses standard 40-byte BITMAPINFOHEADER; 32-bit RGBA uses 108-byte
+    // BITMAPV4HEADER + BI_BITFIELDS so viewers reliably preserve alpha.
+    layout.dib_size = layout.has_alpha ? 108u : 40u;
+    layout.pixel_offset = 14u + layout.dib_size;
+    layout.file_size = static_cast<uint64_t>(layout.pixel_offset) + layout.pixel_data_size;
+    if (layout.file_size > std::numeric_limits<uint32_t>::max()) {
+        return std::unexpected(ImageError{21, "BMP output exceeds 4 GiB file size limit"});
+    }
+    return layout;
+}
+
+void write_bmp_header(uint8_t* dst, const BmpLayout& layout) noexcept {
+    std::memset(dst, 0, layout.pixel_offset);
+    // BITMAPFILEHEADER (14 bytes)
+    dst[0] = 'B';
+    dst[1] = 'M';
+    put_le32(dst + 2, static_cast<uint32_t>(layout.file_size));
+    put_le16(dst + 6, 0u);
+    put_le16(dst + 8, 0u);
+    put_le32(dst + 10, layout.pixel_offset);
+
+    // DIB header
+    put_le32(dst + 14, layout.dib_size);
+    put_le32(dst + 18, static_cast<uint32_t>(layout.width));
+    put_le32(dst + 22, static_cast<uint32_t>(layout.height));  // positive = bottom-up
+    put_le16(dst + 26, 1u);                                    // planes
+    put_le16(dst + 28, layout.bpp);
+    put_le32(dst + 30, layout.has_alpha ? kBmpCompressionBitfields : kBmpCompressionRgb);
+    put_le32(dst + 34, static_cast<uint32_t>(layout.pixel_data_size));
+    put_le32(dst + 38, 2835u);  // 72 DPI
+    put_le32(dst + 42, 2835u);
+    put_le32(dst + 46, 0u);     // biClrUsed
+    put_le32(dst + 50, 0u);     // biClrImportant
+
+    if (layout.has_alpha) {
+        // BITMAPV4HEADER extension (68 bytes): RGBA masks + sRGB color space.
+        // Remaining 48 bytes (CIEXYZTRIPLE endpoints + RGB gamma) stay zeroed.
+        put_le32(dst + 54, 0x00FF0000u);  // bV4RedMask
+        put_le32(dst + 58, 0x0000FF00u);  // bV4GreenMask
+        put_le32(dst + 62, 0x000000FFu);  // bV4BlueMask
+        put_le32(dst + 66, 0xFF000000u);  // bV4AlphaMask
+        put_le32(dst + 70, 0x73524742u);  // LCS_sRGB ("sRGB")
+    }
+}
+
+void convert_bmp_row_u8(const uint8_t* src, uint8_t* dst, int width, int channels,
+                        size_t pad_bytes) noexcept {
+    if (channels == 3) {
+        for (int x = 0; x < width; ++x) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            src += 3;
+            dst += 3;
+        }
+    } else if (channels == 4) {
+        for (int x = 0; x < width; ++x) {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+            src += 4;
+            dst += 4;
+        }
+    } else if (channels == 1) {
+        for (int x = 0; x < width; ++x) {
+            const uint8_t v = src[x];
+            dst[0] = v;
+            dst[1] = v;
+            dst[2] = v;
+            dst += 3;
+        }
+    } else {
+        // 2-channel Gray + Alpha -> 32-bit BGRA
+        for (int x = 0; x < width; ++x) {
+            const uint8_t v = src[0];
+            dst[0] = v;
+            dst[1] = v;
+            dst[2] = v;
+            dst[3] = src[1];
+            src += 2;
+            dst += 4;
+        }
+    }
+    for (size_t p = 0; p < pad_bytes; ++p) {
+        dst[p] = 0u;
+    }
+}
+
+void convert_bmp_row_u16(const uint16_t* src, uint8_t* dst, int width, int channels,
+                         size_t pad_bytes) noexcept {
+    if (channels == 3) {
+        for (int x = 0; x < width; ++x) {
+            dst[0] = Image::downconvert_u16_to_u8(src[2]);
+            dst[1] = Image::downconvert_u16_to_u8(src[1]);
+            dst[2] = Image::downconvert_u16_to_u8(src[0]);
+            src += 3;
+            dst += 3;
+        }
+    } else if (channels == 4) {
+        for (int x = 0; x < width; ++x) {
+            dst[0] = Image::downconvert_u16_to_u8(src[2]);
+            dst[1] = Image::downconvert_u16_to_u8(src[1]);
+            dst[2] = Image::downconvert_u16_to_u8(src[0]);
+            dst[3] = Image::downconvert_u16_to_u8(src[3]);
+            src += 4;
+            dst += 4;
+        }
+    } else if (channels == 1) {
+        for (int x = 0; x < width; ++x) {
+            const uint8_t v = Image::downconvert_u16_to_u8(src[x]);
+            dst[0] = v;
+            dst[1] = v;
+            dst[2] = v;
+            dst += 3;
+        }
+    } else {
+        // 2-channel Gray + Alpha -> 32-bit BGRA
+        for (int x = 0; x < width; ++x) {
+            const uint8_t v = Image::downconvert_u16_to_u8(src[0]);
+            dst[0] = v;
+            dst[1] = v;
+            dst[2] = v;
+            dst[3] = Image::downconvert_u16_to_u8(src[1]);
+            src += 2;
+            dst += 4;
+        }
+    }
+    for (size_t p = 0; p < pad_bytes; ++p) {
+        dst[p] = 0u;
+    }
 }
 
 struct BitfieldChannel {
@@ -378,113 +554,256 @@ auto save_bmp_to_memory(const Image& image) -> std::expected<std::vector<uint8_t
     if (!image.valid()) {
         return std::unexpected(ImageError{20, "Cannot save invalid image as BMP"});
     }
-    const int width = image.width();
-    const int height = image.height();
-    const int channels = image.channels();
-    if (channels < 1 || channels > 4) {
-        return std::unexpected(ImageError{21, "Unsupported channel count for BMP export"});
+    auto layout_res = compute_bmp_layout(image.width(), image.height(), image.channels());
+    if (!layout_res.has_value()) {
+        return std::unexpected(layout_res.error());
     }
-
-    const bool has_alpha = (channels == 2 || channels == 4);
-    const uint16_t bpp = has_alpha ? 32u : 24u;
-    const uint64_t row_bytes_unpadded = static_cast<uint64_t>(width) * (bpp / 8u);
-    const uint64_t row_stride = (row_bytes_unpadded + 3u) & ~uint64_t{3u};
-    const uint64_t pixel_data_size = row_stride * static_cast<uint64_t>(height);
-
-    // 24-bit uses standard 40-byte BITMAPINFOHEADER; 32-bit RGBA uses 108-byte
-    // BITMAPV4HEADER + BI_BITFIELDS so viewers reliably preserve alpha.
-    const uint32_t dib_size = has_alpha ? 108u : 40u;
-    const uint32_t pixel_offset = 14u + dib_size;
-    const uint64_t file_size = static_cast<uint64_t>(pixel_offset) + pixel_data_size;
-    if (file_size > std::numeric_limits<uint32_t>::max()) {
-        return std::unexpected(ImageError{21, "BMP output exceeds 4 GiB file size limit"});
-    }
+    const BmpLayout& layout = *layout_res;
 
     std::vector<uint8_t> out;
     try {
-        out.reserve(static_cast<size_t>(file_size));
+        out.resize(static_cast<size_t>(layout.file_size));
     } catch (const std::bad_alloc&) {
         return std::unexpected(ImageError{21, "Out of memory encoding BMP"});
     }
 
-    // BITMAPFILEHEADER (14 bytes)
-    out.push_back('B');
-    out.push_back('M');
-    write_le32(out, static_cast<uint32_t>(file_size));
-    write_le16(out, 0);
-    write_le16(out, 0);
-    write_le32(out, pixel_offset);
-
-    // DIB header
-    write_le32(out, dib_size);
-    write_le32(out, static_cast<uint32_t>(width));
-    write_le32(out, static_cast<uint32_t>(height));  // positive = bottom-up
-    write_le16(out, 1);                              // planes
-    write_le16(out, bpp);
-    write_le32(out, has_alpha ? kBmpCompressionBitfields : kBmpCompressionRgb);
-    write_le32(out, static_cast<uint32_t>(pixel_data_size));
-    write_le32(out, 2835u);  // 72 DPI
-    write_le32(out, 2835u);
-    write_le32(out, 0);      // biClrUsed
-    write_le32(out, 0);      // biClrImportant
-
-    if (has_alpha) {
-        // BITMAPV4HEADER extension (68 bytes): RGBA masks + sRGB color space.
-        write_le32(out, 0x00FF0000u);  // bV4RedMask
-        write_le32(out, 0x0000FF00u);  // bV4GreenMask
-        write_le32(out, 0x000000FFu);  // bV4BlueMask
-        write_le32(out, 0xFF000000u);  // bV4AlphaMask
-        write_le32(out, 0x73524742u);  // LCS_sRGB ("sRGB")
-        // CIEXYZTRIPLE endpoints (36 bytes) + RGB gamma (12 bytes) = 48 zero bytes.
-        out.insert(out.end(), 48u, 0u);
-    }
+    write_bmp_header(out.data(), layout);
 
     // Pixel data (bottom-up rows, 4-byte aligned). No trailing XMP bytes:
     // strict BMP viewers reject extra data past pixel_offset + pixel_data_size.
-    const size_t pad_bytes = static_cast<size_t>(row_stride - row_bytes_unpadded);
-    const size_t src_row_bytes = static_cast<size_t>(width) * static_cast<size_t>(channels);
-    const uint8_t* src_base = image.data();
+    const size_t src_row_samples =
+        static_cast<size_t>(layout.width) * static_cast<size_t>(layout.channels);
+    const size_t dst_row_stride = static_cast<size_t>(layout.row_stride);
+    uint8_t* dst_base = out.data() + layout.pixel_offset;
 
-    for (int y = height - 1; y >= 0; --y) {
-        const uint8_t* row = src_base + static_cast<size_t>(y) * src_row_bytes;
-        if (channels == 3) {
-            for (int x = 0; x < width; ++x) {
-                const uint8_t* p = row + static_cast<size_t>(x) * 3u;
-                out.push_back(p[2]);
-                out.push_back(p[1]);
-                out.push_back(p[0]);
-            }
-        } else if (channels == 4) {
-            for (int x = 0; x < width; ++x) {
-                const uint8_t* p = row + static_cast<size_t>(x) * 4u;
-                out.push_back(p[2]);
-                out.push_back(p[1]);
-                out.push_back(p[0]);
-                out.push_back(p[3]);
-            }
-        } else if (channels == 1) {
-            for (int x = 0; x < width; ++x) {
-                const uint8_t v = row[static_cast<size_t>(x)];
-                out.push_back(v);
-                out.push_back(v);
-                out.push_back(v);
-            }
-        } else {
-            // 2-channel Gray + Alpha -> 32-bit BGRA
-            for (int x = 0; x < width; ++x) {
-                const uint8_t* p = row + static_cast<size_t>(x) * 2u;
-                out.push_back(p[0]);
-                out.push_back(p[0]);
-                out.push_back(p[0]);
-                out.push_back(p[1]);
-            }
+    if (image.is_16bit()) {
+        const uint16_t* src_base = image.data16();
+        for (int y = layout.height - 1; y >= 0; --y) {
+            const uint16_t* src_row = src_base + static_cast<size_t>(y) * src_row_samples;
+            uint8_t* dst_row = dst_base + static_cast<size_t>(layout.height - 1 - y) * dst_row_stride;
+            convert_bmp_row_u16(src_row, dst_row, layout.width, layout.channels, layout.pad_bytes);
         }
-        for (size_t p = 0; p < pad_bytes; ++p) {
-            out.push_back(0u);
+    } else {
+        const uint8_t* src_base = image.data();
+        for (int y = layout.height - 1; y >= 0; --y) {
+            const uint8_t* src_row = src_base + static_cast<size_t>(y) * src_row_samples;
+            uint8_t* dst_row = dst_base + static_cast<size_t>(layout.height - 1 - y) * dst_row_stride;
+            convert_bmp_row_u8(src_row, dst_row, layout.width, layout.channels, layout.pad_bytes);
         }
     }
 
     return out;
+}
+
+auto save_bmp_streaming(const Image& image, const std::filesystem::path& path) -> std::expected<void, ImageError> {
+    if (!image.valid()) {
+        return std::unexpected(ImageError{20, "Cannot save invalid image as BMP"});
+    }
+    auto layout_res = compute_bmp_layout(image.width(), image.height(), image.channels());
+    if (!layout_res.has_value()) {
+        return std::unexpected(layout_res.error());
+    }
+    const BmpLayout& layout = *layout_res;
+
+    std::vector<uint8_t> row_buf;
+    try {
+        row_buf.resize(static_cast<size_t>(layout.row_stride));
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(ImageError{21, "Out of memory encoding BMP"});
+    }
+
+    const std::filesystem::path tmp_path = detail::staging_path_for(path);
+    std::FILE* file = std::fopen(tmp_path.string().c_str(), "wb");
+    if (file == nullptr) {
+        return std::unexpected(ImageError{3, "Cannot open staged file for writing: " + tmp_path.string()});
+    }
+    std::setvbuf(file, nullptr, _IOFBF, 256 * 1024);
+
+    std::array<uint8_t, 122> header{};
+    write_bmp_header(header.data(), layout);
+    if (std::fwrite(header.data(), 1, layout.pixel_offset, file) != layout.pixel_offset) {
+        std::fclose(file);
+        detail::discard_staged_file(tmp_path);
+        return std::unexpected(ImageError{4, "Failed to write BMP header: " + path.string()});
+    }
+
+    const size_t src_row_samples =
+        static_cast<size_t>(layout.width) * static_cast<size_t>(layout.channels);
+    const size_t dst_row_stride = static_cast<size_t>(layout.row_stride);
+
+    for (int y = layout.height - 1; y >= 0; --y) {
+        if (image.is_16bit()) {
+            const uint16_t* src_row = image.data16() + static_cast<size_t>(y) * src_row_samples;
+            convert_bmp_row_u16(src_row, row_buf.data(), layout.width, layout.channels, layout.pad_bytes);
+        } else {
+            const uint8_t* src_row = image.data() + static_cast<size_t>(y) * src_row_samples;
+            convert_bmp_row_u8(src_row, row_buf.data(), layout.width, layout.channels, layout.pad_bytes);
+        }
+        if (std::fwrite(row_buf.data(), 1, dst_row_stride, file) != dst_row_stride) {
+            std::fclose(file);
+            detail::discard_staged_file(tmp_path);
+            return std::unexpected(ImageError{4, "Failed to write file: " + path.string()});
+        }
+    }
+
+    if (!detail::close_file_checked(file)) {
+        detail::discard_staged_file(tmp_path);
+        return std::unexpected(ImageError{4, "Failed to write file: " + path.string()});
+    }
+
+    auto published = detail::publish_staged_file(tmp_path, path);
+    if (!published.has_value()) {
+        detail::discard_staged_file(tmp_path);
+        return std::unexpected(published.error());
+    }
+    return {};
+}
+
+struct StreamingBmpWriter::Impl {
+    std::filesystem::path final_path;
+    std::filesystem::path tmp_path;
+    std::FILE* file = nullptr;
+    BmpLayout layout;
+    int next_y = 0;
+    bool poisoned = false;
+    bool finished = false;
+    bool published = false;
+    ImageError error{0, ""};
+    std::vector<uint8_t> band_buf;
+
+    void close_unconditional() noexcept {
+        if (file != nullptr) {
+            std::fclose(file);
+            file = nullptr;
+        }
+    }
+};
+
+auto StreamingBmpWriter::open(const std::filesystem::path& final_path, int width, int height, int channels)
+    -> std::expected<std::unique_ptr<StreamingBmpWriter>, ImageError> {
+    auto layout_res = compute_bmp_layout(width, height, channels);
+    if (!layout_res.has_value()) {
+        return std::unexpected(layout_res.error());
+    }
+
+    std::unique_ptr<StreamingBmpWriter> writer(new StreamingBmpWriter());
+    writer->impl_ = std::make_unique<Impl>();
+    Impl& impl = *writer->impl_;
+    impl.final_path = final_path;
+    impl.tmp_path = detail::staging_path_for(final_path);
+    impl.layout = *layout_res;
+
+    impl.file = std::fopen(impl.tmp_path.string().c_str(), "wb");
+    if (impl.file == nullptr) {
+        return std::unexpected(ImageError{3, "Cannot open staged file for writing: " + impl.tmp_path.string()});
+    }
+    std::setvbuf(impl.file, nullptr, _IOFBF, 256 * 1024);
+
+    std::array<uint8_t, 122> header{};
+    write_bmp_header(header.data(), impl.layout);
+    if (std::fwrite(header.data(), 1, impl.layout.pixel_offset, impl.file) != impl.layout.pixel_offset) {
+        impl.close_unconditional();
+        detail::discard_staged_file(impl.tmp_path);
+        return std::unexpected(ImageError{4, "Failed to write BMP header: " + final_path.string()});
+    }
+
+    return writer;
+}
+
+StreamingBmpWriter::~StreamingBmpWriter() {
+    if (!impl_) {
+        return;
+    }
+    impl_->close_unconditional();
+    if (!impl_->published) {
+        detail::discard_staged_file(impl_->tmp_path);
+    }
+}
+
+void StreamingBmpWriter::fail(int code, const std::string& message) noexcept {
+    if (!impl_) {
+        return;
+    }
+    detail::record_first_error(impl_->poisoned, impl_->error, code, message);
+}
+
+void StreamingBmpWriter::write_rows(int y0, int rows, const uint8_t* data) noexcept {
+    if (!impl_ || rows <= 0) {
+        return;
+    }
+    Impl& impl = *impl_;
+    if (impl.poisoned || impl.finished) {
+        return;
+    }
+    if (auto err = detail::validate_streaming_row_band(y0, rows, data, impl.next_y, impl.layout.height)) {
+        detail::record_first_error(impl.poisoned, impl.error, err->code, err->message);
+        return;
+    }
+
+    const size_t dst_row_stride = static_cast<size_t>(impl.layout.row_stride);
+    const size_t band_bytes = static_cast<size_t>(rows) * dst_row_stride;
+    try {
+        impl.band_buf.resize(band_bytes);
+    } catch (...) {
+        detail::record_first_error(impl.poisoned, impl.error, 5, "Out of memory buffering streaming BMP band");
+        return;
+    }
+
+    const size_t src_row_bytes =
+        static_cast<size_t>(impl.layout.width) * static_cast<size_t>(impl.layout.channels);
+    for (int i = 0; i < rows; ++i) {
+        const uint8_t* src_row = data + static_cast<size_t>(rows - 1 - i) * src_row_bytes;
+        uint8_t* dst_row = impl.band_buf.data() + static_cast<size_t>(i) * dst_row_stride;
+        convert_bmp_row_u8(src_row, dst_row, impl.layout.width, impl.layout.channels, impl.layout.pad_bytes);
+    }
+
+    const uint64_t file_offset =
+        static_cast<uint64_t>(impl.layout.pixel_offset) +
+        static_cast<uint64_t>(impl.layout.height - y0 - rows) * impl.layout.row_stride;
+    if (file_seek64(impl.file, static_cast<int64_t>(file_offset), SEEK_SET) != 0 ||
+        std::fwrite(impl.band_buf.data(), 1, band_bytes, impl.file) != band_bytes) {
+        detail::record_first_error(impl.poisoned, impl.error, 4,
+                                   "Failed to write file: " + impl.final_path.string());
+        return;
+    }
+
+    impl.next_y = y0 + rows;
+}
+
+auto StreamingBmpWriter::finish() -> std::expected<void, ImageError> {
+    if (!impl_) {
+        return std::unexpected(ImageError{4, "streaming encoder not initialized"});
+    }
+    Impl& impl = *impl_;
+    if (impl.finished) {
+        return std::unexpected(ImageError{4, "streaming encoder finished twice"});
+    }
+    impl.finished = true;
+
+    if (impl.poisoned) {
+        impl.close_unconditional();
+        detail::discard_staged_file(impl.tmp_path);
+        return std::unexpected(impl.error);
+    }
+    if (impl.next_y != impl.layout.height) {
+        impl.close_unconditional();
+        detail::discard_staged_file(impl.tmp_path);
+        return std::unexpected(ImageError{3,
+            "streaming encoder feed incomplete: covered " +
+            std::to_string(impl.next_y) + " of " + std::to_string(impl.layout.height) + " rows"});
+    }
+    if (!detail::close_file_checked(impl.file)) {
+        detail::discard_staged_file(impl.tmp_path);
+        return std::unexpected(ImageError{4, "Failed to write file: " + impl.final_path.string()});
+    }
+
+    auto published = detail::publish_staged_file(impl.tmp_path, impl.final_path);
+    if (!published.has_value()) {
+        detail::discard_staged_file(impl.tmp_path);
+        return std::unexpected(published.error());
+    }
+    impl.published = true;
+    return {};
 }
 
 }  // namespace upix::detail

@@ -686,7 +686,7 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
             (req_encoder.bit_depth == BitDepth::Bit16 &&
              !format_supports_16bit(out_format));
         if (!skip_stream_for_bit_depth &&
-            (out_format == "png" || out_format == "jpg" || out_format == "jpeg")) {
+            StreamingImageEncoder::supports_format(out_format)) {
             stream_encoder = StreamingImageEncoder::open(
                 final_path, out_format, out_w, out_h, in_ch,
                 static_cast<int>(req.output_quality), sr_xmp,

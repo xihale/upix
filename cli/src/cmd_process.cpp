@@ -730,11 +730,12 @@ int cmd_process(const args::Process& a) {
         (config.encoder.bit_depth == upix::BitDepth::Bit16 &&
          upix::format_supports_16bit(resolved_out_format));
 
-    // Line-encodable formats (PNG/JPEG) stream when output stays at native
-    // model scale and 8-bit fast path is active: finalized bands go straight
-    // from the tile pipeline into the encoder, so no whole-frame output buffer
-    // is allocated. When post-upscale resizing or 16-bit processing is active,
-    // inference writes to a whole-frame buffer before encoding.
+    // Line-encodable formats (PNG/JPEG/TIFF/BMP) stream when output stays at
+    // native model scale and 8-bit fast path is active: finalized bands go
+    // straight from the tile pipeline into the encoder, so no whole-frame
+    // output buffer is allocated. When post-upscale resizing or 16-bit
+    // processing is active, inference writes to a whole-frame buffer before
+    // encoding.
     auto open_stream_encoder = [&]() -> std::unique_ptr<upix::StreamingImageEncoder> {
         if (resolved_size.needs_resize || use_u16_pipeline) {
             return nullptr;
@@ -743,8 +744,7 @@ int cmd_process(const args::Process& a) {
             !upix::format_supports_16bit(resolved_out_format)) {
             return nullptr;  // let Image::save emit the unsupported-format warning
         }
-        if (resolved_out_format != "png" && resolved_out_format != "jpg" &&
-            resolved_out_format != "jpeg") {
+        if (!upix::StreamingImageEncoder::supports_format(resolved_out_format)) {
             return nullptr;
         }
         return upix::StreamingImageEncoder::open(

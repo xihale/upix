@@ -225,10 +225,57 @@ auto load_webp(std::span<const uint8_t> buffer) -> std::expected<Image, ImageErr
 
 auto save_bmp_to_memory(const Image& image) -> std::expected<std::vector<uint8_t>, ImageError>;
 
+auto save_bmp_streaming(const Image& image, const std::filesystem::path& path) -> std::expected<void, ImageError>;
+
+class StreamingBmpWriter {
+public:
+    static auto open(const std::filesystem::path& final_path, int width, int height, int channels)
+        -> std::expected<std::unique_ptr<StreamingBmpWriter>, ImageError>;
+
+    ~StreamingBmpWriter();
+
+    StreamingBmpWriter(const StreamingBmpWriter&) = delete;
+    StreamingBmpWriter& operator=(const StreamingBmpWriter&) = delete;
+
+    void write_rows(int y0, int rows, const uint8_t* data) noexcept;
+    void fail(int code, const std::string& message) noexcept;
+    auto finish() -> std::expected<void, ImageError>;
+
+private:
+    StreamingBmpWriter() = default;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 auto load_bmp(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError>;
 
 auto save_tiff_to_memory(const Image& image, const std::string& xmp, const ImageMetadata& metadata = {},
                          const EncoderOptions& opts = {}) -> std::expected<std::vector<uint8_t>, ImageError>;
+
+auto save_tiff_streaming(const Image& image, const std::filesystem::path& path, const std::string& xmp,
+                         const ImageMetadata& metadata = {},
+                         const EncoderOptions& opts = {}) -> std::expected<void, ImageError>;
+
+class StreamingTiffWriter {
+public:
+    static auto open(const std::filesystem::path& final_path, int width, int height, int channels,
+                     const std::string& xmp, const ImageMetadata& metadata = {},
+                     int bit_depth = 8) -> std::expected<std::unique_ptr<StreamingTiffWriter>, ImageError>;
+
+    ~StreamingTiffWriter();
+
+    StreamingTiffWriter(const StreamingTiffWriter&) = delete;
+    StreamingTiffWriter& operator=(const StreamingTiffWriter&) = delete;
+
+    void write_rows(int y0, int rows, const uint8_t* data) noexcept;
+    void write_rows_u16(int y0, int rows, const uint16_t* data) noexcept;
+    auto finish() -> std::expected<void, ImageError>;
+
+private:
+    StreamingTiffWriter() = default;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 auto load_tiff(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError>;
 

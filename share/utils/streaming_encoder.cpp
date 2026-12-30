@@ -21,7 +21,7 @@
 namespace upix {
 
 struct StreamingImageEncoder::Impl {
-    enum class Format { Png, Jpeg };
+    enum class Format { Png, Jpeg, Tiff, Bmp };
     static constexpr size_t kMaxQueuedBands = 2;
 
     struct QueuedBand {
@@ -36,8 +36,10 @@ struct StreamingImageEncoder::Impl {
     int height = 0;
     int channels = 0;
 
-    // Parallel striped PNG backend.
+    // Direct streaming backends (handle their own staging/publish).
     std::unique_ptr<detail::StripedPngWriter> png_writer;
+    std::unique_ptr<detail::StreamingTiffWriter> tiff_writer;
+    std::unique_ptr<detail::StreamingBmpWriter> bmp_writer;
 
     std::mutex mutex;
     std::condition_variable cv_data;
@@ -254,6 +256,41 @@ struct StreamingImageEncoder::Impl {
     }
 };
 
+namespace {
+
+// Zero-allocation ASCII format normalization for StreamingImageEncoder::supports_format.
+auto normalize_format_stack(std::string_view format, std::array<char, 16>& buf) noexcept -> std::string_view {
+    size_t len = 0;
+    for (char raw : format) {
+        if (raw == '.' || raw == ' ' || raw == '\t' || raw == '\n' || raw == '\r' ||
+            raw == '\v' || raw == '\f') {
+            continue;
+        }
+        if (len >= buf.size()) {
+            return {};
+        }
+        const unsigned char ch = static_cast<unsigned char>(raw);
+        buf[len++] = static_cast<char>(ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch);
+    }
+    return std::string_view(buf.data(), len);
+}
+
+}  // namespace
+
+auto StreamingImageEncoder::supports_format(std::string_view format) noexcept -> bool {
+    std::array<char, 16> buf{};
+    const std::string_view normalized = normalize_format_stack(format, buf);
+    if (normalized == "png" || normalized == "jpg" || normalized == "jpeg" || normalized == "bmp") {
+        return true;
+    }
+#ifdef UPIX_WITH_TIFF
+    if (normalized == "tif" || normalized == "tiff") {
+        return true;
+    }
+#endif
+    return false;
+}
+
 auto StreamingImageEncoder::open(const std::filesystem::path& path,
                                  const std::string& format,
                                  int width, int height, int channels,
@@ -266,17 +303,8 @@ auto StreamingImageEncoder::open(const std::filesystem::path& path,
     if (width <= 0 || height <= 0 || (bit_depth != 8 && bit_depth != 16)) {
         return nullptr;
     }
-    // Same normalization as Image::save: strip dots/space, lowercase.
-    std::string normalized;
-    normalized.reserve(format.size());
-    for (char raw : format) {
-        const unsigned char ch = static_cast<unsigned char>(raw);
-        if (raw == '.' || raw == ' ' || raw == '\t' || raw == '\n' || raw == '\r' ||
-            raw == '\v' || raw == '\f') {
-            continue;
-        }
-        normalized += static_cast<char>(ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch);
-    }
+    std::array<char, 16> norm_buf{};
+    const std::string_view normalized = normalize_format_stack(format, norm_buf);
     Impl::Format fmt;
     if (normalized == "png") {
         fmt = Impl::Format::Png;
@@ -284,6 +312,20 @@ auto StreamingImageEncoder::open(const std::filesystem::path& path,
         fmt = Impl::Format::Jpeg;
         if (bit_depth != 8 || (channels != 1 && channels != 3 && channels != 4)) {
             return nullptr;  // 16-bit or 2-channel GA falls back to whole-frame path
+        }
+    } else if (normalized == "tif" || normalized == "tiff") {
+#ifdef UPIX_WITH_TIFF
+        fmt = Impl::Format::Tiff;
+        if (channels < 1 || channels > 4) {
+            return nullptr;
+        }
+#else
+        return nullptr;
+#endif
+    } else if (normalized == "bmp") {
+        fmt = Impl::Format::Bmp;
+        if (bit_depth != 8 || channels < 1 || channels > 4) {
+            return nullptr;
         }
     } else {
         return nullptr;  // WebP/AVIF/unknown: whole-frame path stays in charge
@@ -307,6 +349,23 @@ auto StreamingImageEncoder::open(const std::filesystem::path& path,
         impl.png_writer = std::move(*writer);
         return encoder;
     }
+    if (fmt == Impl::Format::Tiff) {
+        auto writer = detail::StreamingTiffWriter::open(
+            path, width, height, channels, xmp, metadata, bit_depth);
+        if (!writer.has_value()) {
+            return nullptr;
+        }
+        impl.tiff_writer = std::move(*writer);
+        return encoder;
+    }
+    if (fmt == Impl::Format::Bmp) {
+        auto writer = detail::StreamingBmpWriter::open(path, width, height, channels);
+        if (!writer.has_value()) {
+            return nullptr;
+        }
+        impl.bmp_writer = std::move(*writer);
+        return encoder;
+    }
     if (!impl.open_staged_file()) {
         return nullptr;
     }
@@ -324,6 +383,14 @@ StreamingImageEncoder::~StreamingImageEncoder() {
     }
     if (impl_->format == Impl::Format::Png) {
         impl_->png_writer.reset();
+        return;
+    }
+    if (impl_->format == Impl::Format::Tiff) {
+        impl_->tiff_writer.reset();
+        return;
+    }
+    if (impl_->format == Impl::Format::Bmp) {
+        impl_->bmp_writer.reset();
         return;
     }
     {
@@ -348,6 +415,14 @@ void StreamingImageEncoder::write_rows(int y0, int rows, const uint8_t* data) no
     Impl& impl = *impl_;
     if (impl.format == Impl::Format::Png) {
         impl.png_writer->write_rows(y0, rows, data);
+        return;
+    }
+    if (impl.format == Impl::Format::Tiff) {
+        impl.tiff_writer->write_rows(y0, rows, data);
+        return;
+    }
+    if (impl.format == Impl::Format::Bmp) {
+        impl.bmp_writer->write_rows(y0, rows, data);
         return;
     }
     std::vector<uint8_t> buf;
@@ -410,8 +485,16 @@ void StreamingImageEncoder::write_rows_u16(int y0, int rows, const uint16_t* dat
         impl.png_writer->write_rows_u16(y0, rows, data);
         return;
     }
+    if (impl.format == Impl::Format::Tiff && impl.tiff_writer) {
+        impl.tiff_writer->write_rows_u16(y0, rows, data);
+        return;
+    }
+    if (impl.format == Impl::Format::Bmp && impl.bmp_writer) {
+        impl.bmp_writer->fail(3, "streaming encoder fed 16-bit rows to an 8-bit writer");
+        return;
+    }
     std::lock_guard<std::mutex> lk(impl.mutex);
-    impl.fail_locked(3, "16-bit streaming output is only supported for PNG");
+    impl.fail_locked(3, "16-bit streaming output is only supported for PNG and TIFF");
     impl.cv_data.notify_all();
 }
 
@@ -422,6 +505,12 @@ auto StreamingImageEncoder::finish() -> std::expected<void, ImageError> {
     Impl& impl = *impl_;
     if (impl.format == Impl::Format::Png) {
         return impl.png_writer->finish();
+    }
+    if (impl.format == Impl::Format::Tiff) {
+        return impl.tiff_writer->finish();
+    }
+    if (impl.format == Impl::Format::Bmp) {
+        return impl.bmp_writer->finish();
     }
     {
         std::lock_guard<std::mutex> lk(impl.mutex);
