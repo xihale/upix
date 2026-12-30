@@ -250,4 +250,30 @@ auto open_gif_decoder(std::span<const uint8_t> data,
 auto open_gif_encoder(int width, int height, int loop_count, const std::string& xmp,
                       bool write_netscape_loop) -> std::expected<std::unique_ptr<AnimatedEncoder>, ImageError>;
 
+// 3D k-d tree over weighted RGB coordinates (dr^2*2 + dg^2*4 + db^2) for exact
+// nearest-palette-index lookup on RGB555 LUT misses.
+struct GifPaletteKdNode {
+    uint8_t r = 0;
+    uint8_t g = 0;
+    uint8_t b = 0;
+    uint8_t pal_idx = 0;
+    uint8_t axis = 0;  // 0 = R, 1 = G, 2 = B
+    int16_t left = -1;
+    int16_t right = -1;
+};
+
+class GifPaletteKdTree {
+public:
+    void build(const uint8_t* palette_rgb, int palette_size) noexcept;
+    auto nearest(uint8_t r, uint8_t g, uint8_t b) const noexcept -> uint8_t;
+
+private:
+    auto build_range(std::array<uint8_t, 256>& order, int begin, int end,
+                     const uint8_t* palette_rgb) noexcept -> int16_t;
+
+    std::array<GifPaletteKdNode, 256> nodes_{};
+    int16_t node_count_ = 0;
+    int16_t root_ = -1;
+};
+
 } // namespace upix::detail
