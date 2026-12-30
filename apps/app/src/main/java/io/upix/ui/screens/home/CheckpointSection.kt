@@ -37,7 +37,6 @@ import io.upix.R
 import io.upix.data.model.ProcessingStatus
 import io.upix.ui.theme.ExpandSizeSpec
 import io.upix.ui.theme.Spacing
-import io.upix.ui.theme.ValueMono
 import io.upix.ui.theme.valueStyleFor
 import io.upix.viewmodel.ProcessingCheckpointSummary
 import io.upix.viewmodel.ProcessingUiState

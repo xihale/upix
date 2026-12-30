@@ -336,7 +336,7 @@ class ProcessingViewModel(
     fun startProcessing(
         imagePath: String,
         modelName: String,
-        distributedMode: Boolean,
+        @Suppress("UNUSED_PARAMETER") distributedMode: Boolean,
         outputDirectoryUri: String? = null,
         overwriteOriginal: Boolean = false,
         backupOriginal: Boolean = true,
@@ -349,7 +349,6 @@ class ProcessingViewModel(
         startProcessingInternal(
             imagePath = imagePath,
             modelName = modelName,
-            distributedMode = distributedMode,
             outputDirectoryUri = outputDirectoryUri,
             overwriteOriginal = overwriteOriginal,
             backupOriginal = backupOriginal,
@@ -556,7 +555,6 @@ class ProcessingViewModel(
         startProcessingInternal(
             imagePath = checkpoint.source,
             modelName = checkpoint.modelName,
-            distributedMode = checkpoint.distributedMode,
             outputDirectoryUri = checkpoint.outputDirectoryUri,
             overwriteOriginal = checkpoint.overwriteOriginal,
             backupOriginal = checkpoint.backupOriginal,
@@ -643,7 +641,6 @@ class ProcessingViewModel(
     internal fun startProcessingInternal(
         imagePath: String,
         modelName: String,
-        distributedMode: Boolean,
         outputDirectoryUri: String?,
         overwriteOriginal: Boolean,
         backupOriginal: Boolean,
@@ -658,7 +655,6 @@ class ProcessingViewModel(
     ): Boolean = runEngine.startProcessingInternal(
         imagePath = imagePath,
         modelName = modelName,
-        distributedMode = distributedMode,
         outputDirectoryUri = outputDirectoryUri,
         overwriteOriginal = overwriteOriginal,
         backupOriginal = backupOriginal,
