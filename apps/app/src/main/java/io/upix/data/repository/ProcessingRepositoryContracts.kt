@@ -145,6 +145,17 @@ interface BatchOutputStore {
         input: ResolvedImageInput
     ): File
 
+    /**
+     * Resolves the logical staging path for [input] without necessarily creating
+     * the staging directory on disk when [createDirectory] is false (used by the
+     * in-memory local commit path). Defaults to [outputFileFor] for test doubles.
+     */
+    fun stagingFileFor(
+        outputDirectory: BatchOutputDirectory,
+        input: ResolvedImageInput,
+        createDirectory: Boolean = true
+    ): File = outputFileFor(outputDirectory, input)
+
     fun isOutputReady(
         outputDirectory: BatchOutputDirectory,
         input: ResolvedImageInput
@@ -192,6 +203,30 @@ interface BatchOutputStore {
         input: ResolvedImageInput,
         outputFile: File
     ): Result<String>
+
+    /**
+     * Commits validated encoded output bytes directly to the final destination
+     * without writing an intermediate staging file under cacheDir. Defaults to
+     * staging through [outputFileFor] + [commitOutput] so test doubles remain compatible.
+     */
+    fun commitOutputBytes(
+        outputDirectory: BatchOutputDirectory,
+        input: ResolvedImageInput,
+        encodedBytes: ByteArray
+    ): Result<String> {
+        val stagingFile = outputFileFor(outputDirectory = outputDirectory, input = input)
+        return try {
+            stagingFile.parentFile?.mkdirs()
+            stagingFile.writeBytes(encodedBytes)
+            commitOutput(
+                outputDirectory = outputDirectory,
+                input = input,
+                outputFile = stagingFile
+            )
+        } finally {
+            discardOutputFile(stagingFile)
+        }
+    }
 
     fun discardOutputFile(outputFile: File)
 
@@ -250,6 +285,18 @@ interface ImageProcessingSession : AutoCloseable {
         outputFile: File,
         onProgress: ((stage: Int, percent: Int, etaSeconds: Int) -> Unit)?
     ): Result<NativeProcessResult> = process(input, outputFile)
+
+    /**
+     * Processes [input] and returns validated [NativeProcessResult.encodedBytes]
+     * in memory without writing a temporary staging file to [outputFile].
+     * [outputFile] is used only to determine the target output format extension.
+     * Defaults to calling [process] so existing test doubles remain compatible.
+     */
+    fun processToBytes(
+        input: ResolvedImageInput,
+        outputFile: File,
+        onProgress: ((stage: Int, percent: Int, etaSeconds: Int) -> Unit)? = null
+    ): Result<NativeProcessResult> = process(input, outputFile, onProgress)
 
     /**
      * 预取提示：提前解码 [input]，让下一张图的解码与当前图的推理/编码

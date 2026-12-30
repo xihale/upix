@@ -196,10 +196,20 @@ class BatchOutputRepository internal constructor(
     override fun outputFileFor(
         outputDirectory: BatchOutputDirectory,
         input: ResolvedImageInput
+    ): File = stagingFileFor(
+        outputDirectory = outputDirectory,
+        input = input,
+        createDirectory = true
+    )
+
+    override fun stagingFileFor(
+        outputDirectory: BatchOutputDirectory,
+        input: ResolvedImageInput,
+        createDirectory: Boolean
     ): File {
         val outputName = outputNameFor(outputDirectory, input)
         val tempDir = File(tempOutputRootDir, outputDirectory.batchId)
-        if (!tempDir.exists()) {
+        if (createDirectory && !tempDir.exists()) {
             tempDir.mkdirs()
         }
         return File(tempDir, outputName)
@@ -568,36 +578,97 @@ class BatchOutputRepository internal constructor(
         }
     }
 
+    private sealed interface CommitPayload {
+        fun writeTo(outputStream: OutputStream)
+        fun cleanupAfterCommit()
+
+        class FromFile(private val file: File) : CommitPayload {
+            override fun writeTo(outputStream: OutputStream) {
+                file.inputStream().use { inputStream ->
+                    inputStream.copyTo(outputStream)
+                }
+            }
+
+            override fun cleanupAfterCommit() {
+                file.delete()
+            }
+        }
+
+        class FromBytes(private var bytes: ByteArray?) : CommitPayload {
+            override fun writeTo(outputStream: OutputStream) {
+                val data = requireNotNull(bytes) { "Encoded output bytes already released" }
+                require(data.isNotEmpty()) { "Output image buffer is empty" }
+                outputStream.write(data)
+            }
+
+            override fun cleanupAfterCommit() {
+                bytes = null
+            }
+        }
+    }
+
     override fun commitOutput(
         outputDirectory: BatchOutputDirectory,
         input: ResolvedImageInput,
         outputFile: File
     ): Result<String> {
+        return commitPayload(
+            outputDirectory = outputDirectory,
+            input = input,
+            payload = CommitPayload.FromFile(outputFile)
+        )
+    }
+
+    override fun commitOutputBytes(
+        outputDirectory: BatchOutputDirectory,
+        input: ResolvedImageInput,
+        encodedBytes: ByteArray
+    ): Result<String> {
+        if (encodedBytes.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Output image buffer is empty"))
+        }
+        val payload = CommitPayload.FromBytes(encodedBytes)
+        return try {
+            commitPayload(
+                outputDirectory = outputDirectory,
+                input = input,
+                payload = payload
+            )
+        } finally {
+            payload.cleanupAfterCommit()
+        }
+    }
+
+    private fun commitPayload(
+        outputDirectory: BatchOutputDirectory,
+        input: ResolvedImageInput,
+        payload: CommitPayload
+    ): Result<String> {
         if (outputDirectory.overwriteOriginal) {
-            return commitOverwriteOriginal(outputDirectory = outputDirectory, input = input, outputFile = outputFile)
+            return commitOverwriteOriginal(outputDirectory = outputDirectory, input = input, payload = payload)
         }
         return commitAsNewOutput(
             outputDirectory = outputDirectory,
             outputName = outputNameFor(outputDirectory, input),
-            outputFile = outputFile
+            payload = payload
         )
     }
 
     /**
-     * Saves [outputFile] as a new entry in the output directory: SAF document
+     * Saves [payload] as a new entry in the output directory: SAF document
      * target when an output URI is configured, plain filesystem otherwise.
      */
     private fun commitAsNewOutput(
         outputDirectory: BatchOutputDirectory,
         outputName: String,
-        outputFile: File
+        payload: CommitPayload
     ): Result<String> {
         val outputDirectoryUri = outputDirectory.outputDirectoryUri.orEmpty()
         if (outputDirectoryUri.isBlank()) {
             return commitToFilesystem(
                 outputDirectory = outputDirectory,
                 outputName = outputName,
-                outputFile = outputFile
+                payload = payload
             )
         }
         val parsedDirectoryUri = parseUri(outputDirectoryUri)
@@ -605,14 +676,14 @@ class BatchOutputRepository internal constructor(
         return commitToContentUri(
             parentDirectoryUri = parsedDirectoryUri,
             outputName = outputName,
-            outputFile = outputFile
+            payload = payload
         )
     }
 
     private fun commitToFilesystem(
         outputDirectory: BatchOutputDirectory,
         outputName: String,
-        outputFile: File
+        payload: CommitPayload
     ): Result<String> {
         return runCatching {
             val mediaStoreRelativePath = outputDirectory.mediaStoreRelativePath
@@ -624,9 +695,9 @@ class BatchOutputRepository internal constructor(
                 val mediaStoreUri = commitToMediaStore(
                     relativePath = normalizeMediaStoreRelativePath(mediaStoreRelativePath),
                     outputName = outputName,
-                    outputFile = outputFile
+                    payload = payload
                 )
-                outputFile.delete()
+                payload.cleanupAfterCommit()
                 return@runCatching mediaStoreUri.toString()
             }
 
@@ -650,8 +721,8 @@ class BatchOutputRepository internal constructor(
                 }
             }
 
-            writeTempToTarget(outputFile = outputFile, targetFile = targetFile)
-            outputFile.delete()
+            writePayloadToTarget(payload = payload, targetFile = targetFile)
+            payload.cleanupAfterCommit()
             notifyMediaScanner(targetFile)
             targetFile.absolutePath
         }
@@ -661,7 +732,7 @@ class BatchOutputRepository internal constructor(
     private fun commitToMediaStore(
         relativePath: String,
         outputName: String,
-        outputFile: File
+        payload: CommitPayload
     ): Uri {
         var lastError: Throwable? = null
         for (attempt in 0..MAX_CREATE_DOCUMENT_RETRIES) {
@@ -679,11 +750,10 @@ class BatchOutputRepository internal constructor(
             }.getOrNull() ?: continue
 
             try {
-                contentResolver.openOutputStream(insertedUri, "w")?.use { outputStream ->
-                    outputFile.inputStream().use { inputStream ->
-                        inputStream.copyTo(outputStream)
-                    }
-                } ?: throw IOException("Unable to open MediaStore output stream: $insertedUri")
+                copyThenSync(payload = payload) {
+                    contentResolver.openOutputStream(insertedUri, "w")
+                        ?: throw IOException("Unable to open MediaStore output stream: $insertedUri")
+                }
 
                 val publishValues = ContentValues().apply {
                     put(MediaStore.Images.Media.IS_PENDING, 0)
@@ -712,15 +782,13 @@ class BatchOutputRepository internal constructor(
     }
 
     /**
-     * Copies the staged temp file into the stream opened by [open], then
-     * fsyncs (file streams) or flushes (provider streams). Shared by every
-     * commit path that funnels a temp file into an output stream.
+     * Streams [payload] (either a staged temp file or validated in-memory bytes)
+     * into the stream opened by [open], then fsyncs (file streams) or flushes
+     * (provider streams). Shared by every commit path.
      */
-    private inline fun copyThenSync(src: File, open: () -> OutputStream) {
+    private inline fun copyThenSync(payload: CommitPayload, open: () -> OutputStream) {
         open().use { outputStream ->
-            src.inputStream().use { inputStream ->
-                inputStream.copyTo(outputStream)
-            }
+            payload.writeTo(outputStream)
             if (outputStream is FileOutputStream) {
                 outputStream.fd.sync()
             } else {
@@ -729,12 +797,12 @@ class BatchOutputRepository internal constructor(
         }
     }
 
-    private fun writeTempToTarget(
-        outputFile: File,
+    private fun writePayloadToTarget(
+        payload: CommitPayload,
         targetFile: File
     ) {
         try {
-            copyThenSync(src = outputFile) { FileOutputStream(targetFile) }
+            copyThenSync(payload = payload) { FileOutputStream(targetFile) }
         } catch (throwable: Throwable) {
             if (!isExistsConflict(throwable)) {
                 throw throwable
@@ -744,7 +812,7 @@ class BatchOutputRepository internal constructor(
                 targetFile.deleteRecursively()
             }
 
-            copyThenSync(src = outputFile) { FileOutputStream(targetFile) }
+            copyThenSync(payload = payload) { FileOutputStream(targetFile) }
         }
     }
 
@@ -794,7 +862,7 @@ class BatchOutputRepository internal constructor(
     private fun commitOverwriteOriginal(
         outputDirectory: BatchOutputDirectory,
         input: ResolvedImageInput,
-        outputFile: File
+        payload: CommitPayload
     ): Result<String> {
         var targetUri = input.uri
 
@@ -810,7 +878,7 @@ class BatchOutputRepository internal constructor(
                 return commitAsNewOutput(
                     outputDirectory = outputDirectory,
                     outputName = outputNameFor(outputDirectory, input),
-                    outputFile = outputFile
+                    payload = payload
                 )
             }
         }
@@ -822,18 +890,18 @@ class BatchOutputRepository internal constructor(
             }
             if (targetUri.scheme.equals("file", ignoreCase = true)) {
                 val targetFile = File(requireNotNull(targetUri.path) { "Invalid file uri: $targetUri" })
-                writeTempToTarget(outputFile = outputFile, targetFile = targetFile)
-                outputFile.delete()
+                writePayloadToTarget(payload = payload, targetFile = targetFile)
+                payload.cleanupAfterCommit()
                 targetFile.absolutePath
             } else if (isMediaStoreUri(targetUri)) {
-                commitOverwriteMediaStore(targetUri, outputFile)
-                outputFile.delete()
+                commitOverwriteMediaStore(targetUri, payload)
+                payload.cleanupAfterCommit()
                 targetUri.toString()
             } else {
-                copyThenSync(src = outputFile) {
+                copyThenSync(payload = payload) {
                     openDocumentOutputStream(targetUri)
                 }
-                outputFile.delete()
+                payload.cleanupAfterCommit()
                 targetUri.toString()
             }
         }
@@ -927,7 +995,7 @@ class BatchOutputRepository internal constructor(
     private fun commitToContentUri(
         parentDirectoryUri: Uri,
         outputName: String,
-        outputFile: File
+        payload: CommitPayload
     ): Result<String> {
         return runCatching {
             val mimeType = mimeTypeForOutputName(outputName)
@@ -954,14 +1022,14 @@ class BatchOutputRepository internal constructor(
                 openDocumentOutputStream(outputDocumentUri)
             }
 
-            copyThenSync(src = outputFile) { outputStream }
+            copyThenSync(payload = payload) { outputStream }
 
-            outputFile.delete()
+            payload.cleanupAfterCommit()
             outputDocumentUri.toString()
         }
     }
 
-    private fun commitOverwriteMediaStore(uri: Uri, outputFile: File) {
+    private fun commitOverwriteMediaStore(uri: Uri, payload: CommitPayload) {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
@@ -973,7 +1041,7 @@ class BatchOutputRepository internal constructor(
         }
 
         try {
-            copyThenSync(src = outputFile) {
+            copyThenSync(payload = payload) {
                 contentResolver.openOutputStream(uri, "wt")
                     ?: throw IOException("Unable to open output stream: $uri (pending=1)")
             }
