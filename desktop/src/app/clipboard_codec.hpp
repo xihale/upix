@@ -3,11 +3,16 @@
 #include "utils/image.hpp"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace upix::app {
@@ -86,6 +91,88 @@ inline std::optional<std::vector<uint8_t>> encodeFileAsPngBytes(const std::files
     auto encoded = img->save_to_memory("png");
     if (!encoded || encoded->empty()) return std::nullopt;
     return std::move(*encoded);
+}
+
+struct ClipboardEncodedBuffers {
+    std::vector<uint8_t> png;
+    std::vector<uint8_t> bmp;
+};
+
+// Prepare both PNG and BMP clipboard buffers for an output image file on a
+// worker thread so SDL's clipboardDataCallback can serve either format in O(1)
+// without decoding or encoding on the SDL event thread.
+inline std::optional<ClipboardEncodedBuffers> encodeFileForClipboard(const std::filesystem::path& path) {
+    if (path.empty()) return std::nullopt;
+
+    ClipboardEncodedBuffers out;
+    if (auto raw = upix::Image::load_raw(path); raw && hasPngSignature(*raw)) {
+        out.png = std::move(*raw);
+        if (auto img = upix::Image::load_from_memory("png", out.png); img && img->valid()) {
+            if (auto bmp = img->save_to_memory("bmp"); bmp && !bmp->empty()) {
+                out.bmp = std::move(*bmp);
+            }
+        }
+        return out;
+    }
+
+    auto img = upix::Image::load(path);
+    if (!img || !img->valid()) return std::nullopt;
+    auto png = img->save_to_memory("png");
+    if (!png || png->empty()) return std::nullopt;
+    out.png = std::move(*png);
+    if (auto bmp = img->save_to_memory("bmp"); bmp && !bmp->empty()) {
+        out.bmp = std::move(*bmp);
+    }
+    return out;
+}
+
+inline std::string_view clipboardExtensionForFormat(std::string_view format) noexcept {
+    if (format == "png") return ".png";
+    if (format == "webp") return ".webp";
+    if (format == "jpeg" || format == "jpg") return ".jpg";
+    if (format == "avif") return ".avif";
+    if (format == "bmp") return ".bmp";
+    return {};
+}
+
+// Build a collision-resistant temp filename combining a millisecond timestamp
+// with an atomic monotonic sequence counter.
+inline std::filesystem::path makeUniqueClipboardFilePath(const std::filesystem::path& dir, std::string_view ext) {
+    static std::atomic<std::uint64_t> seq{0};
+    const auto ts =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    const std::uint64_t id = seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    std::string filename = "clip-" + std::to_string(ts) + "-" + std::to_string(id);
+    filename.append(ext);
+    return dir / filename;
+}
+
+// Validate encoded clipboard image bytes via upix::Image::load_from_memory and
+// write the raw bytes directly to disk without RGBA conversion or PNG re-encoding.
+inline std::optional<std::filesystem::path>
+writeRawClipboardImage(const std::filesystem::path& dir, std::string_view format, std::span<const uint8_t> bytes) {
+    if (bytes.empty()) return std::nullopt;
+    const std::string_view ext = clipboardExtensionForFormat(format);
+    if (ext.empty()) return std::nullopt;
+
+    auto decoded = upix::Image::load_from_memory(std::string(format), bytes);
+    if (!decoded || !decoded->valid()) return std::nullopt;
+
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return std::nullopt;
+
+    const std::filesystem::path out = makeUniqueClipboardFilePath(dir, ext);
+    std::ofstream ofs(out, std::ios::binary | std::ios::trunc);
+    if (!ofs) return std::nullopt;
+    ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    ofs.close();
+    if (!ofs) {
+        std::filesystem::remove(out, ec);
+        return std::nullopt;
+    }
+    return out;
 }
 
 } // namespace upix::app

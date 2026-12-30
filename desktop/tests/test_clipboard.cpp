@@ -178,6 +178,74 @@ int main() {
         CHECK(decTiff16.has_value() && decTiff16->valid());
         auto rgbaFromTiff16 = upix::app::imageToRgba(*decTiff16);
         CHECK(rgbaFromTiff16.size() == 4u * 3u * 4u);
+
+        // 4. encodeFileForClipboard: pre-encodes both PNG and BMP buffers off the event thread
+        auto copyPng = upix::app::encodeFileForClipboard(pngPath);
+        CHECK(copyPng.has_value());
+        CHECK(copyPng->png == *rawPng);
+        CHECK(!copyPng->bmp.empty() && copyPng->bmp.size() >= 2 && copyPng->bmp[0] == 'B' && copyPng->bmp[1] == 'M');
+        auto decCopyPngBmp = upix::Image::load_from_memory("bmp", copyPng->bmp);
+        CHECK(decCopyPngBmp.has_value() && decCopyPngBmp->width() == 4 && decCopyPngBmp->height() == 3);
+
+        auto copyJpg = upix::app::encodeFileForClipboard(jpgPath);
+        CHECK(copyJpg.has_value());
+        CHECK(upix::app::hasPngSignature(copyJpg->png));
+        CHECK(!copyJpg->bmp.empty() && copyJpg->bmp[0] == 'B' && copyJpg->bmp[1] == 'M');
+        auto decCopyJpgBmp = upix::Image::load_from_memory("bmp", copyJpg->bmp);
+        CHECK(decCopyJpgBmp.has_value() && decCopyJpgBmp->width() == 4 && decCopyJpgBmp->height() == 3);
+
+        auto copyPng16 = upix::app::encodeFileForClipboard(png16Path);
+        CHECK(copyPng16.has_value());
+        CHECK(copyPng16->png == *rawPng16);
+        CHECK(!copyPng16->bmp.empty() && copyPng16->bmp[0] == 'B' && copyPng16->bmp[1] == 'M');
+        auto decCopyPng16Bmp = upix::Image::load_from_memory("bmp", copyPng16->bmp);
+        CHECK(decCopyPng16Bmp.has_value() && decCopyPng16Bmp->width() == 4 && decCopyPng16Bmp->height() == 3);
+
+        CHECK(!upix::app::encodeFileForClipboard(tmpDir / "does-not-exist.png").has_value());
+    }
+
+    // 5. writeRawClipboardImage: raw passthrough (zero PNG re-encoding) & collision-free filenames
+    {
+        const fs::path pasteDir = tmpDir / "paste-out";
+        // Raw PNG passthrough preserves exact bytes verbatim (skips Image::save re-encoding)
+        auto outPng = upix::app::writeRawClipboardImage(pasteDir, "png", *rawPng);
+        CHECK(outPng.has_value());
+        CHECK(outPng->extension() == ".png");
+        auto diskPng = upix::Image::load_raw(*outPng);
+        CHECK(diskPng.has_value() && *diskPng == *rawPng);
+
+        // Raw WebP passthrough preserves exact bytes verbatim
+        auto outWebp = upix::app::writeRawClipboardImage(pasteDir, "webp", *rawWebp);
+        CHECK(outWebp.has_value());
+        CHECK(outWebp->extension() == ".webp");
+        auto diskWebp = upix::Image::load_raw(*outWebp);
+        CHECK(diskWebp.has_value() && *diskWebp == *rawWebp);
+
+        // Raw JPEG passthrough preserves exact bytes verbatim
+        auto outJpg = upix::app::writeRawClipboardImage(pasteDir, "jpeg", *rawJpg);
+        CHECK(outJpg.has_value());
+        CHECK(outJpg->extension() == ".jpg");
+        auto diskJpg = upix::Image::load_raw(*outJpg);
+        CHECK(diskJpg.has_value() && *diskJpg == *rawJpg);
+
+        // Raw BMP passthrough preserves exact bytes verbatim
+        auto rawBmp = sample.save_to_memory("bmp");
+        CHECK(rawBmp.has_value() && !rawBmp->empty());
+        auto outBmp = upix::app::writeRawClipboardImage(pasteDir, "bmp", *rawBmp);
+        CHECK(outBmp.has_value());
+        CHECK(outBmp->extension() == ".bmp");
+        auto diskBmp = upix::Image::load_raw(*outBmp);
+        CHECK(diskBmp.has_value() && *diskBmp == *rawBmp);
+
+        // Rapid consecutive calls produce distinct filenames (no same-millisecond collisions)
+        auto outPng2 = upix::app::writeRawClipboardImage(pasteDir, "png", *rawPng);
+        CHECK(outPng2.has_value() && *outPng2 != *outPng);
+
+        // Corrupt bytes are rejected without writing a file
+        const std::vector<uint8_t> corrupt = {0x00, 0x01, 0x02, 0x03, 0x04};
+        CHECK(!upix::app::writeRawClipboardImage(pasteDir, "png", corrupt).has_value());
+        CHECK(!upix::app::writeRawClipboardImage(pasteDir, "bmp", corrupt).has_value());
+        CHECK(!upix::app::writeRawClipboardImage(pasteDir, "unknown", *rawPng).has_value());
     }
 
     fs::remove_all(tmpDir, ec);
