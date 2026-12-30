@@ -132,9 +132,9 @@ def run(ctx, corpus_imgs, work_dir, checks):
     th = threading.Thread(target=bg_request)
     th.start()
     time.sleep(0.4)  # request is now queued/in-flight
-    os.kill(d.pid(), signal.SIGSTOP)
+    d.signal(signal.SIGSTOP)
     time.sleep(2.0)
-    os.kill(d.pid(), signal.SIGCONT)
+    d.signal(signal.SIGCONT)
     th.join(timeout=300)
     checks.check("K4 request completes across SIGSTOP/SIGCONT",
                  result.get("ok") is True, str(result))
@@ -212,6 +212,8 @@ def run(ctx, corpus_imgs, work_dir, checks):
 
 
 def _alive(pid):
+    if pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
         return True
