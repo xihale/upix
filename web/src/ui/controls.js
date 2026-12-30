@@ -181,173 +181,25 @@ export function rangeRow({ label, min, max, value, step = 1, unit = '', onChange
 }
 
 /**
- * Shared popover listbox controller for dropdown menus (`selectControl`, `createLangSwitcher`).
- * Manages manual popover open/close lifecycle, viewport positioning, global dismissal listeners,
- * and ARIA listbox keyboard navigation over enabled options.
+ * Internal shared popover controller backing both `bindPopoverListbox` and `bindPopoverMenu`.
+ * Manages manual popover open/close lifecycle, vertical viewport flip, global dismissal
+ * listeners, trigger activation, and keyboard navigation.
  */
-export function bindPopoverListbox({
+function createPopoverController({
   trigger,
   menu,
-  getOptions,
-  getSelectedValue,
+  offset = 4,
   align = 'left',
-  minWidth = 0,
-}) {
-  function detachListeners() {
-    document.removeEventListener('pointerdown', onOutsidePointer, true);
-    document.removeEventListener('keydown', onEscape, true);
-    window.removeEventListener('resize', onResize);
-    window.removeEventListener('scroll', onScroll, true);
-  }
-
-  function close(restoreFocus = false) {
-    if (!menu.matches(':popover-open')) return;
-    detachListeners();
-    trigger.setAttribute('aria-expanded', 'false');
-    trigger.classList.remove('is-open');
-    if (restoreFocus) trigger.focus();
-    closeTopLayer(menu, () => {
-      if (menu.matches(':popover-open')) {
-        try { menu.hidePopover(); } catch { /* ignore */ }
-      }
-    });
-  }
-
-  function open(focusIndex) {
-    if (menu.matches(':popover-open') && !menu.hasAttribute('data-closing')) { close(false); return; }
-    if (!trigger.isConnected) return;
-    menu.removeAttribute('data-closing');
-    const r = trigger.getBoundingClientRect();
-    const width = minWidth ? Math.max(minWidth, r.width) : r.width;
-    const left = align === 'right'
-      ? Math.max(8, Math.min(window.innerWidth - width - 8, r.right - width))
-      : r.left;
-    menu.style.left = `${left}px`;
-    menu.style.width = `${width}px`;
-    menu.style.top = `${r.bottom + 4}px`;
-    try { menu.showPopover(); } catch { /* already open during closing */ }
-    const mh = menu.offsetHeight;
-    const vh = window.innerHeight;
-    const placeBelow = r.bottom + 4 + mh <= vh - 8;
-    const top = placeBelow ? r.bottom + 4 : Math.max(8, r.top - 4 - mh);
-    menu.style.top = `${top}px`;
-    menu.dataset.placement = placeBelow ? 'bottom' : 'top';
-    const horizOrigin = align === 'right' ? 'right' : 'left';
-    menu.style.transformOrigin = `${placeBelow ? 'top' : 'bottom'} ${horizOrigin}`;
-    const options = getOptions();
-    const enabled = options.filter(b => !b.disabled);
-    const selectedValue = getSelectedValue?.();
-    const target = focusIndex != null
-      ? (options[focusIndex] && !options[focusIndex].disabled ? options[focusIndex] : enabled[0])
-      : (enabled.find(b => b.dataset.value === String(selectedValue ?? '')) ?? enabled[0]);
-    target?.focus();
-  }
-
-  const onOutsidePointer = e => {
-    if (!trigger.contains(e.target) && !menu.contains(e.target)) close(false);
-  };
-  const onScroll = e => {
-    if (e.target !== menu) close(false);
-  };
-  const onResize = () => close(false);
-  const onEscape = e => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      close(true);
-    }
-  };
-
-  menu.addEventListener('toggle', e => {
-    const isOpen = e.newState === 'open';
-    trigger.setAttribute('aria-expanded', String(isOpen));
-    trigger.classList.toggle('is-open', isOpen);
-    if (isOpen) {
-      document.addEventListener('pointerdown', onOutsidePointer, true);
-      document.addEventListener('keydown', onEscape, true);
-      window.addEventListener('resize', onResize);
-      window.addEventListener('scroll', onScroll, true);
-    } else {
-      menu.removeAttribute('data-closing');
-      detachListeners();
-    }
-  });
-
-  trigger.addEventListener('click', () => {
-    if (menu.matches(':popover-open')) close(false);
-    else open();
-  });
-  trigger.addEventListener('keydown', e => {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      open();
-    } else if (e.key === 'Escape' && menu.matches(':popover-open')) {
-      e.preventDefault();
-      close(true);
-    }
-  });
-
-  menu.addEventListener('keydown', e => {
-    const enabled = getOptions().filter(b => !b.disabled);
-    if (!enabled.length) return;
-    const at = enabled.indexOf(document.activeElement);
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      enabled[(at + 1) % enabled.length].focus();
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      const prev = at < 0 ? enabled.length - 1 : (at - 1 + enabled.length) % enabled.length;
-      enabled[prev].focus();
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      enabled[0].focus();
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      enabled[enabled.length - 1].focus();
-    } else if (e.key === 'Tab') {
-      close(false);
-    }
-  });
-
-  return { open, close };
-}
-
-/**
- * Shared popover focus controller for utility/action popovers (e.g. Models overflow menu).
- * Manages `aria-controls` and `aria-expanded`, viewport positioning, initial focus on the
- * first enabled control, keyboard navigation (`ArrowUp`/`ArrowDown`/`Home`/`End`/`Escape`),
- * `Tab` / `focusout` outside dismissal, and non-focus-stealing `scroll` / `resize` dismissal.
- */
-export function bindPopoverMenu({
-  trigger,
-  menu,
-  getItems,
-  align = 'right',
-  offset = 6,
-  minWidth = 0,
+  positionMenu,
+  focusInitial,
+  getNavigableItems,
   onOpen,
   onClose,
+  keydownCapture = false,
+  stopNavPropagation = false,
+  closeOnBoundaryTabOnly = false,
+  closeOnFocusOut = false,
 }) {
-  const menuId = menu.id || menu.getAttribute?.('id') || nextId('popover');
-  if (!menu.id) menu.id = menuId;
-  if (menu.getAttribute?.('id') !== menuId) menu.setAttribute?.('id', menuId);
-  trigger.setAttribute('aria-controls', menuId);
-  trigger.setAttribute('aria-expanded', 'false');
-
-  const isEnabledItem = el => (
-    !!el
-    && !el.disabled
-    && el.getAttribute?.('aria-disabled') !== 'true'
-    && !el.hidden
-  );
-
-  const resolveEnabledItems = () => {
-    const raw = getItems
-      ? getItems()
-      : [...(menu.querySelectorAll?.('button, [href], input, select, textarea, [tabindex]') ?? [])]
-        .filter(el => el.tabIndex >= 0);
-    return raw.filter(isEnabledItem);
-  };
-
   function detachListeners() {
     document.removeEventListener('pointerdown', onOutsidePointer, true);
     document.removeEventListener('keydown', onEscape, true);
@@ -369,7 +221,7 @@ export function bindPopoverMenu({
     });
   }
 
-  function open() {
+  function open(focusArg) {
     if (menu.matches(':popover-open') && !menu.hasAttribute('data-closing')) {
       close(false);
       return;
@@ -377,25 +229,18 @@ export function bindPopoverMenu({
     if (!trigger.isConnected) return;
     menu.removeAttribute('data-closing');
     const r = trigger.getBoundingClientRect();
-    if (minWidth) menu.style.width = `${Math.max(minWidth, r.width)}px`;
-    menu.style.left = `${Math.max(8, r.left)}px`;
-    menu.style.right = 'auto';
+    positionMenu?.(r, false);
     menu.style.top = `${r.bottom + offset}px`;
     try { menu.showPopover(); } catch { /* already open during closing */ }
-    const mw = menu.offsetWidth || minWidth || r.width;
+    positionMenu?.(r, true);
     const mh = menu.offsetHeight;
-    const left = align === 'right'
-      ? Math.max(8, Math.min(window.innerWidth - mw - 8, r.right - mw))
-      : Math.max(8, Math.min(window.innerWidth - mw - 8, r.left));
     const placeBelow = r.bottom + offset + mh <= window.innerHeight - 8;
     const top = placeBelow ? r.bottom + offset : Math.max(8, r.top - offset - mh);
-    menu.style.left = `${left}px`;
-    menu.style.right = 'auto';
     menu.style.top = `${top}px`;
     menu.dataset.placement = placeBelow ? 'bottom' : 'top';
     menu.style.transformOrigin = `${placeBelow ? 'top' : 'bottom'} ${align === 'right' ? 'right' : 'left'}`;
     onOpen?.();
-    resolveEnabledItems()[0]?.focus();
+    focusInitial?.(focusArg);
   }
 
   const onOutsidePointer = e => {
@@ -441,45 +286,160 @@ export function bindPopoverMenu({
     }
   });
 
-  // Capture phase so vertical navigation moves across menu actions even when a
-  // nested horizontal radiogroup (e.g. segmented control) is focused.
   menu.addEventListener('keydown', e => {
-    const enabled = resolveEnabledItems();
+    const enabled = getNavigableItems();
     if (!enabled.length) return;
     const at = enabled.indexOf(document.activeElement);
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      e.stopPropagation?.();
+      if (stopNavPropagation) e.stopPropagation?.();
       enabled[(at + 1) % enabled.length].focus();
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      e.stopPropagation?.();
+      if (stopNavPropagation) e.stopPropagation?.();
       const prev = at < 0 ? enabled.length - 1 : (at - 1 + enabled.length) % enabled.length;
       enabled[prev].focus();
     } else if (e.key === 'Home') {
       e.preventDefault();
-      e.stopPropagation?.();
+      if (stopNavPropagation) e.stopPropagation?.();
       enabled[0].focus();
     } else if (e.key === 'End') {
       e.preventDefault();
-      e.stopPropagation?.();
+      if (stopNavPropagation) e.stopPropagation?.();
       enabled[enabled.length - 1].focus();
     } else if (e.key === 'Tab') {
-      if (e.shiftKey ? at <= 0 : at < 0 || at >= enabled.length - 1) {
+      if (!closeOnBoundaryTabOnly || (e.shiftKey ? at <= 0 : at < 0 || at >= enabled.length - 1)) {
         close(false);
       }
     }
-  }, true);
+  }, keydownCapture);
 
-  menu.addEventListener('focusout', e => {
-    if (!menu.matches(':popover-open')) return;
-    const next = e.relatedTarget;
-    if (next && !menu.contains(next) && !trigger.contains(next)) {
-      close(false);
-    }
-  });
+  if (closeOnFocusOut) {
+    menu.addEventListener('focusout', e => {
+      if (!menu.matches(':popover-open')) return;
+      const next = e.relatedTarget;
+      if (next && !menu.contains(next) && !trigger.contains(next)) {
+        close(false);
+      }
+    });
+  }
 
   return { open, close };
+}
+
+/**
+ * Shared popover listbox controller for dropdown menus (`selectControl`, `createLangSwitcher`).
+ * Manages manual popover open/close lifecycle, viewport positioning, global dismissal listeners,
+ * and ARIA listbox keyboard navigation over enabled options.
+ */
+export function bindPopoverListbox({
+  trigger,
+  menu,
+  getOptions,
+  getSelectedValue,
+  align = 'left',
+  minWidth = 0,
+}) {
+  return createPopoverController({
+    trigger,
+    menu,
+    offset: 4,
+    align,
+    positionMenu: (r, afterShow) => {
+      if (afterShow) return;
+      const width = minWidth ? Math.max(minWidth, r.width) : r.width;
+      const left = align === 'right'
+        ? Math.max(8, Math.min(window.innerWidth - width - 8, r.right - width))
+        : r.left;
+      menu.style.left = `${left}px`;
+      menu.style.width = `${width}px`;
+    },
+    focusInitial: focusIndex => {
+      const options = getOptions();
+      const enabled = options.filter(b => !b.disabled);
+      const selectedValue = getSelectedValue?.();
+      const target = focusIndex != null
+        ? (options[focusIndex] && !options[focusIndex].disabled ? options[focusIndex] : enabled[0])
+        : (enabled.find(b => b.dataset.value === String(selectedValue ?? '')) ?? enabled[0]);
+      target?.focus();
+    },
+    getNavigableItems: () => getOptions().filter(b => !b.disabled),
+    keydownCapture: false,
+    stopNavPropagation: false,
+    closeOnBoundaryTabOnly: false,
+    closeOnFocusOut: false,
+  });
+}
+
+/**
+ * Shared popover focus controller for utility/action popovers (e.g. Models overflow menu).
+ * Manages `aria-controls` and `aria-expanded`, viewport positioning, initial focus on the
+ * first enabled control, keyboard navigation (`ArrowUp`/`ArrowDown`/`Home`/`End`/`Escape`),
+ * `Tab` / `focusout` outside dismissal, and non-focus-stealing `scroll` / `resize` dismissal.
+ */
+export function bindPopoverMenu({
+  trigger,
+  menu,
+  getItems,
+  align = 'right',
+  offset = 6,
+  minWidth = 0,
+  onOpen,
+  onClose,
+}) {
+  const menuId = menu.id || menu.getAttribute?.('id') || nextId('popover');
+  if (!menu.id) menu.id = menuId;
+  if (menu.getAttribute?.('id') !== menuId) menu.setAttribute?.('id', menuId);
+  trigger.setAttribute('aria-controls', menuId);
+  trigger.setAttribute('aria-expanded', 'false');
+
+  const isEnabledItem = el => (
+    !!el
+    && !el.disabled
+    && el.getAttribute?.('aria-disabled') !== 'true'
+    && !el.hidden
+  );
+
+  const resolveEnabledItems = () => {
+    const raw = getItems
+      ? getItems()
+      : [...(menu.querySelectorAll?.('button, [href], input, select, textarea, [tabindex]') ?? [])]
+        .filter(el => el.tabIndex >= 0);
+    return raw.filter(isEnabledItem);
+  };
+
+  // Capture phase so vertical navigation moves across menu actions even when a
+  // nested horizontal radiogroup (e.g. segmented control) is focused.
+  return createPopoverController({
+    trigger,
+    menu,
+    offset,
+    align,
+    positionMenu: (r, afterShow) => {
+      if (!afterShow) {
+        if (minWidth) menu.style.width = `${Math.max(minWidth, r.width)}px`;
+        menu.style.left = `${Math.max(8, r.left)}px`;
+        menu.style.right = 'auto';
+        return;
+      }
+      const mw = menu.offsetWidth || minWidth || r.width;
+      const left = align === 'right'
+        ? Math.max(8, Math.min(window.innerWidth - mw - 8, r.right - mw))
+        : Math.max(8, Math.min(window.innerWidth - mw - 8, r.left));
+      menu.style.left = `${left}px`;
+      menu.style.right = 'auto';
+    },
+    focusInitial: () => {
+      resolveEnabledItems()[0]?.focus();
+    },
+    getNavigableItems: resolveEnabledItems,
+    onOpen,
+    onClose,
+    keydownCapture: true,
+    stopNavPropagation: true,
+    closeOnBoundaryTabOnly: true,
+    closeOnFocusOut: true,
+  });
 }
 
 /** Custom Geist popover listbox select matching 6px functional chrome. */

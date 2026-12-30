@@ -559,3 +559,29 @@ test('selectControl delegates to shared controller and preserves selection and A
     assert.equal(menu.getAttribute('aria-label'), 'PNG Compression');
   });
 });
+
+test('bindPopoverListbox stays open on descendant scroll and re-opens cleanly while data-closing is set', () => {
+  withFakeDom({}, env => {
+    const { trigger, menu, optionEls, controller } = makeListboxFixture(env, { selectedValue: 'b' });
+    const nestedScroller = env.document.createElement('div');
+    optionEls[0].append(nestedScroller);
+
+    // Scrolling a descendant inside menu keeps the popover open
+    controller.open();
+    env.window._dispatch('scroll', { target: nestedScroller }, true);
+    assert.equal(menu.matches(':popover-open'), true);
+
+    // Non-Node scroll target (e.g. window) still closes the popover safely
+    env.window._dispatch('scroll', { target: env.window }, true);
+    assert.equal(menu.matches(':popover-open'), false);
+
+    // Clicking trigger while data-closing is set re-opens cleanly instead of closing
+    controller.open();
+    menu.setAttribute('data-closing', '');
+    trigger.focus();
+    trigger.dispatchEvent('click');
+    assert.equal(menu.matches(':popover-open'), true);
+    assert.equal(menu.hasAttribute('data-closing'), false);
+    assert.equal(env.document.activeElement, optionEls[1]);
+  });
+});
