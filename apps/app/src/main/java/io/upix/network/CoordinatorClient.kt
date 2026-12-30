@@ -15,7 +15,6 @@ import io.upix.data.repository.decodeEncodedImageBounds
 import io.upix.data.repository.isAvifName
 import io.upix.data.repository.readEncodedBytes
 import io.upix.nativelib.NCNNEngine
-import io.upix.nativelib.NativeCapabilities
 import io.upix.nativelib.PeerCapabilities
 import io.upix.nativelib.NativeWorker
 import java.io.File

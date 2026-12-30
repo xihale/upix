@@ -119,7 +119,6 @@ internal class ProcessingRunEngine(
     fun startProcessingInternal(
         imagePath: String,
         modelName: String,
-        distributedMode: Boolean,
         outputDirectoryUri: String?,
         overwriteOriginal: Boolean,
         backupOriginal: Boolean,
