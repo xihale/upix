@@ -668,6 +668,228 @@ void test_android_native_decode_16bit() {
     }
 }
 
+// GPU-capable 2x mock engine for verifying TileProcessor routes 16-bit RGBA
+// on 3-channel models through Engine::process_tiles_gpu with RowBandSinkF32
+// instead of falling back to the CPU tile loop.
+class GpuFloatTileMockEngine final : public Engine {
+public:
+    explicit GpuFloatTileMockEngine(int model_ch = 3, int scale = 2)
+        : model_ch_(model_ch), scale_(scale) {}
+
+    auto initialize(DeviceType, int) -> std::expected<void, EngineError> override { return {}; }
+    auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
+    auto process(const float*, float*, int, int, int, const std::atomic<bool>&)
+        -> std::expected<void, EngineError> override {
+        cpu_process_calls++;
+        return std::unexpected(EngineError{1, "unexpected CPU fallback"});
+    }
+    bool supports_gpu_tile_pipeline() const override { return true; }
+    auto process_tiles_gpu(const float* input_data, float* output_data, int input_width, int input_height,
+                           int channels, const std::vector<TileRegion>&, const TileConfig& config,
+                           std::function<void(const ProcessingProgress&)>,
+                           const std::atomic<bool>&,
+                           RowBandSinkF32 row_band_sink = {}) -> std::expected<void, EngineError> override {
+        gpu_tile_calls++;
+        last_channels = channels;
+        last_output_was_null = (output_data == nullptr);
+        last_had_sink = static_cast<bool>(row_band_sink);
+        seen_tile_sizes.push_back(config.tile_size);
+
+        const int out_w = input_width * scale_;
+        const int out_h = input_height * scale_;
+        const int band_rows = std::max(1, std::min(out_h, 16));
+        std::vector<float> band_buf(
+            static_cast<size_t>(band_rows) * static_cast<size_t>(out_w) * static_cast<size_t>(channels));
+
+        for (int y0 = 0; y0 < out_h; y0 += band_rows) {
+            const int rows = std::min(band_rows, out_h - y0);
+            for (int dy = 0; dy < rows; ++dy) {
+                const int oy = y0 + dy;
+                const int sy = std::clamp(oy / scale_, 0, input_height - 1);
+                for (int ox = 0; ox < out_w; ++ox) {
+                    const int sx = std::clamp(ox / scale_, 0, input_width - 1);
+                    const size_t s_idx =
+                        (static_cast<size_t>(sy) * static_cast<size_t>(input_width) + static_cast<size_t>(sx)) *
+                        static_cast<size_t>(channels);
+                    const size_t d_idx =
+                        (static_cast<size_t>(dy) * static_cast<size_t>(out_w) + static_cast<size_t>(ox)) *
+                        static_cast<size_t>(channels);
+                    for (int c = 0; c < channels; ++c) {
+                        band_buf[d_idx + static_cast<size_t>(c)] = input_data[s_idx + static_cast<size_t>(c)];
+                    }
+                }
+            }
+            if (row_band_sink) {
+                row_band_sink(y0, rows, band_buf.data());
+            } else if (output_data != nullptr) {
+                std::memcpy(
+                    output_data + static_cast<size_t>(y0) * static_cast<size_t>(out_w) * static_cast<size_t>(channels),
+                    band_buf.data(),
+                    static_cast<size_t>(rows) * static_cast<size_t>(out_w) * static_cast<size_t>(channels) *
+                        sizeof(float));
+            }
+            if (fail_oom_after_first_band) {
+                return std::unexpected(EngineError{kErrOutOfMemory, "simulated mid-stream GPU OOM"});
+            }
+        }
+        return {};
+    }
+    auto benchmark(int) -> float override { return 1.0f; }
+    void unload_model() override {}
+    auto current_device() const -> DeviceType override { return DeviceType::GPU_VULKAN; }
+    auto is_initialized() const -> bool override { return true; }
+    auto model_name() const -> std::string override { return "mock-gpu-float"; }
+    auto get_scale_factor() const -> int override { return scale_; }
+    auto model_input_channels() const -> int override { return model_ch_; }
+    auto get_recommended_tile_size() const -> int override { return 64; }
+    auto get_memory_info() const -> std::pair<size_t, size_t> override { return {4096, 2048}; }
+
+    int gpu_tile_calls = 0;
+    int cpu_process_calls = 0;
+    int last_channels = 0;
+    bool last_output_was_null = false;
+    bool last_had_sink = false;
+    bool fail_oom_after_first_band = false;
+    std::vector<int> seen_tile_sizes;
+
+private:
+    int model_ch_;
+    int scale_;
+};
+
+void test_u16_streaming_and_gpu_rgba_tiling(const fs::path& tmp) {
+    TileProcessor proc;
+    TileConfig cfg;
+    cfg.tile_size = 32;
+    cfg.overlap = 4;
+    cfg.batch_size = 1;
+    const std::atomic<bool> no_cancel{false};
+
+    // 1. Streamed RowBandSinkU16 vs buffered Image parity (single-pass + double-upscale, RGB + RGBA)
+    for (int ch : {3, 4}) {
+        const Image input = make_u16_pattern(40, 28, ch);
+        for (bool dbl : {false, true}) {
+            Bilinear2xMockEngine eng_buf(/*model_ch=*/3, /*scale=*/2);
+            Image buffered;
+            auto res_buf = proc.process_image_u16_multipass(input, buffered, eng_buf, cfg, dbl, {}, no_cancel);
+            CHECK(res_buf.has_value());
+            CHECK(buffered.valid() && buffered.is_16bit());
+
+            Bilinear2xMockEngine eng_stream(/*model_ch=*/3, /*scale=*/2);
+            Image untouched_output;
+            const int out_w = buffered.width();
+            const int out_h = buffered.height();
+            std::vector<uint16_t> streamed_samples(
+                static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * static_cast<size_t>(ch), 0);
+            int expected_y = 0;
+            int band_count = 0;
+            RowBandSinkU16 sink = [&](int y0, int rows, const uint16_t* data) {
+                CHECK(y0 == expected_y);
+                CHECK(rows > 0 && y0 + rows <= out_h);
+                CHECK(data != nullptr);
+                const size_t row_elems = static_cast<size_t>(out_w) * static_cast<size_t>(ch);
+                std::memcpy(streamed_samples.data() + static_cast<size_t>(y0) * row_elems, data,
+                            static_cast<size_t>(rows) * row_elems * sizeof(uint16_t));
+                expected_y += rows;
+                ++band_count;
+            };
+            auto res_stream = proc.process_image_u16_multipass(
+                input, untouched_output, eng_stream, cfg, dbl, {}, no_cancel, std::move(sink));
+            CHECK(res_stream.has_value());
+            CHECK(!untouched_output.valid());
+            CHECK(expected_y == out_h);
+            CHECK(band_count > 0);
+            CHECK(std::memcmp(buffered.data16(), streamed_samples.data(), buffered.size()) == 0);
+        }
+    }
+
+    // 2. End-to-end 16-bit RGBA PNG streaming via StreamingImageEncoder::write_rows_u16
+    {
+        const Image input = make_u16_pattern(36, 24, 4);
+        Bilinear2xMockEngine eng_ref(/*model_ch=*/3, /*scale=*/2);
+        Image buffered;
+        CHECK(proc.process_image_u16_multipass(input, buffered, eng_ref, cfg, false, {}, no_cancel).has_value());
+
+        const fs::path out_png = tmp / "u16_stream_rgba.png";
+        auto enc = StreamingImageEncoder::open(
+            out_png, "png", buffered.width(), buffered.height(), 4, 90, "", {}, {}, 16);
+        CHECK(enc != nullptr);
+
+        Bilinear2xMockEngine eng_stream(/*model_ch=*/3, /*scale=*/2);
+        Image unused_out;
+        RowBandSinkU16 sink = [e = enc.get()](int y0, int rows, const uint16_t* data) {
+            e->write_rows_u16(y0, rows, data);
+        };
+        CHECK(proc.process_image_u16_multipass(input, unused_out, eng_stream, cfg, false, {}, no_cancel, std::move(sink))
+                  .has_value());
+        CHECK(!unused_out.valid());
+        CHECK(enc->finish().has_value());
+
+        auto decoded = Image::load(out_png);
+        CHECK(decoded.has_value());
+        CHECK(decoded->is_16bit() && decoded->channels() == 4);
+        CHECK(decoded->width() == buffered.width() && decoded->height() == buffered.height());
+        CHECK(std::memcmp(decoded->data16(), buffered.data16(), buffered.size()) == 0);
+    }
+
+    // 3. 16-bit RGBA on a 3-channel GPU-capable engine must route to process_tiles_gpu
+    //    (not CPU process()) with channels == 3 and output_data == nullptr.
+    {
+        const Image input = make_u16_pattern(48, 32, 4);
+        GpuFloatTileMockEngine gpu_eng(/*model_ch=*/3, /*scale=*/2);
+        Image unused_out;
+        const int out_w = 96;
+        const int out_h = 64;
+        std::vector<uint16_t> streamed(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4u, 0);
+        int expected_y = 0;
+        RowBandSinkU16 sink = [&](int y0, int rows, const uint16_t* data) {
+            CHECK(y0 == expected_y);
+            std::memcpy(streamed.data() + static_cast<size_t>(y0) * static_cast<size_t>(out_w) * 4u, data,
+                        static_cast<size_t>(rows) * static_cast<size_t>(out_w) * 4u * sizeof(uint16_t));
+            expected_y += rows;
+        };
+        auto res = proc.process_image_u16_multipass(
+            input, unused_out, gpu_eng, cfg, /*double_upscale=*/false, {}, no_cancel, std::move(sink));
+        CHECK(res.has_value());
+        CHECK(!unused_out.valid());
+        CHECK(gpu_eng.gpu_tile_calls == 1);
+        CHECK(gpu_eng.cpu_process_calls == 0);
+        CHECK(gpu_eng.last_channels == 3);
+        CHECK(gpu_eng.last_output_was_null);
+        CHECK(gpu_eng.last_had_sink);
+        CHECK(expected_y == out_h);
+
+        // Compare against buffered GPU run: must be bit-for-bit identical.
+        GpuFloatTileMockEngine gpu_eng_buf(/*model_ch=*/3, /*scale=*/2);
+        Image buffered;
+        auto res_buf = proc.process_image_u16_multipass(
+            input, buffered, gpu_eng_buf, cfg, /*double_upscale=*/false, {}, no_cancel);
+        CHECK(res_buf.has_value());
+        CHECK(gpu_eng_buf.gpu_tile_calls == 1);
+        CHECK(gpu_eng_buf.cpu_process_calls == 0);
+        CHECK(std::memcmp(buffered.data16(), streamed.data(), buffered.size()) == 0);
+    }
+
+    // 4. emitted_to_caller_sink guard: if GPU fails with OOM after emitting the
+    //    first band to a caller's RowBandSinkU16, TileProcessor must NOT retry
+    //    with a smaller tile size and must NOT fall back to CPU process().
+    {
+        const Image input = make_u16_pattern(48, 32, 4);
+        GpuFloatTileMockEngine failing_gpu(/*model_ch=*/3, /*scale=*/2);
+        failing_gpu.fail_oom_after_first_band = true;
+        Image unused_out;
+        int bands_seen = 0;
+        RowBandSinkU16 sink = [&](int, int, const uint16_t*) { ++bands_seen; };
+        auto res = proc.process_image_u16_multipass(
+            input, unused_out, failing_gpu, cfg, /*double_upscale=*/false, {}, no_cancel, std::move(sink));
+        CHECK(!res.has_value());
+        CHECK(bands_seen == 1);
+        CHECK(failing_gpu.gpu_tile_calls == 1);
+        CHECK(failing_gpu.cpu_process_calls == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -679,6 +901,7 @@ int main() {
 
     test_png_and_tiff_16bit_roundtrip(tmp);
     test_u16_gradient_upscale_and_alpha_bypass();
+    test_u16_streaming_and_gpu_rgba_tiling(tmp);
     test_u16_resize_and_premultiplied_alpha();
     test_u8_only_format_fallbacks_and_rounding();
     test_16bit_memory_safety_cap();

@@ -320,7 +320,8 @@ public:
     virtual auto process_tiles_gpu(const float* input_data, float* output_data, int input_width, int input_height,
                                    int channels, const std::vector<TileRegion>& regions, const TileConfig& config,
                                    std::function<void(const ProcessingProgress&)> progress_callback,
-                                   const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> {
+                                   const std::atomic<bool>& cancel_flag,
+                                   RowBandSinkF32 row_band_sink = {}) -> std::expected<void, EngineError> {
         (void)input_data;
         (void)output_data;
         (void)input_width;
@@ -330,6 +331,7 @@ public:
         (void)config;
         (void)progress_callback;
         (void)cancel_flag;
+        (void)row_band_sink;
         return std::unexpected(EngineError{200, "GPU tile pipeline not supported"});
     }
 

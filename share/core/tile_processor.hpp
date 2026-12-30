@@ -40,7 +40,8 @@ public:
     auto process_image(const float* input_data, float* output_data, int input_width, int input_height, int channels,
                        Engine& engine, const TileConfig& config,
                        std::function<void(const ProcessingProgress&)> progress_callback = {},
-                       const std::atomic<bool>& cancel_flag = {}) -> std::expected<void, TileProcessorError>;
+                       const std::atomic<bool>& cancel_flag = {},
+                       RowBandSinkF32 row_band_sink = {}) -> std::expected<void, TileProcessorError>;
 
     auto process_image_u8(const uint8_t* input_data, uint8_t* output_data, int input_width, int input_height,
                           int channels, Engine& engine, const TileConfig& config,
@@ -68,12 +69,14 @@ public:
 
     // Single-pass or two-pass (Double-Upscale) 16-bit orchestration using the
     // float32 inference pipeline. Accepts either 8-bit or 16-bit input Image
-    // and writes quantized 16-bit samples into `output`.
+    // and either streams quantized 16-bit bands to `row_band_sink` (leaving
+    // `output` untouched/unallocated) or writes them into `output`.
     auto
     process_image_u16_multipass(const Image& input, Image& output, Engine& engine, const TileConfig& config,
                                 bool double_upscale,
                                 std::function<void(const ProcessingProgress&)> progress_callback = {},
-                                const std::atomic<bool>& cancel_flag = {}) -> std::expected<void, TileProcessorError>;
+                                const std::atomic<bool>& cancel_flag = {},
+                                RowBandSinkU16 row_band_sink = {}) -> std::expected<void, TileProcessorError>;
 
     // Extract one tile as interleaved floats. `src_channels` is the source
     // pixel stride, `dst_channels` the tile stride; copying only the leading
@@ -170,7 +173,8 @@ private:
         const TileConfig& config,
         std::function<void(const ProcessingProgress&)> progress_callback,
         const std::atomic<bool>& cancel_flag,
-        const DirectAlphaSourceF32* direct_alpha
+        const DirectAlphaSourceF32* direct_alpha,
+        RowBandSinkF32 row_band_sink = {}
     ) -> std::expected<void, TileProcessorError>;
 
     auto process_image_u8_impl(

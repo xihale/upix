@@ -388,55 +388,59 @@ auto resolve_task_output(const BatchRunner& runner, PreparedTask& prepared,
 
 auto prepare_task_output_sink(const BatchRunner& runner, const PreparedTask& prepared,
                               const ResolvedTaskOutput& resolved) -> std::expected<TaskOutputSink, std::string> {
-    // Line-encodable formats (PNG/JPEG) stream when output stays at native
-    // model scale and 8-bit fast path is active: the final output path is
-    // resolved and the backup taken BEFORE inference, the StreamingImageEncoder
+    // Line-encodable formats stream when output stays at native model scale:
+    // 8-bit fast path streams PNG/JPEG; 16-bit pipeline streams PNG (bit_depth=16)
+    // unless explicit 8-bit downconversion was requested. The final output path
+    // is resolved and the backup taken BEFORE inference, the StreamingImageEncoder
     // opens on it, and finalized bands go straight from the tile pipeline into
     // the encoder — no whole-frame output buffer is allocated. When
-    // post-upscale resizing or 16-bit processing is active, inference writes
-    // to a whole-frame buffer before encoding.
+    // post-upscale resizing or non-streaming formats (e.g. TIFF/WebP/AVIF) are
+    // active, inference writes to a whole-frame buffer before encoding.
     TaskOutputSink sink;
     const bool suppress_stream_for_warning =
         runner.config.encoder.bit_depth == BitDepth::Bit16 && !format_supports_16bit(resolved.resolved_out_format);
-    if (!resolved.resolved_size.needs_resize && !resolved.use_u16_pipeline && !suppress_stream_for_warning) {
-        if (resolved.resolved_out_format == "png" || resolved.resolved_out_format == "jpg" ||
-            resolved.resolved_out_format == "jpeg") {
-            // Backup BEFORE the encoder opens: with overwrite_original the
-            // final path IS the input path and the encoder writes it directly,
-            // so the original must already be safe when the first band lands.
-            if (runner.overwrite_original && runner.backup_original) {
-                std::string backup_err;
-                if (!backup_original_once(prepared.in_path, backup_err)) {
-                    LOG_ERROR("Task", "Failed to backup original before overwrite: {}", backup_err);
-                    if (runner.callbacks.on_error) {
-                        runner.callbacks.on_error(prepared.in_path, backup_err);
-                    }
-                    return std::unexpected(std::move(backup_err));
+    const bool can_stream_u16 = resolved.use_u16_pipeline &&
+                                runner.config.encoder.bit_depth != BitDepth::Bit8 &&
+                                resolved.resolved_out_format == "png";
+    const bool can_stream_u8 = !resolved.use_u16_pipeline &&
+                               (resolved.resolved_out_format == "png" || resolved.resolved_out_format == "jpg" ||
+                                resolved.resolved_out_format == "jpeg");
+    if (!resolved.resolved_size.needs_resize && !suppress_stream_for_warning && (can_stream_u16 || can_stream_u8)) {
+        // Backup BEFORE the encoder opens: with overwrite_original the
+        // final path IS the input path and the encoder writes it directly,
+        // so the original must already be safe when the first band lands.
+        if (runner.overwrite_original && runner.backup_original) {
+            std::string backup_err;
+            if (!backup_original_once(prepared.in_path, backup_err)) {
+                LOG_ERROR("Task", "Failed to backup original before overwrite: {}", backup_err);
+                if (runner.callbacks.on_error) {
+                    runner.callbacks.on_error(prepared.in_path, backup_err);
                 }
+                return std::unexpected(std::move(backup_err));
             }
-            if (!resolved.resolved_final_path.parent_path().empty()) {
-                std::error_code mk_ec;
-                fs::create_directories(resolved.resolved_final_path.parent_path(), mk_ec);
-                if (mk_ec) {
-                    LOG_ERROR("Task", "Cannot create output directory {}: {}",
-                              resolved.resolved_final_path.parent_path().string(), mk_ec.message());
-                    if (runner.callbacks.on_error) {
-                        runner.callbacks.on_error(prepared.in_path, mk_ec.message());
-                    }
-                    return std::unexpected(mk_ec.message());
+        }
+        if (!resolved.resolved_final_path.parent_path().empty()) {
+            std::error_code mk_ec;
+            fs::create_directories(resolved.resolved_final_path.parent_path(), mk_ec);
+            if (mk_ec) {
+                LOG_ERROR("Task", "Cannot create output directory {}: {}",
+                          resolved.resolved_final_path.parent_path().string(), mk_ec.message());
+                if (runner.callbacks.on_error) {
+                    runner.callbacks.on_error(prepared.in_path, mk_ec.message());
                 }
+                return std::unexpected(mk_ec.message());
             }
-            // SR marker embeds while the bands arrive (same as the single-image
-            // path); the whole-frame path rebuilds it at save time.
-            const auto sr_xmp = sr_marker::build_xmp(runner.model_name_used, resolved.effective_marker_scale,
-                                                     static_cast<int64_t>(std::time(nullptr)));
-            sink.stream_encoder = StreamingImageEncoder::open(
-                resolved.resolved_final_path, resolved.resolved_out_format, resolved.native_width,
-                resolved.native_height, prepared.channels, runner.config.output_quality, sr_xmp, runner.config.encoder,
-                prepared.input_image.metadata());
-            if (sink.stream_encoder) {
-                sink.stream_final_path = resolved.resolved_final_path;
-            }
+        }
+        // SR marker embeds while the bands arrive (same as the single-image
+        // path); the whole-frame path rebuilds it at save time.
+        const auto sr_xmp = sr_marker::build_xmp(runner.model_name_used, resolved.effective_marker_scale,
+                                                 static_cast<int64_t>(std::time(nullptr)));
+        sink.stream_encoder = StreamingImageEncoder::open(
+            resolved.resolved_final_path, resolved.resolved_out_format, resolved.native_width,
+            resolved.native_height, prepared.channels, runner.config.output_quality, sr_xmp, runner.config.encoder,
+            prepared.input_image.metadata(), can_stream_u16 ? 16 : 8);
+        if (sink.stream_encoder) {
+            sink.stream_final_path = resolved.resolved_final_path;
         }
     }
 
@@ -616,8 +620,15 @@ auto BatchRunner::infer_prepared_task(PreparedTask&& prepared, Engine& eng,
     TileProcessor processor;
     std::expected<void, TileProcessorError> result;
     if (resolved.use_u16_pipeline) {
+        upix::RowBandSinkU16 row_band_sink;
+        if (output_sink.stream_encoder) {
+            row_band_sink = [enc = output_sink.stream_encoder.get()](int y0, int rows, const uint16_t* data) {
+                enc->write_rows_u16(y0, rows, data);  // noexcept: poisons on failure
+            };
+        }
         result = processor.process_image_u16_multipass(prepared.input_image, output_sink.output_image, eng, tile_config,
-                                                       config.double_upscale, progress_cb, cancel);
+                                                       config.double_upscale, progress_cb, cancel,
+                                                       std::move(row_band_sink));
     } else {
         upix::RowBandSink row_band_sink;
         if (output_sink.stream_encoder) {
