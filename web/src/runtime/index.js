@@ -20,14 +20,8 @@ import {
   probeWebNnDevice,
   systemThreadMax,
 } from './backends/probe.js';
-import {
-  decodeInputImage,
-  encodeOutputImage,
-  formatOutputFilename,
-  releaseSharedDecodeSurface,
-} from './image-io.js';
-import { resizeImageU8, resolveOutputDimensions } from './resize.js';
-import { EncodeWorkerManager } from './encode-worker.js';
+import { formatOutputFilename } from './filename.js';
+import { resolveOutputDimensions } from './resize-dimensions.js';
 import { isFollowOutputFormat, normalizeOutputFormat } from '../ui/format.js';
 import { t } from '../i18n/index.js';
 
@@ -227,6 +221,9 @@ class UpixRuntime {
     this._webgpuBackendPromise = null;
     this._webnnBackendPromise = null;
     this.encodeWorker = null;
+    this._encodeWorkerPromise = null;
+    this._imageIoModule = null;
+    this._imageIoPromise = null;
     this.webnnAutoDisabled = false; // latched when auto-routed WebNN fails; degrades to WebGPU/WASM
     this.cachedCapabilities = null;
     this.modelMetaCache = new Map(); // modelName -> { scale, modelChannels, binLen }
@@ -375,6 +372,38 @@ class UpixRuntime {
     return this._cpuBackendPromise;
   }
 
+  async getEncodeWorker() {
+    if (this.encodeWorker) return this.encodeWorker;
+    if (!this._encodeWorkerPromise) {
+      this._encodeWorkerPromise = import('./encode-worker.js')
+        .then(({ EncodeWorkerManager }) => {
+          this.encodeWorker = new EncodeWorkerManager(() => this.wasm);
+          return this.encodeWorker;
+        })
+        .catch((err) => {
+          this._encodeWorkerPromise = null;
+          throw err;
+        });
+    }
+    return this._encodeWorkerPromise;
+  }
+
+  async _loadImageIo() {
+    if (this._imageIoModule) return this._imageIoModule;
+    if (!this._imageIoPromise) {
+      this._imageIoPromise = import('./image-io.js')
+        .then((mod) => {
+          this._imageIoModule = mod;
+          return mod;
+        })
+        .catch((err) => {
+          this._imageIoPromise = null;
+          throw err;
+        });
+    }
+    return this._imageIoPromise;
+  }
+
   async init() {
     if (this.wasm) return this;
     if (!this.initPromise) {
@@ -389,9 +418,6 @@ class UpixRuntime {
         this.wasm = bridge;
         if (!this.modelStore) {
           this.modelStore = new UpixModelStore(() => this.wasm);
-        }
-        if (!this.encodeWorker) {
-          this.encodeWorker = new EncodeWorkerManager(() => this.wasm);
         }
         if (this.cachedCapabilities && !this.cachedCapabilities.wasm?.available) {
           this.cachedCapabilities = null;
@@ -565,6 +591,7 @@ class UpixRuntime {
   async probeImage(fileOrBlob) {
     return this._runTracked(async () => {
       await this.init();
+      const { decodeInputImage } = await this._loadImageIo();
       return decodeInputImage(fileOrBlob, this.wasm, { metadataOnly: true });
     });
   }
@@ -748,6 +775,7 @@ class UpixRuntime {
       tileSizeUsed: tileSize || 0,
     });
 
+    const { decodeInputImage, encodeOutputImage } = await this._loadImageIo();
     const decoded = await decodeInputImage(fileOrBlob, this.wasm, { metadataOnly: false });
     const {
       width: inW,
@@ -1033,8 +1061,9 @@ class UpixRuntime {
           filter: resizeFilter,
         };
       } else {
-        const workerResized = this.encodeWorker
-          ? await this.encodeWorker.resizeImage(
+        const encodeWorker = await this.getEncodeWorker();
+        const workerResized = encodeWorker
+          ? await encodeWorker.resizeImage(
             finalPixelsU8,
             outW,
             outH,
@@ -1051,17 +1080,11 @@ class UpixRuntime {
           if (signal && signal.aborted) {
             throw new DOMException(t('common.cancelled'), 'AbortError');
           }
-          finalPixelsU8 = typeof this.wasm?.resizeImageU8 === 'function'
-            ? this.wasm.resizeImageU8(
-              finalPixelsU8,
-              outW,
-              outH,
-              targetW,
-              targetH,
-              outChannels,
-              resizeFilter,
-            )
-            : resizeImageU8(
+          if (
+            typeof this.wasm?.resizeImageU8 === 'function'
+            && typeof this.wasm?.exports?.upix_resize_image_u8 === 'function'
+          ) {
+            finalPixelsU8 = this.wasm.resizeImageU8(
               finalPixelsU8,
               outW,
               outH,
@@ -1070,6 +1093,18 @@ class UpixRuntime {
               outChannels,
               resizeFilter,
             );
+          } else {
+            const { resizeImageU8 } = await import('./resize.js');
+            finalPixelsU8 = resizeImageU8(
+              finalPixelsU8,
+              outW,
+              outH,
+              targetW,
+              targetH,
+              outChannels,
+              resizeFilter,
+            );
+          }
         }
       }
     }
@@ -1087,6 +1122,7 @@ class UpixRuntime {
     });
 
     const xmp = this.wasm.buildSrXmp(modelPayload.name, effectiveMarkerScale);
+    const encodeWorker = await this.getEncodeWorker();
     const encoded = await encodeOutputImage(
       this.wasm,
       finalPixelsU8,
@@ -1100,7 +1136,7 @@ class UpixRuntime {
         pngLevel,
         webpLossless,
         signal,
-        encodeWorker: this.encodeWorker,
+        encodeWorker,
         metadata: inputMetadata,
         resize: resizeDescriptor,
       },
@@ -1266,7 +1302,9 @@ class UpixRuntime {
       this.wasm = null;
     }
     this.initPromise = null;
-    releaseSharedDecodeSurface();
+    if (this._imageIoModule) {
+      this._imageIoModule.releaseSharedDecodeSurface();
+    }
     this._hasWarmResources = false;
     this._lastActivityAt = null;
   }

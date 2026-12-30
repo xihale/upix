@@ -118,6 +118,7 @@ static bool teardown_vulkan_stack_locked(const char* why) {
     }
     ncnn::destroy_gpu_instance();
     detail::clear_vulkan_device_submit_mutexes();
+    detail::clear_vulkan_device_model_load_mutexes();
     {
         std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
         g_stack_present = false;

@@ -262,7 +262,9 @@ public:
             return std::unexpected(ImageError{19, "WebP anim encoder options init failed"});
         }
         enc_opts.anim_params.loop_count = std::clamp(loop_count, 0, 65535);
-        enc_opts.allow_mixed = opts.webp_lossless ? 0 : 1;
+        // Disable mixed lossy/lossless evaluation by default so lossy animated WebP
+        // encodes directly with VP8 instead of testing both VP8 and VP8L per frame.
+        enc_opts.allow_mixed = 0;
 
         enc->enc_ = WebPAnimEncoderNew(width, height, &enc_opts);
         if (enc->enc_ == nullptr) {

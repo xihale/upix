@@ -4,7 +4,6 @@
 // memory grew (`memory.grow`).
 
 import { t } from '../i18n/index.js';
-import { resizeImageU8 as resizeImageU8Js } from './resize.js';
 
 function resizeFilterToCode(filter) {
   return filter === 'bicubic' ? 1 : 0;
@@ -298,9 +297,12 @@ export class UpixWasmBridge {
       ));
     }
 
-    const { srcW, srcH, dstW, dstH, filter = 'lanczos3' } = resize;
+    const { srcW, srcH, dstW, dstH, filter = 'lanczos3', fallback = null } = resize;
     if (typeof this.exports?.upix_resize_image_u8 !== 'function') {
-      const resized = resizeImageU8Js(pixelsU8, srcW, srcH, dstW, dstH, channels, filter);
+      if (typeof fallback !== 'function') {
+        throw new Error('WASM module does not export upix_resize_image_u8');
+      }
+      const resized = fallback(pixelsU8, srcW, srcH, dstW, dstH, channels, filter);
       return this.withPayloadAndMetadata(resized, xmp, metadata, (px, x, exif, icc) => (
         fn(px, dstW, dstH, x, exif, icc)
       ));
@@ -728,7 +730,7 @@ export class UpixWasmBridge {
     }
   }
 
-  resizeImageU8(srcU8, srcW, srcH, dstW, dstH, channels, filter = 'lanczos3') {
+  resizeImageU8(srcU8, srcW, srcH, dstW, dstH, channels, filter = 'lanczos3', fallback = null) {
     if (!(srcU8 instanceof Uint8Array)) {
       throw new Error('resizeImageU8 expects a Uint8Array source buffer');
     }
@@ -746,7 +748,10 @@ export class UpixWasmBridge {
       return srcU8.slice(0, srcBytes);
     }
     if (typeof this.exports?.upix_resize_image_u8 !== 'function') {
-      return resizeImageU8Js(srcU8, srcW, srcH, dstW, dstH, channels, filter);
+      if (typeof fallback === 'function') {
+        return fallback(srcU8, srcW, srcH, dstW, dstH, channels, filter);
+      }
+      throw new Error('WASM module does not export upix_resize_image_u8');
     }
 
     const dstBytes = dstW * dstH * channels;

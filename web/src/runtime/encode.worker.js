@@ -40,6 +40,7 @@ self.onmessage = async (event) => {
           msg.dstH,
           msg.channels,
           msg.filter,
+          resizeImageU8,
         )
         : resizeImageU8(
           srcU8,
@@ -69,6 +70,7 @@ self.onmessage = async (event) => {
       const metadata = (msg.exifBytes || msg.iccBytes)
         ? { exif: msg.exifBytes || null, icc: msg.iccBytes || null }
         : null;
+      const resizeOpt = msg.resize ? { ...msg.resize, fallback: resizeImageU8 } : null;
       bridge.encodePng(
         pixelsU8,
         msg.width,
@@ -78,7 +80,7 @@ self.onmessage = async (event) => {
         msg.pngLevel,
         msg.xmp,
         metadata,
-        msg.resize || null,
+        resizeOpt,
       );
       const outBytes = bridge.readResultBytesCopy();
       self.postMessage(
@@ -100,6 +102,7 @@ self.onmessage = async (event) => {
       const metadata = (msg.exifBytes || msg.iccBytes)
         ? { exif: msg.exifBytes || null, icc: msg.iccBytes || null }
         : null;
+      const resizeOpt = msg.resize ? { ...msg.resize, fallback: resizeImageU8 } : null;
       bridge.encodeJpeg(
         pixelsU8,
         msg.width,
@@ -109,7 +112,7 @@ self.onmessage = async (event) => {
         msg.jpegSubsampling,
         msg.xmp,
         metadata,
-        msg.resize || null,
+        resizeOpt,
       );
       const outBytes = bridge.readResultBytesCopy();
       self.postMessage(
@@ -128,13 +131,14 @@ self.onmessage = async (event) => {
         bridge = await UpixWasmBridge.create();
       }
       const pixelsU8 = new Uint8Array(msg.pixelsBuffer);
+      const resizeOpt = msg.resize ? { ...msg.resize, fallback: resizeImageU8 } : null;
       bridge.encodeWebpLossless(
         pixelsU8,
         msg.width,
         msg.height,
         msg.channels,
         msg.xmp,
-        msg.resize || null,
+        resizeOpt,
       );
       const outBytes = bridge.readResultBytesCopy();
       self.postMessage(

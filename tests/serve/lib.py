@@ -12,9 +12,6 @@ import sys
 import time
 import zlib
 
-import numpy as np
-from PIL import Image
-
 # ── wire protocol (mirror of share/core/distributed/protocol.hpp) ───────────
 
 MAGIC = 0x53534358
@@ -180,9 +177,11 @@ class Daemon:
 
     def pid(self):
         try:
-            return int(open(self.pidfile).read().strip())
+            with open(self.pidfile) as f:
+                pid = int(f.readline().strip())
         except (OSError, ValueError):
             return 0
+        return pid if pid > 0 else 0
 
     def alive(self):
         pid = self.pid()
@@ -213,6 +212,14 @@ class Daemon:
         else:
             return True  # no executable probe on this platform: keep kill(0) semantics
         return "upix" in exe
+
+    def signal(self, sig):
+        pid = self.pid()
+        if pid <= 0:
+            raise RuntimeError(
+                f"refusing to signal invalid daemon pid {pid} from {self.pidfile}"
+            )
+        os.kill(pid, sig)
 
     def kill9(self):
         pid = self.pid()
@@ -271,4 +278,6 @@ class Checks:
 
 
 def pixels(path):
+    import numpy as np
+    from PIL import Image
     return np.asarray(Image.open(path).convert("RGB"))

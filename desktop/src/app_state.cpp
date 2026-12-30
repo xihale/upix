@@ -158,6 +158,14 @@ Snapshot AppState::snapshot() const {
     return *snapshotPtr();
 }
 
+std::uint64_t AppState::beginClipboardCopyGeneration() noexcept {
+    return clipboard_copy_gen_.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+std::uint64_t AppState::clipboardCopyGeneration() const noexcept {
+    return clipboard_copy_gen_.load(std::memory_order_acquire);
+}
+
 void AppState::post(std::function<void()> fn) {
     if (!alive_->load(std::memory_order_acquire)) return;
     {

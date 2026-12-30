@@ -10,17 +10,16 @@ import {
   accordion, pickBadge, progressBar, rangeRow, scaleBadge, sceneBadges, section, segmented, selectControl, stackField, switchRow,
 } from './controls.js';
 import { getModelHint, isCuratedPick } from './modelCatalogMeta.js';
-import { mountModelPicker } from './modelPicker.js';
 import { resolveWebModelSource } from '../runtime/model-store.js';
 import { t } from '../i18n/index.js';
-import { DEFAULT_FILENAME_TEMPLATE, formatOutputFilename } from '../runtime/image-io.js';
+import { DEFAULT_FILENAME_TEMPLATE, formatOutputFilename } from '../runtime/filename.js';
 import {
   canCopyImageToClipboard, canSaveToFolder, findOutputSizingError, formatOutputSizingError,
   shouldShowFileConflicts,
 } from '../actions.js';
 import {
   MAX_WEB_EDGE, RESIZE_ERROR_CODES, resolveOutputDimensions,
-} from '../runtime/resize.js';
+} from '../runtime/resize-dimensions.js';
 
 export const FILENAME_TEMPLATE_TOKENS = ['{stem}', '{model}', '{scale}', '{w}', '{h}'];
 
@@ -49,7 +48,41 @@ export function getCopyShortcutText(nav) {
 
 export function mountInspector({ host, store, actions }) {
   host.classList.add('inspector');
-  const picker = mountModelPicker({ store, actions });
+  let picker = null;
+  let pickerPromise = null;
+  let pendingPickerAnchor = null;
+  let pickerOpening = false;
+  const openModelPicker = (anchor) => {
+    if (picker) {
+      picker.open(anchor);
+      return;
+    }
+    pendingPickerAnchor = anchor;
+    if (pickerOpening) return;
+    pickerOpening = true;
+    if (!pickerPromise) {
+      pickerPromise = import('./modelPicker.js')
+        .then(({ mountModelPicker }) => {
+          picker = mountModelPicker({ store, actions });
+          return picker;
+        })
+        .catch((err) => {
+          pickerPromise = null;
+          throw err;
+        });
+    }
+    pickerPromise
+      .then((instance) => {
+        const targetAnchor = pendingPickerAnchor;
+        pendingPickerAnchor = null;
+        pickerOpening = false;
+        instance.open(targetAnchor);
+      })
+      .catch(() => {
+        pendingPickerAnchor = null;
+        pickerOpening = false;
+      });
+  };
   const set = actions.setSettings;
 
   // ── 1. Model ─────────────────────────────────────────────────────────────
@@ -72,7 +105,7 @@ export function mountInspector({ host, store, actions }) {
   const modelTrigger = h('button', {
     type: 'button', class: 'model-trigger', 'aria-haspopup': 'dialog',
     title: t('inspector.selectModelTitle'),
-    onclick: () => picker.open(modelTrigger),
+    onclick: () => openModelPicker(modelTrigger),
   },
   h('span', { class: 'model-main' }, modelName, modelDesc, modelTags),
   icon('chevron-down', 14, 'model-chevron'));
@@ -486,7 +519,7 @@ export function mountInspector({ host, store, actions }) {
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
       if (store.get().tab === 'workbench') {
         event.preventDefault();
-        picker.open(modelTrigger);
+        openModelPicker(modelTrigger);
       }
     }
   });
@@ -650,10 +683,52 @@ export function mountInspector({ host, store, actions }) {
   });
 
   let lastSyncedActiveKey = null;
-  store.subscribe(['settings', 'queue', 'activeId', 'models', 'folderExport', 'locale'], ({ settings: s, queue, activeId, models, folderExport }) => {
+  let lastOutputPanel = null;
+  store.subscribe(['settings', 'queue', 'activeId', 'models', 'folderExport', 'locale'], (state, prev) => {
+    const onlyFolderExportChanged = state !== prev
+      && state.folderExport !== prev.folderExport
+      && state.settings === prev.settings
+      && state.queue === prev.queue
+      && state.activeId === prev.activeId
+      && state.models === prev.models
+      && state.locale === prev.locale;
+    if (onlyFolderExportChanged && Boolean(state.folderExport?.active) === Boolean(prev.folderExport?.active)) {
+      return;
+    }
+    const { settings: s, queue, activeId, models, folderExport, locale } = state;
+    const active = queue.find(i => i.id === activeId) ?? null;
+    const exportingFolder = Boolean(folderExport?.active);
+    const showFileConflicts = shouldShowFileConflicts({
+      canExportFolder: canSaveToFolder(),
+      queueLength: queue.length,
+      exportingFolder,
+    });
+    const hasQueue = queue.length > 0;
+    if (
+      lastOutputPanel
+      && lastOutputPanel.settings === s
+      && lastOutputPanel.active === active
+      && lastOutputPanel.activeId === activeId
+      && lastOutputPanel.models === models
+      && lastOutputPanel.exportingFolder === exportingFolder
+      && lastOutputPanel.locale === locale
+      && lastOutputPanel.showFileConflicts === showFileConflicts
+      && lastOutputPanel.hasQueue === hasQueue
+    ) {
+      return;
+    }
+    lastOutputPanel = {
+      settings: s,
+      active,
+      activeId,
+      models,
+      exportingFolder,
+      locale,
+      showFileConflicts,
+      hasQueue,
+    };
     format.set(s.outputFormat);
     const follow = isFollowOutputFormat(s.outputFormat);
-    const active = queue.find(i => i.id === activeId) ?? null;
     const activeModel = models.find(m => m.name === s.modelName) ?? null;
     const srcFmt = follow ? inferInputFormat(active) : '';
     const effectiveFmt = follow
@@ -744,11 +819,7 @@ export function mountInspector({ host, store, actions }) {
     fp16.set(s.preferFp16);
     skipUpscaled.set(!s.force);
     conflictSeg.set(s.fileConflictPolicy);
-    conflictField.hidden = !shouldShowFileConflicts({
-      canExportFolder: canSaveToFolder(),
-      queueLength: queue.length,
-      exportingFolder: Boolean(folderExport?.active),
-    });
+    conflictField.hidden = !showFileConflicts;
 
     const tmplVal = s.filenameTemplate ?? DEFAULT_FILENAME_TEMPLATE;
     if (document.activeElement !== templateInput && templateInput.value !== tmplVal) {
@@ -793,7 +864,51 @@ export function mountInspector({ host, store, actions }) {
   });
 
   let lastCtaDlKey = null;
+  let lastCancelLocale = null;
   store.subscribe(['queue', 'models', 'settings', 'caps', 'running', 'folderExport', 'downloads', 'activeId', 'bootError', 'locale'], (s, prev) => {
+    // While a run is active the dock is the cancel control.
+    if (s.running) {
+      if (ctaMode === 'cancel' && lastCancelLocale === s.locale) return;
+      ctaMode = 'cancel';
+      lastCancelLocale = s.locale;
+      lastCtaDlKey = null;
+      cta.classList.add('is-cancel');
+      cta.classList.remove('is-disabled');
+      cta.removeAttribute('aria-disabled');
+      cta.removeAttribute('aria-label');
+      cta.title = t('inspector.cancelTitle');
+      text(ctaLabel, t('common.cancel'));
+      ctaHint.hidden = true;
+      copyBtn.hidden = true;
+      saveBtn.hidden = true;
+      folderBtn.hidden = true;
+      zipBtn.hidden = true;
+      batchExportRow.hidden = true;
+      reupscaleBtn.hidden = true;
+      return;
+    }
+    lastCancelLocale = null;
+
+    const onlyFolderExportTick = s !== prev
+      && s.folderExport !== prev.folderExport
+      && Boolean(s.folderExport?.active)
+      && Boolean(prev.folderExport?.active)
+      && s.queue === prev.queue
+      && s.models === prev.models
+      && s.settings === prev.settings
+      && s.caps === prev.caps
+      && s.running === prev.running
+      && s.downloads === prev.downloads
+      && s.activeId === prev.activeId
+      && s.bootError === prev.bootError
+      && s.locale === prev.locale;
+    if (onlyFolderExportTick) {
+      const { current, total } = s.folderExport;
+      const progressLabel = t('inspector.saveToFolderProgress', { current, total });
+      folderBtn.title = progressLabel;
+      text(folderLabel, progressLabel);
+      return;
+    }
     const m = modelOf(s);
     const dl = m && s.downloads[m.name];
     const downloading = !!dl && !dl.error;
@@ -824,24 +939,6 @@ export function mountInspector({ host, store, actions }) {
         : !s.caps[s.settings.backend]?.available)
       : false;
 
-    // While a run is active the dock is the cancel control.
-    if (s.running) {
-      ctaMode = 'cancel';
-      cta.classList.add('is-cancel');
-      cta.classList.remove('is-disabled');
-      cta.removeAttribute('aria-disabled');
-      cta.removeAttribute('aria-label');
-      cta.title = t('inspector.cancelTitle');
-      text(ctaLabel, t('common.cancel'));
-      ctaHint.hidden = true;
-      copyBtn.hidden = true;
-      saveBtn.hidden = true;
-      folderBtn.hidden = true;
-      zipBtn.hidden = true;
-      batchExportRow.hidden = true;
-      reupscaleBtn.hidden = true;
-      return;
-    }
     cta.classList.remove('is-cancel');
 
     const active = s.queue.find(i => i.id === s.activeId);

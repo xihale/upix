@@ -597,8 +597,12 @@ test('UpixWasmBridge.resizeImageU8 falls back to JS resizeImageU8 when upix_resi
   const legacyBridge = new UpixWasmBridge({ exports: { memory } }, null);
   const src = makePatternImage(16, 12, 4);
   const expected = resizeImageU8(src, 16, 12, 8, 6, 4, 'bicubic');
-  const actual = legacyBridge.resizeImageU8(src, 16, 12, 8, 6, 4, 'bicubic');
+  const actual = legacyBridge.resizeImageU8(src, 16, 12, 8, 6, 4, 'bicubic', resizeImageU8);
   assert.deepEqual(actual, expected);
+  assert.throws(
+    () => legacyBridge.resizeImageU8(src, 16, 12, 8, 6, 4, 'bicubic'),
+    /upix_resize_image_u8/,
+  );
 });
 
 test('fused resize + encode executes a single worker round-trip for PNG, JPEG, and lossless WebP with matching dimensions and metadata', async (ctx) => {

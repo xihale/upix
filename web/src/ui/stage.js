@@ -6,7 +6,7 @@ import { clamp, h, text } from './dom.js';
 import { COMPARE_MODES, computeLensGeometry, nextCompareMode } from './compare.js';
 import { icon } from './icons.js';
 import { formatDims, formatNum, formatSizeDelta, getBackends } from './format.js';
-import { extractDroppedFiles } from './folder-import.js';
+import { captureDroppedDataTransfer } from './folder-paths.js';
 import { progressBar } from './controls.js';
 import { formatPercent, t } from '../i18n/index.js';
 import { DEMO_SAMPLES } from '../sample.js';
@@ -813,10 +813,25 @@ export function mountStage({ host, dropTarget, store, actions }) {
   // ── render from store ────────────────────────────────────────────────────
   let dragDepth = 0;
 
+  let lastRender = null;
   function render() {
-    const { settings, caps, bootError, bootRetrying } = store.get();
+    const { queue, activeId, settings, caps, running, bootError, bootRetrying, locale } = store.get();
+    const item = queue.find(i => i.id === activeId) ?? null;
+    if (
+      lastRender
+      && lastRender.item === item
+      && lastRender.activeId === activeId
+      && lastRender.settings === settings
+      && lastRender.caps === caps
+      && lastRender.running === running
+      && lastRender.bootError === bootError
+      && lastRender.bootRetrying === bootRetrying
+      && lastRender.locale === locale
+    ) {
+      return;
+    }
+    lastRender = { item, activeId, settings, caps, running, bootError, bootRetrying, locale };
     const offline = Boolean(bootError);
-    const item = activeItem();
     const nextState = item ? 'image' : (offline ? 'boot-error' : 'empty');
     host.dataset.state = nextState;
     empty.hidden = nextState !== 'empty';
@@ -954,13 +969,25 @@ export function mountStage({ host, dropTarget, store, actions }) {
     well.dataset.busy = String(item.status === 'processing');
   }
 
+  let lastTelemetry = null;
   function renderTelemetry() {
-    const { progress } = store.get();
-    const item = activeItem();
+    const { queue, activeId, progress, settings, locale } = store.get();
+    const item = queue.find(i => i.id === activeId) ?? null;
     const busy = item?.status === 'processing';
+    const p = busy && progress?.itemId === item.id ? progress : null;
+    if (
+      lastTelemetry
+      && lastTelemetry.item === item
+      && lastTelemetry.activeId === activeId
+      && lastTelemetry.progress === p
+      && lastTelemetry.settings === settings
+      && lastTelemetry.locale === locale
+    ) {
+      return;
+    }
+    lastTelemetry = { item, activeId, progress: p, settings, locale };
     telemetry.hidden = !busy;
     if (!busy) return;
-    const p = progress?.itemId === item.id ? progress : null;
     teleBar.set(p?.percentage ?? 0);
     text(telePhase, p ? phaseLabel(p) : t('stage.preparing'));
     text(telePct, formatPercent(p?.percentage ?? 0));
@@ -1043,7 +1070,9 @@ export function mountStage({ host, dropTarget, store, actions }) {
     e.preventDefault();
     dragDepth = 0;
     delete host.dataset.drag;
-    const { files, fromDirectory } = await extractDroppedFiles(e.dataTransfer);
+    const snapshot = captureDroppedDataTransfer(e.dataTransfer);
+    const { walkDroppedSnapshot } = await import('./folder-import.js');
+    const { files, fromDirectory } = await walkDroppedSnapshot(snapshot);
     actions.addFiles(files, { fromDirectory });
   });
 }

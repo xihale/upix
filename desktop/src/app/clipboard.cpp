@@ -5,12 +5,15 @@
 
 #include <SDL3/SDL.h>
 
-#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <optional>
+#include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -20,51 +23,11 @@ namespace {
 struct ClipboardImagePayload {
     std::vector<uint8_t> png;
     std::vector<uint8_t> bmp;
-    bool bmpAttempted = false;
 };
-
-bool ensureBmpFallback(ClipboardImagePayload& payload) {
-    if (payload.bmpAttempted) return !payload.bmp.empty();
-    payload.bmpAttempted = true;
-
-    auto img = upix::Image::load_from_memory("png", payload.png);
-    if (!img || !img->valid()) return false;
-    std::vector<uint8_t> rgba = imageToRgba(*img);
-    if (rgba.empty()) return false;
-
-    const int w = img->width();
-    const int h = img->height();
-    SDL_Surface* surf = SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_RGBA32, rgba.data(), w * 4);
-    if (!surf) return false;
-
-    SDL_IOStream* io = SDL_IOFromDynamicMem();
-    if (!io) {
-        SDL_DestroySurface(surf);
-        return false;
-    }
-
-    bool ok = SDL_SaveBMP_IO(surf, io, false);
-    if (ok) {
-        const Sint64 sz = SDL_TellIO(io);
-        void* mem = SDL_GetPointerProperty(SDL_GetIOProperties(io),
-                                           SDL_PROP_IOSTREAM_DYNAMIC_MEMORY_POINTER,
-                                           nullptr);
-        if (mem && sz > 0) {
-            const auto* bytes = static_cast<const uint8_t*>(mem);
-            payload.bmp.assign(bytes, bytes + static_cast<size_t>(sz));
-        } else {
-            ok = false;
-        }
-    }
-
-    SDL_CloseIO(io);
-    SDL_DestroySurface(surf);
-    return ok && !payload.bmp.empty();
-}
 
 const void* SDLCALL clipboardDataCallback(void* userdata, const char* mime_type, size_t* size) {
     if (size) *size = 0;
-    auto* payload = static_cast<ClipboardImagePayload*>(userdata);
+    const auto* payload = static_cast<const ClipboardImagePayload*>(userdata);
     if (!payload || !mime_type) return nullptr;
 
     const std::string_view mime(mime_type);
@@ -74,7 +37,7 @@ const void* SDLCALL clipboardDataCallback(void* userdata, const char* mime_type,
         return payload->png.data();
     }
     if (mime == "image/bmp") {
-        if (!ensureBmpFallback(*payload)) return nullptr;
+        if (payload->bmp.empty()) return nullptr;
         if (size) *size = payload->bmp.size();
         return payload->bmp.data();
     }
@@ -85,13 +48,13 @@ void SDLCALL clipboardCleanupCallback(void* userdata) {
     delete static_cast<ClipboardImagePayload*>(userdata);
 }
 
-bool decodeBmpToQueue(const void* raw, size_t sz, upix::gui::AppState& app) {
-    if (!raw || sz == 0) return false;
-    SDL_IOStream* io = SDL_IOFromConstMem(raw, sz);
-    if (!io) return false;
+std::optional<upix::Image> decodeBmpWithSdl(std::span<const uint8_t> raw) {
+    if (raw.empty()) return std::nullopt;
+    SDL_IOStream* io = SDL_IOFromConstMem(raw.data(), raw.size());
+    if (!io) return std::nullopt;
 
     SDL_Surface* loaded = SDL_LoadBMP_IO(io, true);
-    if (!loaded) return false;
+    if (!loaded) return std::nullopt;
 
     SDL_Surface* rgbaSurf = (loaded->format == SDL_PIXELFORMAT_RGBA32)
         ? loaded
@@ -101,102 +64,117 @@ bool decodeBmpToQueue(const void* raw, size_t sz, upix::gui::AppState& app) {
     }
     if (!rgbaSurf || rgbaSurf->w <= 0 || rgbaSurf->h <= 0 || !rgbaSurf->pixels) {
         if (rgbaSurf) SDL_DestroySurface(rgbaSurf);
-        return false;
+        return std::nullopt;
     }
 
     const int w = rgbaSurf->w;
     const int h = rgbaSurf->h;
+    upix::Image img(w, h, 4);
     const size_t rowBytes = static_cast<size_t>(w) * 4;
-    std::vector<uint8_t> rgba(rowBytes * static_cast<size_t>(h));
     const auto* src = static_cast<const uint8_t*>(rgbaSurf->pixels);
     const int pitch = rgbaSurf->pitch;
     for (int y = 0; y < h; ++y) {
-        std::memcpy(rgba.data() + static_cast<size_t>(y) * rowBytes,
-                    src + static_cast<size_t>(y) * static_cast<size_t>(pitch),
-                    rowBytes);
+        std::memcpy(img.data() + static_cast<size_t>(y) * rowBytes,
+                    src + static_cast<size_t>(y) * static_cast<size_t>(pitch), rowBytes);
     }
     SDL_DestroySurface(rgbaSurf);
-
-    return app.addFromClipboardRgba(w, h, rgba.data(), rgba.size());
+    return img;
 }
 
 } // namespace
 
 bool copyImageFileToClipboard(const std::string& path, upix::gui::AppState& app) {
+    const std::uint64_t gen = app.beginClipboardCopyGeneration();
     if (path.empty() || path.starts_with("__fixture")) {
         app.setNotice(upix::i18n::tr(upix::i18n::Key::NoticeCopyImageFailed),
                       upix::gui::NoticeSeverity::Warning);
         return false;
     }
 
-    auto pngBytes = encodeFileAsPngBytes(std::filesystem::path(path));
-    if (!pngBytes || pngBytes->empty()) {
-        app.setNotice(upix::i18n::tr(upix::i18n::Key::NoticeCopyImageFailed),
-                      upix::gui::NoticeSeverity::Warning);
-        return false;
-    }
+    app.spawnWorker([path, &app, gen](std::shared_ptr<std::atomic<bool>> alive) {
+        if (!alive->load(std::memory_order_acquire) || app.clipboardCopyGeneration() != gen) {
+            return;
+        }
 
-    auto payload = std::make_unique<ClipboardImagePayload>();
-    payload->png = std::move(*pngBytes);
+        auto encoded = encodeFileForClipboard(std::filesystem::path(path));
+        if (!alive->load(std::memory_order_acquire) || app.clipboardCopyGeneration() != gen) {
+            return;
+        }
 
-    static constexpr const char* kMimeTypes[] = {"image/png", "image/bmp"};
-    if (!SDL_SetClipboardData(clipboardDataCallback,
-                              clipboardCleanupCallback,
-                              payload.get(),
-                              kMimeTypes,
-                              std::size(kMimeTypes))) {
-        app.setNotice(upix::i18n::tr(upix::i18n::Key::NoticeCopyImageFailed),
-                      upix::gui::NoticeSeverity::Warning);
-        return false;
-    }
+        app.post([&app, gen, encoded = std::move(encoded)]() mutable {
+            if (app.clipboardCopyGeneration() != gen) {
+                return;
+            }
+            if (!encoded || encoded->png.empty()) {
+                app.setNotice(upix::i18n::tr(upix::i18n::Key::NoticeCopyImageFailed),
+                              upix::gui::NoticeSeverity::Warning);
+                return;
+            }
 
-    // Ownership transferred to SDL3; clipboardCleanupCallback deletes payload
-    // when clipboard contents change or on SDL_Quit.
-    (void)payload.release();
-    app.setNotice(upix::i18n::tr(upix::i18n::Key::NoticeImageCopied),
-                  upix::gui::NoticeSeverity::Info);
+            auto payload = std::make_unique<ClipboardImagePayload>();
+            payload->png = std::move(encoded->png);
+            payload->bmp = std::move(encoded->bmp);
+
+            const char* mimes[2] = {"image/png", "image/bmp"};
+            const size_t mimeCount = payload->bmp.empty() ? 1u : 2u;
+
+            if (!SDL_SetClipboardData(clipboardDataCallback, clipboardCleanupCallback, payload.get(), mimes,
+                                      mimeCount)) {
+                app.setNotice(upix::i18n::tr(upix::i18n::Key::NoticeCopyImageFailed),
+                              upix::gui::NoticeSeverity::Warning);
+                return;
+            }
+
+            // Ownership transferred to SDL3; clipboardCleanupCallback deletes payload
+            // when clipboard contents change or on SDL_Quit.
+            (void)payload.release();
+            app.setNotice(upix::i18n::tr(upix::i18n::Key::NoticeImageCopied), upix::gui::NoticeSeverity::Info);
+        });
+    });
     return true;
 }
 
-bool pasteImageFromClipboard(upix::gui::AppState& app) {
+void pasteFromClipboard(upix::gui::AppState& app) {
+    // Snapshot text and raw image bytes on the SDL main thread so all SDL
+    // clipboard APIs stay main-thread-only while decoding and disk I/O run async.
+    std::string text;
+    if (SDL_HasClipboardText()) {
+        if (char* clip = SDL_GetClipboardText()) {
+            text = clip;
+            SDL_free(clip);
+        }
+    }
+
     struct MimeFormat {
         const char* mime;
-        const char* format; // nullptr means BMP via SDL_LoadBMP_IO
+        const char* format;
     };
     static constexpr std::array<MimeFormat, 5> kProbes = {{
         {"image/png", "png"},
         {"image/webp", "webp"},
         {"image/jpeg", "jpeg"},
         {"image/avif", "avif"},
-        {"image/bmp", nullptr},
+        {"image/bmp", "bmp"},
     }};
 
+    std::vector<upix::gui::ClipboardImageBuffer> images;
     for (const auto& probe : kProbes) {
         if (!SDL_HasClipboardData(probe.mime)) continue;
         size_t sz = 0;
         void* raw = SDL_GetClipboardData(probe.mime, &sz);
         if (!raw) continue;
-
-        bool pasted = false;
         if (sz > 0) {
-            if (probe.format != nullptr) {
-                const std::span<const uint8_t> bytes(static_cast<const uint8_t*>(raw), sz);
-                if (auto img = upix::Image::load_from_memory(probe.format, bytes); img && img->valid()) {
-                    const std::vector<uint8_t> rgba = imageToRgba(*img);
-                    if (!rgba.empty()) {
-                        pasted = app.addFromClipboardRgba(img->width(), img->height(), rgba.data(), rgba.size());
-                    }
-                }
-            } else {
-                pasted = decodeBmpToQueue(raw, sz, app);
-            }
+            const auto* bytes = static_cast<const uint8_t*>(raw);
+            upix::gui::ClipboardImageBuffer buf;
+            buf.format = probe.format;
+            buf.bytes.assign(bytes, bytes + sz);
+            images.push_back(std::move(buf));
         }
-
         SDL_free(raw);
-        if (pasted) return true;
+        if (!images.empty()) break;
     }
 
-    return false;
+    app.pasteFromClipboardAsync(std::move(text), std::move(images), decodeBmpWithSdl);
 }
 
 } // namespace upix::app

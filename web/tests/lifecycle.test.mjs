@@ -2402,11 +2402,12 @@ test('UpixRuntime recycles WASM and payloadCache on releaseIdleResources and dis
         rt.modelStore.dbPromise = Promise.resolve(db);
         rt.modelStore.localDevModels = new Map();
         const cpuBackend = await rt.getCpuBackend();
+        const encodeWorker = await rt.getEncodeWorker();
 
         assert.equal(createdBridges.length, 1);
         assert.equal(rt.wasm.id, 1);
         assert.equal(rt.modelStore.wasm.id, 1);
-        assert.equal(rt.encodeWorker.hostBridge.id, 1);
+        assert.equal(encodeWorker.hostBridge.id, 1);
         assert.equal(cpuBackend.hostBridge.id, 1);
 
         // Seed a model in IndexedDB + payloadCache.

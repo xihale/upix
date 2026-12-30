@@ -7,18 +7,23 @@
 #include "core/tile_processor.hpp"
 #include "utils/animated_image.hpp"
 #include "utils/image.hpp"
+#include "utils/image_internal.hpp"
 #include "utils/sr_marker.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <limits>
 #include <print>
 #include <string>
+#include <thread>
 #include <vector>
 #include <expected>
 
@@ -515,15 +520,995 @@ void test_frame_sequence_upscale_pipeline() {
     std::println("OK frame-sequence upscale pipeline (GIF/WebP/cross-convert/static-fallback)");
 }
 
+// Parse RIFF/WEBP ANMF chunks and count VP8 (lossy) vs VP8L (lossless) frame payloads.
+struct WebPFrameCodecCounts {
+    int anmf_chunks = 0;
+    int vp8_lossy = 0;
+    int vp8l_lossless = 0;
+};
+
+auto inspect_webp_anim_frame_codecs(std::span<const uint8_t> data) -> WebPFrameCodecCounts {
+    WebPFrameCodecCounts counts;
+    auto read_le32 = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) |
+               (static_cast<uint32_t>(p[1]) << 8u) |
+               (static_cast<uint32_t>(p[2]) << 16u) |
+               (static_cast<uint32_t>(p[3]) << 24u);
+    };
+    if (data.size() < 12 || std::memcmp(data.data(), "RIFF", 4) != 0 ||
+        std::memcmp(data.data() + 8, "WEBP", 4) != 0) {
+        return counts;
+    }
+    size_t pos = 12;
+    while (pos + 8 <= data.size()) {
+        const uint8_t* hdr = data.data() + pos;
+        const uint32_t chunk_size = read_le32(hdr + 4);
+        const size_t payload_pos = pos + 8;
+        if (payload_pos + chunk_size > data.size()) {
+            break;
+        }
+        if (std::memcmp(hdr, "ANMF", 4) == 0 && chunk_size >= 16) {
+            ++counts.anmf_chunks;
+            // ANMF header is 16 bytes, followed by subchunks (ALPH, VP8 , VP8L).
+            size_t sub = payload_pos + 16;
+            const size_t sub_end = payload_pos + chunk_size;
+            while (sub + 8 <= sub_end) {
+                const uint8_t* sh = data.data() + sub;
+                const uint32_t sub_size = read_le32(sh + 4);
+                if (std::memcmp(sh, "VP8 ", 4) == 0) {
+                    ++counts.vp8_lossy;
+                } else if (std::memcmp(sh, "VP8L", 4) == 0) {
+                    ++counts.vp8l_lossless;
+                }
+                sub += 8 + sub_size + (sub_size & 1u);
+            }
+        }
+        pos = payload_pos + chunk_size + (chunk_size & 1u);
+    }
+    return counts;
+}
+
+void test_webp_allow_mixed_disabled_by_default() {
+    // Solid/flat frames strongly prefer VP8L when allow_mixed=1. With
+    // allow_mixed=0 by default, lossy animated WebP must encode every frame as
+    // VP8 without testing or emitting VP8L.
+    AnimatedImage anim;
+    anim.width = 32;
+    anim.height = 32;
+    anim.loop_count = 0;
+    anim.frames.push_back({make_solid_frame(32, 32, 3, 220, 30, 30), 60});
+    anim.frames.push_back({make_solid_frame(32, 32, 3, 30, 220, 30), 80});
+    anim.frames.push_back({make_solid_frame(32, 32, 3, 30, 30, 220), 100});
+
+    // Default lossy options: webp_lossless == false -> VP8 only, zero VP8L.
+    EncoderOptions default_opts;
+    CHECK(!default_opts.webp_lossless);
+    auto lossy_bytes = save_animated_to_memory(anim, "webp", 85, {}, default_opts);
+    CHECK(lossy_bytes.has_value());
+    const auto lossy_counts = inspect_webp_anim_frame_codecs(*lossy_bytes);
+    CHECK(lossy_counts.anmf_chunks == 3);
+    CHECK(lossy_counts.vp8_lossy == 3);
+    CHECK(lossy_counts.vp8l_lossless == 0);
+
+    // Explicit lossless options: webp_lossless == true -> VP8L only, zero VP8.
+    EncoderOptions lossless_opts;
+    lossless_opts.webp_lossless = true;
+    auto lossless_bytes = save_animated_to_memory(anim, "webp", 85, {}, lossless_opts);
+    CHECK(lossless_bytes.has_value());
+    const auto lossless_counts = inspect_webp_anim_frame_codecs(*lossless_bytes);
+    CHECK(lossless_counts.anmf_chunks == 3);
+    CHECK(lossless_counts.vp8_lossy == 0);
+    CHECK(lossless_counts.vp8l_lossless == 3);
+
+    std::println("OK webp allow_mixed=0 default & lossless preservation");
+}
+
+void test_multiframe_strict_ordering_and_metadata() {
+    MockScaleEngine engine(/*scale=*/2);
+    ProcessingConfig cfg;
+    cfg.tile_size = 64;
+    cfg.tile_overlap = 8;
+    cfg.output_quality = 90;
+    cfg.encoder.webp_lossless = true;
+
+    TileConfig tile_cfg;
+    tile_cfg.tile_size = cfg.tile_size;
+    tile_cfg.overlap = cfg.tile_overlap;
+    tile_cfg.batch_size = 1;
+
+    constexpr int kFrames = 12;
+    AnimatedImage src;
+    src.width = 16;
+    src.height = 12;
+    src.loop_count = 5;
+    for (int i = 0; i < kFrames; ++i) {
+        const uint8_t r = static_cast<uint8_t>(20 + i * 20);
+        const uint8_t g = static_cast<uint8_t>(240 - i * 18);
+        const uint8_t b = static_cast<uint8_t>(40 + (i % 4) * 50);
+        src.frames.push_back({make_solid_frame(16, 12, 3, r, g, b), 50 + i * 10});
+    }
+
+    auto src_webp = save_animated_to_memory(src, "webp", 95, {}, cfg.encoder);
+    CHECK(src_webp.has_value());
+    auto src_gif = save_animated_to_memory(src, "gif");
+    CHECK(src_gif.has_value());
+
+    const std::string xmp = sr_marker::build_xmp("mock-order-x2", 2, 1724500010);
+    std::atomic<bool> cancel{false};
+
+    // WebP -> WebP (12 frames, lossless): exact pixel values, delays, order, SR marker.
+    {
+        int last_completed = -1;
+        auto progress = [&](const ProcessingProgress& prog) {
+            CHECK(prog.total_tiles >= kFrames);
+            CHECK(prog.completed_tiles >= last_completed);
+            last_completed = prog.completed_tiles;
+        };
+        auto res = upscale_animated_from_memory(
+            "webp", *src_webp, "webp", "order.webp", engine, cfg, tile_cfg, 3, xmp, progress, cancel);
+        CHECK(res.has_value());
+        CHECK(res->frame_count == kFrames);
+        CHECK(res->out_width == 32 && res->out_height == 24);
+        auto marker = sr_marker::probe(res->encoded_bytes.data(), res->encoded_bytes.size());
+        CHECK(marker.has_value());
+        CHECK(marker->model == "mock-order-x2" && marker->scale == 2);
+
+        auto decoded = load_animated_from_memory("webp", res->encoded_bytes);
+        CHECK(decoded.has_value());
+        CHECK(decoded->loop_count == 5);
+        CHECK(decoded->frames.size() == static_cast<size_t>(kFrames));
+        for (int i = 0; i < kFrames; ++i) {
+            const auto& f = decoded->frames[static_cast<size_t>(i)];
+            CHECK(f.delay_ms == 50 + i * 10);
+            const uint8_t exp_r = static_cast<uint8_t>(20 + i * 20);
+            const uint8_t exp_g = static_cast<uint8_t>(240 - i * 18);
+            const uint8_t exp_b = static_cast<uint8_t>(40 + (i % 4) * 50);
+            CHECK(f.image.data()[0] == exp_r);
+            CHECK(f.image.data()[1] == exp_g);
+            CHECK(f.image.data()[2] == exp_b);
+        }
+    }
+
+    // GIF -> GIF with resize (12 frames): strict order and dimensions preserved.
+    {
+        ProcessingConfig resize_cfg = cfg;
+        resize_cfg.output_width = 24;
+        auto res = upscale_animated_from_memory(
+            "gif", *src_gif, "gif", "order.gif", engine, resize_cfg, tile_cfg, 3, xmp, {}, cancel);
+        CHECK(res.has_value());
+        CHECK(res->frame_count == kFrames);
+        CHECK(res->out_width == 24 && res->out_height == 18);
+        auto decoded = load_animated_from_memory("gif", res->encoded_bytes);
+        CHECK(decoded.has_value());
+        CHECK(decoded->loop_count == 5);
+        CHECK(decoded->frames.size() == static_cast<size_t>(kFrames));
+        for (int i = 0; i < kFrames; ++i) {
+            const auto& f = decoded->frames[static_cast<size_t>(i)];
+            CHECK(std::abs(f.delay_ms - (50 + i * 10)) <= 10);
+            const uint8_t exp_r = static_cast<uint8_t>(20 + i * 20);
+            const uint8_t exp_g = static_cast<uint8_t>(240 - i * 18);
+            const uint8_t exp_b = static_cast<uint8_t>(40 + (i % 4) * 50);
+            CHECK(std::abs(static_cast<int>(f.image.data()[0]) - static_cast<int>(exp_r)) <= 6);
+            CHECK(std::abs(static_cast<int>(f.image.data()[1]) - static_cast<int>(exp_g)) <= 6);
+            CHECK(std::abs(static_cast<int>(f.image.data()[2]) - static_cast<int>(exp_b)) <= 6);
+        }
+    }
+
+    std::println("OK multi-frame strict ordering & metadata");
+}
+
+class MockAnimatedDecoder final : public AnimatedDecoder {
+public:
+    MockAnimatedDecoder(int w, int h, int total_frames, int fail_at_frame = -1,
+                        int delay_per_frame_ms = 0, std::atomic<int>* in_flight = nullptr,
+                        std::atomic<int>* max_in_flight = nullptr)
+        : w_(w),
+          h_(h),
+          total_frames_(total_frames),
+          fail_at_frame_(fail_at_frame),
+          delay_per_frame_ms_(delay_per_frame_ms),
+          in_flight_(in_flight),
+          max_in_flight_(max_in_flight) {}
+
+    auto width() const -> int override { return w_; }
+    auto height() const -> int override { return h_; }
+    auto frame_count() const -> int override { return total_frames_; }
+    auto loop_count() const -> int override { return 0; }
+    auto has_alpha() const -> bool override { return false; }
+    auto metadata() const -> const ImageMetadata& override { return meta_; }
+    auto has_more_frames() const -> bool override { return next_idx_ < total_frames_; }
+
+    auto next_frame() -> std::expected<AnimationFrame, ImageError> override {
+        if (delay_per_frame_ms_ > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_per_frame_ms_));
+        }
+        if (fail_at_frame_ >= 0 && next_idx_ == fail_at_frame_) {
+            return std::unexpected(ImageError{77, "mock decode failure"});
+        }
+        const int idx = next_idx_++;
+        if (in_flight_ != nullptr) {
+            const int cur = in_flight_->fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (max_in_flight_ != nullptr) {
+                int prev = max_in_flight_->load(std::memory_order_relaxed);
+                while (cur > prev && !max_in_flight_->compare_exchange_weak(prev, cur)) {}
+            }
+        }
+        const uint8_t tag = static_cast<uint8_t>((idx * 17 + 10) & 0xFF);
+        return AnimationFrame{make_solid_frame(w_, h_, 3, tag, tag, tag), 40 + idx * 5};
+    }
+
+private:
+    int w_ = 0;
+    int h_ = 0;
+    int total_frames_ = 0;
+    int fail_at_frame_ = -1;
+    int delay_per_frame_ms_ = 0;
+    int next_idx_ = 0;
+    ImageMetadata meta_;
+    std::atomic<int>* in_flight_ = nullptr;
+    std::atomic<int>* max_in_flight_ = nullptr;
+};
+
+class MockAnimatedEncoder final : public AnimatedEncoder {
+public:
+    MockAnimatedEncoder(int fail_at_frame = -1, bool fail_finish = false,
+                        int delay_per_frame_ms = 0, std::atomic<int>* in_flight = nullptr)
+        : fail_at_frame_(fail_at_frame),
+          fail_finish_(fail_finish),
+          delay_per_frame_ms_(delay_per_frame_ms),
+          in_flight_(in_flight) {}
+
+    auto add_frame(const Image& frame, int delay_ms) -> std::expected<void, ImageError> override {
+        if (delay_per_frame_ms_ > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_per_frame_ms_));
+        }
+        const int idx = received_frames_++;
+        if (in_flight_ != nullptr) {
+            in_flight_->fetch_sub(1, std::memory_order_acq_rel);
+        }
+        if (fail_at_frame_ >= 0 && idx == fail_at_frame_) {
+            return std::unexpected(ImageError{91, "mock encode add_frame failure"});
+        }
+        observed_tags_.push_back(frame.data()[0]);
+        observed_delays_.push_back(delay_ms);
+        return {};
+    }
+
+    auto finish() -> std::expected<std::vector<uint8_t>, ImageError> override {
+        if (fail_finish_) {
+            return std::unexpected(ImageError{92, "mock encode finish failure"});
+        }
+        return std::vector<uint8_t>{0xDE, 0xAD, 0xBE, 0xEF};
+    }
+
+    const std::vector<uint8_t>& observed_tags() const { return observed_tags_; }
+    const std::vector<int>& observed_delays() const { return observed_delays_; }
+
+private:
+    int fail_at_frame_ = -1;
+    bool fail_finish_ = false;
+    int delay_per_frame_ms_ = 0;
+    int received_frames_ = 0;
+    std::atomic<int>* in_flight_ = nullptr;
+    std::vector<uint8_t> observed_tags_;
+    std::vector<int> observed_delays_;
+};
+
+class ConfigurableMockEngine final : public Engine {
+public:
+    explicit ConfigurableMockEngine(int scale = 2, int delay_ms = 0, int fail_at_call = -1,
+                                    bool transient_gpu = false, bool submit_stalled = false,
+                                    int cancel_at_call = -1, std::atomic<bool>* cancel_target = nullptr)
+        : scale_(scale),
+          delay_ms_(delay_ms),
+          fail_at_call_(fail_at_call),
+          transient_gpu_(transient_gpu),
+          submit_stalled_(submit_stalled),
+          cancel_at_call_(cancel_at_call),
+          cancel_target_(cancel_target) {}
+
+    auto initialize(DeviceType, int) -> std::expected<void, EngineError> override { return {}; }
+    auto list_devices() -> std::vector<DeviceCapability> override { return {}; }
+    auto load_model(const std::string&, const std::string&) -> std::expected<void, EngineError> override { return {}; }
+
+    auto process(const float* input, float* output, int width, int height, int channels,
+                 const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> override {
+        const int call = calls_.fetch_add(1, std::memory_order_acq_rel);
+        if (cancel_at_call_ >= 0 && call == cancel_at_call_ && cancel_target_ != nullptr) {
+            cancel_target_->store(true, std::memory_order_release);
+        }
+        if (cancel_flag.load(std::memory_order_acquire)) {
+            return std::unexpected(EngineError{1, "Processing cancelled"});
+        }
+        if (delay_ms_ > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
+        }
+        if (fail_at_call_ >= 0 && call == fail_at_call_) {
+            return std::unexpected(EngineError{42, "mock inference gpu lost", transient_gpu_, submit_stalled_});
+        }
+        const int out_w = width * scale_;
+        const int out_h = height * scale_;
+        for (int y = 0; y < out_h; ++y) {
+            const int sy = y / scale_;
+            for (int x = 0; x < out_w; ++x) {
+                const int sx = x / scale_;
+                const size_t s = (static_cast<size_t>(sy) * static_cast<size_t>(width) + static_cast<size_t>(sx)) *
+                                 static_cast<size_t>(channels);
+                const size_t d = (static_cast<size_t>(y) * static_cast<size_t>(out_w) + static_cast<size_t>(x)) *
+                                 static_cast<size_t>(channels);
+                for (int c = 0; c < channels; ++c) {
+                    output[d + static_cast<size_t>(c)] = input[s + static_cast<size_t>(c)];
+                }
+            }
+        }
+        return {};
+    }
+
+    auto process_u8(const uint8_t* input, uint8_t* output, int width, int height, int channels,
+                    const std::atomic<bool>& cancel_flag,
+                    std::function<void(const ProcessingProgress&)>) -> std::expected<void, EngineError> override {
+        const int call = calls_.fetch_add(1, std::memory_order_acq_rel);
+        if (cancel_at_call_ >= 0 && call == cancel_at_call_ && cancel_target_ != nullptr) {
+            cancel_target_->store(true, std::memory_order_release);
+        }
+        if (cancel_flag.load(std::memory_order_acquire)) {
+            return std::unexpected(EngineError{1, "Processing cancelled"});
+        }
+        if (delay_ms_ > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
+        }
+        if (fail_at_call_ >= 0 && call == fail_at_call_) {
+            return std::unexpected(EngineError{42, "mock inference gpu lost", transient_gpu_, submit_stalled_});
+        }
+        const int out_w = width * scale_;
+        const int out_h = height * scale_;
+        for (int y = 0; y < out_h; ++y) {
+            const int sy = y / scale_;
+            for (int x = 0; x < out_w; ++x) {
+                const int sx = x / scale_;
+                const size_t s = (static_cast<size_t>(sy) * static_cast<size_t>(width) + static_cast<size_t>(sx)) *
+                                 static_cast<size_t>(channels);
+                const size_t d = (static_cast<size_t>(y) * static_cast<size_t>(out_w) + static_cast<size_t>(x)) *
+                                 static_cast<size_t>(channels);
+                for (int c = 0; c < channels; ++c) {
+                    output[d + static_cast<size_t>(c)] = input[s + static_cast<size_t>(c)];
+                }
+            }
+        }
+        return {};
+    }
+
+    auto benchmark(int) -> float override { return 1.0f; }
+    void unload_model() override {}
+    DeviceType current_device() const override { return DeviceType::CPU; }
+    bool is_initialized() const override { return true; }
+    std::string model_name() const override { return "config-mock-x2"; }
+    int get_scale_factor() const override { return scale_; }
+    int model_input_channels() const override { return 3; }
+    int calls() const { return calls_.load(std::memory_order_acquire); }
+
+private:
+    int scale_ = 2;
+    int delay_ms_ = 0;
+    int fail_at_call_ = -1;
+    bool transient_gpu_ = false;
+    bool submit_stalled_ = false;
+    int cancel_at_call_ = -1;
+    std::atomic<bool>* cancel_target_ = nullptr;
+    std::atomic<int> calls_{0};
+};
+
+void test_pipeline_cancellation_and_stage_errors() {
+    ProcessingConfig cfg;
+    cfg.tile_size = 64;
+    cfg.tile_overlap = 8;
+    cfg.output_quality = 90;
+
+    TileConfig tile_cfg;
+    tile_cfg.tile_size = cfg.tile_size;
+    tile_cfg.overlap = cfg.tile_overlap;
+    tile_cfg.batch_size = 1;
+
+    // 1. Pre-cancelled flag returns immediately without running inference.
+    {
+        MockAnimatedDecoder dec(8, 8, 10);
+        MockAnimatedEncoder enc;
+        ConfigurableMockEngine engine(2);
+        std::atomic<bool> cancel{true};
+        auto res = detail::run_animated_upscale_pipeline(
+            dec, &enc, true, "precancel.webp", engine, cfg, tile_cfg, 3, {}, cancel);
+        CHECK(!res.has_value());
+        CHECK(engine.calls() == 0);
+    }
+
+    // 2. Mid-animation cancellation during inference exits cleanly without hanging.
+    {
+        std::atomic<bool> cancel{false};
+        MockAnimatedDecoder dec(8, 8, 20);
+        MockAnimatedEncoder enc(-1, false, /*delay_per_frame_ms=*/5);
+        ConfigurableMockEngine engine(2, /*delay_ms=*/5, -1, false, false,
+                                      /*cancel_at_call=*/2, &cancel);
+        auto res = detail::run_animated_upscale_pipeline(
+            dec, &enc, true, "midcancel.webp", engine, cfg, tile_cfg, 3, {}, cancel);
+        CHECK(!res.has_value());
+        CHECK(engine.calls() < 20);
+    }
+
+    // 3. External cancellation while inference is backpressured on a slow encode stage.
+    {
+        std::atomic<bool> cancel{false};
+        MockAnimatedDecoder dec(8, 8, 30);
+        MockAnimatedEncoder enc(-1, false, /*delay_per_frame_ms=*/30);
+        ConfigurableMockEngine engine(2, /*delay_ms=*/1);
+        std::jthread canceller([&cancel] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            cancel.store(true, std::memory_order_release);
+        });
+        auto t0 = std::chrono::steady_clock::now();
+        auto res = detail::run_animated_upscale_pipeline(
+            dec, &enc, true, "extcancel.webp", engine, cfg, tile_cfg, 3, {}, cancel);
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+        CHECK(!res.has_value());
+        CHECK(elapsed_ms < 500);
+    }
+
+    // 4. Decode stage error propagation.
+    {
+        std::atomic<bool> cancel{false};
+        MockAnimatedDecoder dec(8, 8, 10, /*fail_at_frame=*/2);
+        MockAnimatedEncoder enc;
+        ConfigurableMockEngine engine(2);
+        auto res = detail::run_animated_upscale_pipeline(
+            dec, &enc, true, "decerr.gif", engine, cfg, tile_cfg, 3, {}, cancel);
+        CHECK(!res.has_value());
+        CHECK(res.error().code == 77);
+        CHECK(res.error().message.contains("mock decode failure"));
+    }
+
+    // 5. Inference stage error propagation with structured GPU error fields.
+    {
+        std::atomic<bool> cancel{false};
+        MockAnimatedDecoder dec(8, 8, 10);
+        MockAnimatedEncoder enc;
+        ConfigurableMockEngine engine(2, 0, /*fail_at_call=*/2,
+                                      /*transient_gpu=*/true, /*submit_stalled=*/true);
+        auto res = detail::run_animated_upscale_pipeline(
+            dec, &enc, true, "infererr.webp", engine, cfg, tile_cfg, 3, {}, cancel);
+        CHECK(!res.has_value());
+        CHECK(res.error().message.contains("mock inference gpu lost"));
+        CHECK(res.error().transient_gpu);
+        CHECK(res.error().submit_stalled);
+    }
+
+    // 6. Resize stage error propagation on the encode thread.
+    {
+        std::atomic<bool> cancel{false};
+        ProcessingConfig resize_cfg = cfg;
+        resize_cfg.output_width = 12;
+        MockAnimatedDecoder dec(8, 8, 10);
+        MockAnimatedEncoder enc;
+        ConfigurableMockEngine engine(2);
+        int resize_calls = 0;
+        detail::AnimatedResizeFn failing_resize =
+            [&resize_calls](const Image& src, int dst_w, int dst_h,
+                            ResizeFilter filter) -> std::expected<Image, ImageError> {
+            if (resize_calls++ == 1) {
+                return std::unexpected(ImageError{88, "mock resize failure"});
+            }
+            return resize_image(src, dst_w, dst_h, filter);
+        };
+        auto res = detail::run_animated_upscale_pipeline(
+            dec, &enc, true, "resizeerr.gif", engine, resize_cfg, tile_cfg, 3, {}, cancel,
+            failing_resize);
+        CHECK(!res.has_value());
+        CHECK(res.error().code == 88);
+        CHECK(res.error().message.contains("mock resize failure"));
+    }
+
+    // 7. Encode add_frame error propagation.
+    {
+        std::atomic<bool> cancel{false};
+        MockAnimatedDecoder dec(8, 8, 10);
+        MockAnimatedEncoder enc(/*fail_at_frame=*/2, /*fail_finish=*/false);
+        ConfigurableMockEngine engine(2);
+        auto res = detail::run_animated_upscale_pipeline(
+            dec, &enc, true, "encerr.webp", engine, cfg, tile_cfg, 3, {}, cancel);
+        CHECK(!res.has_value());
+        CHECK(res.error().code == 91);
+        CHECK(res.error().message.contains("mock encode add_frame failure"));
+    }
+
+    // 8. Encode finish error propagation.
+    {
+        std::atomic<bool> cancel{false};
+        MockAnimatedDecoder dec(8, 8, 4);
+        MockAnimatedEncoder enc(/*fail_at_frame=*/-1, /*fail_finish=*/true);
+        ConfigurableMockEngine engine(2);
+        auto res = detail::run_animated_upscale_pipeline(
+            dec, &enc, true, "finerr.webp", engine, cfg, tile_cfg, 3, {}, cancel);
+        CHECK(!res.has_value());
+        CHECK(res.error().code == 92);
+        CHECK(res.error().message.contains("mock encode finish failure"));
+    }
+
+    std::println("OK pipeline cancellation & stage error propagation (decode/infer/resize/encode)");
+}
+
+void test_pipeline_stage_overlap_and_bounded_inflight() {
+    ProcessingConfig cfg;
+    cfg.tile_size = 64;
+    cfg.tile_overlap = 8;
+
+    TileConfig tile_cfg;
+    tile_cfg.tile_size = cfg.tile_size;
+    tile_cfg.overlap = cfg.tile_overlap;
+    tile_cfg.batch_size = 1;
+
+    constexpr int kFrames = 16;
+    std::atomic<int> in_flight{0};
+    std::atomic<int> max_in_flight{0};
+    std::atomic<bool> cancel{false};
+
+    // Each stage sleeps per frame: decode=8ms, infer=12ms, encode=12ms.
+    // Serial runtime would be >= 16 * (8 + 12 + 12) = 512 ms.
+    // Overlapped 3-stage pipeline should finish near ~16 * 12 + 20 = ~212 ms.
+    MockAnimatedDecoder dec(8, 8, kFrames, -1, /*delay_per_frame_ms=*/8, &in_flight, &max_in_flight);
+    MockAnimatedEncoder enc(-1, false, /*delay_per_frame_ms=*/12, &in_flight);
+    ConfigurableMockEngine engine(2, /*delay_ms=*/12);
+
+    auto t0 = std::chrono::steady_clock::now();
+    auto res = detail::run_animated_upscale_pipeline(
+        dec, &enc, true, "overlap.webp", engine, cfg, tile_cfg, 3, {}, cancel);
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+
+    CHECK(res.has_value());
+    CHECK(res->frame_count == kFrames);
+    CHECK(enc.observed_tags().size() == static_cast<size_t>(kFrames));
+    for (int i = 0; i < kFrames; ++i) {
+        const uint8_t exp_tag = static_cast<uint8_t>((i * 17 + 10) & 0xFF);
+        CHECK(enc.observed_tags()[static_cast<size_t>(i)] == exp_tag);
+        CHECK(enc.observed_delays()[static_cast<size_t>(i)] == 40 + i * 5);
+    }
+    // Bounded queue window: max decoded + infer + encoded + active stages must
+    // stay well below total frame count (3 decoded + 3 encoded + up to 3 active <= 9).
+    CHECK(max_in_flight.load(std::memory_order_acquire) <= 9);
+    // Strict overlap check: significantly faster than the 512 ms serial sum.
+    CHECK(elapsed_ms < 380);
+
+    std::println("OK pipeline stage overlap ({} ms vs >=512 ms serial) & bounded in-flight (max={}/{})",
+                 elapsed_ms, max_in_flight.load(), kFrames);
+}
+
+// Reference linear scan matching the baseline weighted squared RGB distance.
+auto reference_nearest_palette_index(const uint8_t* palette_rgb, int palette_size,
+                                     uint8_t r, uint8_t g, uint8_t b) -> uint8_t {
+    int best = 0;
+    int best_dist = std::numeric_limits<int>::max();
+    for (int i = 0; i < palette_size; ++i) {
+        const int dr = static_cast<int>(r) - static_cast<int>(palette_rgb[static_cast<size_t>(i) * 3u + 0u]);
+        const int dg = static_cast<int>(g) - static_cast<int>(palette_rgb[static_cast<size_t>(i) * 3u + 1u]);
+        const int db = static_cast<int>(b) - static_cast<int>(palette_rgb[static_cast<size_t>(i) * 3u + 2u]);
+        const int dist = dr * dr * 2 + dg * dg * 4 + db * db;
+        if (dist < best_dist) {
+            best_dist = dist;
+            best = i;
+            if (dist == 0) {
+                break;
+            }
+        }
+    }
+    return static_cast<uint8_t>(best);
+}
+
+void test_gif_palette_kd_tree_parity() {
+    auto verify_palette = [](const std::vector<uint8_t>& pal, int pal_size) {
+        detail::GifPaletteKdTree tree;
+        tree.build(pal.data(), pal_size);
+
+        // Exhaustively verify all 32,768 RGB555 query points (r<<3, g<<3, b<<3).
+        for (int r5 = 0; r5 < 32; ++r5) {
+            for (int g5 = 0; g5 < 32; ++g5) {
+                for (int b5 = 0; b5 < 32; ++b5) {
+                    const uint8_t r = static_cast<uint8_t>(r5 << 3);
+                    const uint8_t g = static_cast<uint8_t>(g5 << 3);
+                    const uint8_t b = static_cast<uint8_t>(b5 << 3);
+                    const uint8_t expected = reference_nearest_palette_index(pal.data(), pal_size, r, g, b);
+                    const uint8_t actual = tree.nearest(r, g, b);
+                    CHECK(actual == expected);
+                }
+            }
+        }
+        // Also verify representative off-grid 8-bit RGB queries including exact corners.
+        for (int r = 0; r <= 255; r += 51) {
+            for (int g = 0; g <= 255; g += 51) {
+                for (int b = 0; b <= 255; b += 51) {
+                    const uint8_t expected = reference_nearest_palette_index(
+                        pal.data(), pal_size, static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b));
+                    const uint8_t actual = tree.nearest(
+                        static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b));
+                    CHECK(actual == expected);
+                }
+            }
+        }
+    };
+
+    // Edge sizes: 1, 2, 17, 255, 256 with deterministic pseudo-random RGB entries.
+    for (int pal_size : {1, 2, 17, 255, 256}) {
+        std::vector<uint8_t> pal(static_cast<size_t>(pal_size) * 3u, 0u);
+        uint32_t state = 0x12345678u + static_cast<uint32_t>(pal_size) * 997u;
+        for (size_t i = 0; i < pal.size(); ++i) {
+            state = state * 1664525u + 1013904223u;
+            pal[i] = static_cast<uint8_t>((state >> 24) & 0xFFu);
+        }
+        verify_palette(pal, pal_size);
+    }
+
+    // Duplicate colors and exact equidistant tie-breaking (smaller index must win).
+    {
+        std::vector<uint8_t> tie_pal = {
+            100, 100, 100,  // idx 0
+            100, 100, 100,  // idx 1 (duplicate of 0)
+            108, 100, 100,  // idx 2 (equidistant with idx 0 at r=104)
+            100, 108, 100,  // idx 3
+            100, 100, 108,  // idx 4
+            92,  100, 100,  // idx 5
+        };
+        verify_palette(tie_pal, 6);
+    }
+
+    std::println("OK gif palette k-d tree exact nearest-index parity");
+}
+
+struct GifFrameDescriptorInfo {
+    int left = 0;
+    int top = 0;
+    int width = 0;
+    int height = 0;
+    int lct_entries = 0;
+    uint8_t disposal = 0;
+    bool has_transparency = false;
+};
+
+auto parse_gif_frame_descriptors(std::span<const uint8_t> data) -> std::vector<GifFrameDescriptorInfo> {
+    std::vector<GifFrameDescriptorInfo> out;
+    if (data.size() < 13u) {
+        return out;
+    }
+    auto rd16 = [&](size_t off) -> int {
+        return static_cast<int>(static_cast<unsigned>(data[off]) |
+                                (static_cast<unsigned>(data[off + 1u]) << 8));
+    };
+    auto skip_sb = [&](size_t& p) -> bool {
+        while (p < data.size()) {
+            const uint8_t len = data[p++];
+            if (len == 0u) return true;
+            if (static_cast<size_t>(len) > data.size() - p) return false;
+            p += len;
+        }
+        return false;
+    };
+
+    size_t pos = 13u;
+    if ((data[10] & 0x80u) != 0u) {
+        pos += (size_t{1} << ((data[10] & 0x07u) + 1u)) * 3u;
+    }
+    uint8_t cur_disposal = 0u;
+    bool cur_trans = false;
+    while (pos < data.size()) {
+        const uint8_t b = data[pos++];
+        if (b == 0x3Bu) break;
+        if (b == 0x21u) {
+            if (pos >= data.size()) break;
+            const uint8_t label = data[pos++];
+            if (label == 0xF9u && pos + 5u <= data.size() && data[pos] == 4u) {
+                cur_disposal = static_cast<uint8_t>((data[pos + 1u] >> 2) & 0x07u);
+                cur_trans = (data[pos + 1u] & 0x01u) != 0u;
+            }
+            if (!skip_sb(pos)) break;
+        } else if (b == 0x2Cu) {
+            if (pos + 9u > data.size()) break;
+            GifFrameDescriptorInfo info;
+            info.left = rd16(pos);
+            info.top = rd16(pos + 2u);
+            info.width = rd16(pos + 4u);
+            info.height = rd16(pos + 6u);
+            const uint8_t packed = data[pos + 8u];
+            pos += 9u;
+            if ((packed & 0x80u) != 0u) {
+                info.lct_entries = static_cast<int>(size_t{1} << ((packed & 0x07u) + 1u));
+                pos += static_cast<size_t>(info.lct_entries) * 3u;
+            }
+            info.disposal = cur_disposal;
+            info.has_transparency = cur_trans;
+            out.push_back(info);
+            if (pos >= data.size()) break;
+            ++pos;  // min_code_size
+            if (!skip_sb(pos)) break;
+            cur_disposal = 0u;
+            cur_trans = false;
+        }
+    }
+    return out;
+}
+
+void test_gif_delta_crop_and_disposal_roundtrip() {
+    auto px3 = [](const Image& img, int x, int y) -> std::array<uint8_t, 3> {
+        const size_t i = (static_cast<size_t>(y) * static_cast<size_t>(img.width()) + static_cast<size_t>(x)) * 3u;
+        return {img.data()[i], img.data()[i + 1], img.data()[i + 2]};
+    };
+    auto px4 = [](const Image& img, int x, int y) -> std::array<uint8_t, 4> {
+        const size_t i = (static_cast<size_t>(y) * static_cast<size_t>(img.width()) + static_cast<size_t>(x)) * 4u;
+        return {img.data()[i], img.data()[i + 1], img.data()[i + 2], img.data()[i + 3]};
+    };
+    auto paint_rect = [](Image& img, int rx, int ry, int rw, int rh,
+                         uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255u) {
+        const int ch = img.channels();
+        for (int y = ry; y < ry + rh; ++y) {
+            for (int x = rx; x < rx + rw; ++x) {
+                const size_t i =
+                    (static_cast<size_t>(y) * static_cast<size_t>(img.width()) + static_cast<size_t>(x)) *
+                    static_cast<size_t>(ch);
+                img.data()[i + 0] = r;
+                img.data()[i + 1] = g;
+                img.data()[i + 2] = b;
+                if (ch == 4) {
+                    img.data()[i + 3] = a;
+                }
+            }
+        }
+    };
+
+    // 1. Static background + moving sub-region (opaque RGB)
+    {
+        constexpr int W = 64;
+        constexpr int H = 48;
+        AnimatedImage anim;
+        anim.width = W;
+        anim.height = H;
+        anim.loop_count = 0;
+
+        for (int f = 0; f < 4; ++f) {
+            Image frame = make_solid_frame(W, H, 3, 25, 50, 90);
+            paint_rect(frame, 8 + f * 6, 10 + f * 4, 8, 8, 230, 40, 40);
+            anim.frames.push_back({std::move(frame), 50 + f * 20});
+        }
+
+        auto encoded = save_animated_to_memory(anim, "gif");
+        CHECK(encoded.has_value());
+
+        const auto descs = parse_gif_frame_descriptors(*encoded);
+        CHECK(descs.size() == 4u);
+        // Frame 0 is full canvas; frames 1..3 must be delta-cropped sub-frames with compact LCT.
+        CHECK(descs[0].width == W && descs[0].height == H);
+        for (size_t f = 1; f < descs.size(); ++f) {
+            CHECK(descs[f].width < W && descs[f].height < H);
+            CHECK(descs[f].lct_entries <= 4);
+            CHECK(descs[f].disposal == 1u);
+        }
+
+        auto decoded = load_animated_from_memory("gif", *encoded);
+        CHECK(decoded.has_value());
+        CHECK(decoded->frames.size() == 4u);
+        for (int f = 0; f < 4; ++f) {
+            const auto& img = decoded->frames[static_cast<size_t>(f)].image;
+            CHECK(img.channels() == 3);
+            // Static corner stays background color.
+            CHECK((px3(img, 0, 0) == std::array<uint8_t, 3>{25, 50, 90}));
+            // Current sprite position is red.
+            CHECK((px3(img, 10 + f * 6, 12 + f * 4) == std::array<uint8_t, 3>{230, 40, 40}));
+            // Previous sprite position (if non-overlapping) restored to background.
+            if (f >= 2) {
+                CHECK((px3(img, 8, 10) == std::array<uint8_t, 3>{25, 50, 90}));
+            }
+        }
+    }
+
+    // 2. Identical consecutive frames (opaque RGB): preserves frame count, delays, has_alpha=false, 1x1 delta
+    {
+        AnimatedImage anim;
+        anim.width = 32;
+        anim.height = 24;
+        anim.loop_count = 1;
+        const std::array<int, 4> delays = {40, 80, 120, 160};
+        for (int d : delays) {
+            anim.frames.push_back({make_solid_frame(32, 24, 3, 100, 150, 200), d});
+        }
+
+        auto encoded = save_animated_to_memory(anim, "gif");
+        CHECK(encoded.has_value());
+        const auto info = probe_animation("gif", *encoded);
+        CHECK(info.frame_count == 4);
+        CHECK(!info.has_alpha);
+
+        const auto descs = parse_gif_frame_descriptors(*encoded);
+        CHECK(descs.size() == 4u);
+        for (size_t f = 1; f < 4u; ++f) {
+            CHECK(descs[f].width == 1 && descs[f].height == 1);
+            CHECK(descs[f].lct_entries == 2);
+        }
+
+        auto decoded = load_animated_from_memory("gif", *encoded);
+        CHECK(decoded.has_value());
+        CHECK(decoded->frames.size() == 4u);
+        for (size_t f = 0; f < 4u; ++f) {
+            CHECK(decoded->frames[f].delay_ms == delays[f]);
+            CHECK(decoded->frames[f].image.channels() == 3);
+            CHECK((px3(decoded->frames[f].image, 0, 0) == std::array<uint8_t, 3>{100, 150, 200}));
+            CHECK((px3(decoded->frames[f].image, 16, 12) == std::array<uint8_t, 3>{100, 150, 200}));
+        }
+    }
+
+    // 3. Opaque-to-transparent transitions: moving sprite on transparent background
+    {
+        constexpr int W = 32;
+        constexpr int H = 32;
+        AnimatedImage anim;
+        anim.width = W;
+        anim.height = H;
+        anim.loop_count = 0;
+
+        // Frame 0: sprite at (2, 2, 8, 8)
+        Image f0 = make_solid_frame(W, H, 4, 0, 0, 0, 0);
+        paint_rect(f0, 2, 2, 8, 8, 250, 30, 30, 255);
+        anim.frames.push_back({std::move(f0), 60});
+
+        // Frame 1: sprite moves to (18, 18, 8, 8) -> old (2, 2, 8, 8) becomes transparent
+        Image f1 = make_solid_frame(W, H, 4, 0, 0, 0, 0);
+        paint_rect(f1, 18, 18, 8, 8, 30, 240, 30, 255);
+        anim.frames.push_back({std::move(f1), 70});
+
+        // Frame 2: identical to Frame 1
+        Image f2 = make_solid_frame(W, H, 4, 0, 0, 0, 0);
+        paint_rect(f2, 18, 18, 8, 8, 30, 240, 30, 255);
+        anim.frames.push_back({std::move(f2), 80});
+
+        // Frame 3: completely transparent canvas
+        Image f3 = make_solid_frame(W, H, 4, 0, 0, 0, 0);
+        anim.frames.push_back({std::move(f3), 90});
+
+        auto encoded = save_animated_to_memory(anim, "gif");
+        CHECK(encoded.has_value());
+
+        const auto descs = parse_gif_frame_descriptors(*encoded);
+        CHECK(descs.size() == 4u);
+        // Frame 0 must have been patched to disposal=2 when Frame 1 cleared (2,2,8,8).
+        CHECK(descs[0].disposal == 2u);
+
+        auto decoded = load_animated_from_memory("gif", *encoded);
+        CHECK(decoded.has_value());
+        CHECK(decoded->frames.size() == 4u);
+
+        // Frame 0: (4,4) red opaque, (20,20) transparent
+        CHECK((px4(decoded->frames[0].image, 4, 4) == std::array<uint8_t, 4>{250, 30, 30, 255}));
+        CHECK(px4(decoded->frames[0].image, 20, 20)[3] == 0);
+        // Frame 1: (4,4) cleared to transparent, (20,20) green opaque
+        CHECK(px4(decoded->frames[1].image, 4, 4)[3] == 0);
+        CHECK((px4(decoded->frames[1].image, 20, 20) == std::array<uint8_t, 4>{30, 240, 30, 255}));
+        // Frame 2: identical to Frame 1
+        CHECK(px4(decoded->frames[2].image, 4, 4)[3] == 0);
+        CHECK((px4(decoded->frames[2].image, 20, 20) == std::array<uint8_t, 4>{30, 240, 30, 255}));
+        // Frame 3: all transparent
+        CHECK(px4(decoded->frames[3].image, 4, 4)[3] == 0);
+        CHECK(px4(decoded->frames[3].image, 20, 20)[3] == 0);
+    }
+
+    // 4. Opaque-to-transparent OUTSIDE previous delta sub-frame + opaque-to-alpha first transition
+    {
+        constexpr int W = 24;
+        constexpr int H = 24;
+        AnimatedImage anim;
+        anim.width = W;
+        anim.height = H;
+        anim.loop_count = 0;
+
+        // Frame 0: completely opaque red
+        anim.frames.push_back({make_solid_frame(W, H, 4, 200, 40, 40, 255), 50});
+
+        // Frame 1: small green delta at (14, 14, 6, 6), rest stays opaque red
+        Image f1 = make_solid_frame(W, H, 4, 200, 40, 40, 255);
+        paint_rect(f1, 14, 14, 6, 6, 40, 200, 40, 255);
+        anim.frames.push_back({std::move(f1), 60});
+
+        // Frame 2: pixel region (2, 2, 4, 4) — OUTSIDE Frame 1's (14,14,6,6) delta — becomes transparent!
+        Image f2 = make_solid_frame(W, H, 4, 200, 40, 40, 255);
+        paint_rect(f2, 14, 14, 6, 6, 40, 200, 40, 255);
+        paint_rect(f2, 2, 2, 4, 4, 0, 0, 0, 0);
+        anim.frames.push_back({std::move(f2), 70});
+
+        auto encoded = save_animated_to_memory(anim, "gif");
+        CHECK(encoded.has_value());
+
+        auto decoded = load_animated_from_memory("gif", *encoded);
+        CHECK(decoded.has_value());
+        CHECK(decoded->frames.size() == 3u);
+        CHECK(decoded->frames[0].image.channels() == 4);
+        CHECK((px4(decoded->frames[0].image, 3, 3) == std::array<uint8_t, 4>{200, 40, 40, 255}));
+        CHECK((px4(decoded->frames[1].image, 3, 3) == std::array<uint8_t, 4>{200, 40, 40, 255}));
+        CHECK((px4(decoded->frames[1].image, 16, 16) == std::array<uint8_t, 4>{40, 200, 40, 255}));
+        CHECK(px4(decoded->frames[2].image, 3, 3)[3] == 0);
+        CHECK((px4(decoded->frames[2].image, 16, 16) == std::array<uint8_t, 4>{40, 200, 40, 255}));
+        CHECK((px4(decoded->frames[2].image, 0, 0) == std::array<uint8_t, 4>{200, 40, 40, 255}));
+    }
+
+    std::println("OK gif delta-crop, compact LCT, identical frames, & alpha disposal roundtrip");
+}
+
+void run_gif_1080p_benchmark() {
+    constexpr int W = 1920;
+    constexpr int H = 1080;
+    constexpr int kFrames = 100;
+
+    Image bg(W, H, 3);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t i = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+            bg.data()[i + 0] = static_cast<uint8_t>((x * 255) / W);
+            bg.data()[i + 1] = static_cast<uint8_t>((y * 255) / H);
+            bg.data()[i + 2] = static_cast<uint8_t>(((x + y) * 127) / (W + H));
+        }
+    }
+
+    Image frame(W, H, 3);
+    auto enc_res = AnimatedEncoder::open("gif", W, H, 0);
+    CHECK(enc_res.has_value());
+    auto& enc = *enc_res.value();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < kFrames; ++f) {
+        std::copy_n(bg.data(), bg.size(), frame.data());
+        const int sx = 100 + (f * 14) % (W - 400);
+        const int sy = 100 + (f * 7) % (H - 400);
+        constexpr int sz = 240;
+        for (int y = sy; y < sy + sz; ++y) {
+            for (int x = sx; x < sx + sz; ++x) {
+                const size_t i = (static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 3u;
+                const int lx = x - sx;
+                const int ly = y - sy;
+                frame.data()[i + 0] = static_cast<uint8_t>((lx * 255 / sz + f * 7) & 255);
+                frame.data()[i + 1] = static_cast<uint8_t>((ly * 255 / sz + f * 13) & 255);
+                frame.data()[i + 2] = static_cast<uint8_t>(((lx ^ ly) + f * 19) & 255);
+            }
+        }
+        auto r = enc.add_frame(frame, 40);
+        CHECK(r.has_value());
+    }
+    auto out = enc.finish();
+    const auto t1 = std::chrono::steady_clock::now();
+    CHECK(out.has_value());
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::println("BENCH gif 100x1080p: {:.2f} ms ({:.2f} ms/frame), {} bytes",
+                 ms, ms / static_cast<double>(kFrames), out->size());
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool run_bench = (std::getenv("UPIX_GIF_BENCH") != nullptr);
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) {
+            run_bench = true;
+        }
+    }
+
     test_gif_header_probing();
     test_gif_disposal_and_subframes();
     test_static_and_animated_gif_roundtrip();
+    test_gif_palette_kd_tree_parity();
+    test_gif_delta_crop_and_disposal_roundtrip();
     test_animated_webp_roundtrip_and_single_frame_load();
     test_corrupt_and_budget_limits();
     test_frame_sequence_upscale_pipeline();
+    test_webp_allow_mixed_disabled_by_default();
+    test_multiframe_strict_ordering_and_metadata();
+    test_pipeline_cancellation_and_stage_errors();
+    test_pipeline_stage_overlap_and_bounded_inflight();
+    if (run_bench) {
+        run_gif_1080p_benchmark();
+    }
     std::println("test_animated_codecs: all OK");
     return 0;
 }
