@@ -651,12 +651,24 @@ export function mountInspector({ host, store, actions }) {
 
   let lastSyncedActiveKey = null;
   let lastOutputPanel = null;
-  store.subscribe(['settings', 'queue', 'activeId', 'models', 'folderExport', 'locale'], ({ settings: s, queue, activeId, models, folderExport, locale }) => {
+  store.subscribe(['settings', 'queue', 'activeId', 'models', 'folderExport', 'locale'], (state, prev) => {
+    const onlyFolderExportChanged = state !== prev
+      && state.folderExport !== prev.folderExport
+      && state.settings === prev.settings
+      && state.queue === prev.queue
+      && state.activeId === prev.activeId
+      && state.models === prev.models
+      && state.locale === prev.locale;
+    if (onlyFolderExportChanged && Boolean(state.folderExport?.active) === Boolean(prev.folderExport?.active)) {
+      return;
+    }
+    const { settings: s, queue, activeId, models, folderExport, locale } = state;
     const active = queue.find(i => i.id === activeId) ?? null;
+    const exportingFolder = Boolean(folderExport?.active);
     const showFileConflicts = shouldShowFileConflicts({
       canExportFolder: canSaveToFolder(),
       queueLength: queue.length,
-      exportingFolder: Boolean(folderExport?.active),
+      exportingFolder,
     });
     const hasQueue = queue.length > 0;
     if (
@@ -665,7 +677,7 @@ export function mountInspector({ host, store, actions }) {
       && lastOutputPanel.active === active
       && lastOutputPanel.activeId === activeId
       && lastOutputPanel.models === models
-      && lastOutputPanel.folderExport === folderExport
+      && lastOutputPanel.exportingFolder === exportingFolder
       && lastOutputPanel.locale === locale
       && lastOutputPanel.showFileConflicts === showFileConflicts
       && lastOutputPanel.hasQueue === hasQueue
@@ -677,7 +689,7 @@ export function mountInspector({ host, store, actions }) {
       active,
       activeId,
       models,
-      folderExport,
+      exportingFolder,
       locale,
       showFileConflicts,
       hasQueue,
@@ -844,6 +856,26 @@ export function mountInspector({ host, store, actions }) {
     }
     lastCancelLocale = null;
 
+    const onlyFolderExportTick = s !== prev
+      && s.folderExport !== prev.folderExport
+      && Boolean(s.folderExport?.active)
+      && Boolean(prev.folderExport?.active)
+      && s.queue === prev.queue
+      && s.models === prev.models
+      && s.settings === prev.settings
+      && s.caps === prev.caps
+      && s.running === prev.running
+      && s.downloads === prev.downloads
+      && s.activeId === prev.activeId
+      && s.bootError === prev.bootError
+      && s.locale === prev.locale;
+    if (onlyFolderExportTick) {
+      const { current, total } = s.folderExport;
+      const progressLabel = t('inspector.saveToFolderProgress', { current, total });
+      folderBtn.title = progressLabel;
+      text(folderLabel, progressLabel);
+      return;
+    }
     const m = modelOf(s);
     const dl = m && s.downloads[m.name];
     const downloading = !!dl && !dl.error;
