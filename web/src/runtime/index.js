@@ -1044,39 +1044,65 @@ class UpixRuntime {
       pinnedInput.dispose();
     }
 
+    const resolvedFmt = (resolvedFormat || 'png').toLowerCase().replace(/^\./, '');
+    const isLossyWebp = resolvedFmt === 'webp' && !webpLossless;
+    let resizeDescriptor = null;
+
     if (resolvedSize.needsResize) {
       if (signal && signal.aborted) {
         throw new DOMException(t('common.cancelled'), 'AbortError');
       }
-      const encodeWorker = await this.getEncodeWorker();
-      const workerResized = encodeWorker
-        ? await encodeWorker.resizeImage(
-          finalPixelsU8,
-          outW,
-          outH,
-          targetW,
-          targetH,
-          outChannels,
-          resizeFilter,
-          signal,
-        )
-        : null;
-      if (workerResized) {
-        finalPixelsU8 = workerResized;
+      if (!isLossyWebp) {
+        resizeDescriptor = {
+          srcW: outW,
+          srcH: outH,
+          dstW: targetW,
+          dstH: targetH,
+          filter: resizeFilter,
+        };
       } else {
-        if (signal && signal.aborted) {
-          throw new DOMException(t('common.cancelled'), 'AbortError');
+        const encodeWorker = await this.getEncodeWorker();
+        const workerResized = encodeWorker
+          ? await encodeWorker.resizeImage(
+            finalPixelsU8,
+            outW,
+            outH,
+            targetW,
+            targetH,
+            outChannels,
+            resizeFilter,
+            signal,
+          )
+          : null;
+        if (workerResized) {
+          finalPixelsU8 = workerResized;
+        } else {
+          if (signal && signal.aborted) {
+            throw new DOMException(t('common.cancelled'), 'AbortError');
+          }
+          if (typeof this.wasm?.resizeImageU8 === 'function') {
+            finalPixelsU8 = this.wasm.resizeImageU8(
+              finalPixelsU8,
+              outW,
+              outH,
+              targetW,
+              targetH,
+              outChannels,
+              resizeFilter,
+            );
+          } else {
+            const { resizeImageU8 } = await import('./resize.js');
+            finalPixelsU8 = resizeImageU8(
+              finalPixelsU8,
+              outW,
+              outH,
+              targetW,
+              targetH,
+              outChannels,
+              resizeFilter,
+            );
+          }
         }
-        const { resizeImageU8 } = await import('./resize.js');
-        finalPixelsU8 = resizeImageU8(
-          finalPixelsU8,
-          outW,
-          outH,
-          targetW,
-          targetH,
-          outChannels,
-          resizeFilter,
-        );
       }
     }
 
@@ -1109,6 +1135,7 @@ class UpixRuntime {
         signal,
         encodeWorker,
         metadata: inputMetadata,
+        resize: resizeDescriptor,
       },
       xmp,
     );

@@ -128,7 +128,7 @@ export class EncodeWorkerManager {
     }
   }
 
-  async encodePng(pixelsU8, width, height, channels, quality = 90, pngLevel = -1, xmp = '', signal, metadata = null) {
+  async encodePng(pixelsU8, width, height, channels, quality = 90, pngLevel = -1, xmp = '', signal, metadata = null, resize = null) {
     return this.runEncode(
       {
         type: 'encode_png',
@@ -140,13 +140,14 @@ export class EncodeWorkerManager {
         xmp,
         exifBytes: metadata?.exif || null,
         iccBytes: metadata?.icc || null,
+        ...(resize ? { resize } : {}),
       },
       pixelsU8,
       signal,
     );
   }
 
-  async encodeJpeg(pixelsU8, width, height, channels, quality = 92, jpegSubsampling = 420, xmp = '', signal, metadata = null) {
+  async encodeJpeg(pixelsU8, width, height, channels, quality = 92, jpegSubsampling = 420, xmp = '', signal, metadata = null, resize = null) {
     return this.runEncode(
       {
         type: 'encode_jpeg',
@@ -158,13 +159,14 @@ export class EncodeWorkerManager {
         xmp,
         exifBytes: metadata?.exif || null,
         iccBytes: metadata?.icc || null,
+        ...(resize ? { resize } : {}),
       },
       pixelsU8,
       signal,
     );
   }
 
-  async encodeWebpLossless(pixelsU8, width, height, channels, xmp = '', signal) {
+  async encodeWebpLossless(pixelsU8, width, height, channels, xmp = '', signal, resize = null) {
     return this.runEncode(
       {
         type: 'encode_webp_lossless',
@@ -172,6 +174,7 @@ export class EncodeWorkerManager {
         height,
         channels,
         xmp,
+        ...(resize ? { resize } : {}),
       },
       pixelsU8,
       signal,
