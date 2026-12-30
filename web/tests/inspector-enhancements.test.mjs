@@ -32,6 +32,7 @@ async function loadInspectorModule() {
 
 const {
   FILENAME_TEMPLATE_TOKENS,
+  getCopyShortcutText,
   insertTemplateToken,
   shouldShowAvifFallbackNotice,
 } = await loadInspectorModule();
@@ -116,4 +117,52 @@ test('shouldShowAvifFallbackNotice shows only when outputFormat follows input an
   assert.equal(shouldShowAvifFallbackNotice('follow', pngItem), false);
   assert.equal(shouldShowAvifFallbackNotice('follow', webpItem), false);
   assert.equal(shouldShowAvifFallbackNotice('follow', null), false);
+});
+
+test('getCopyShortcutText uses userAgentData.platform, falls back to userAgent, and handles undefined navigator', () => {
+  // User-Agent Client Hints platform values
+  assert.equal(getCopyShortcutText({ userAgentData: { platform: 'macOS' }, userAgent: 'Mozilla/5.0 (Windows NT 10.0)' }), '⌘C');
+  assert.equal(getCopyShortcutText({ userAgentData: { platform: 'Windows' }, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' }), 'Ctrl+C');
+  assert.equal(getCopyShortcutText({ userAgentData: { platform: 'Linux' }, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' }), 'Ctrl+C');
+
+  // Empty userAgentData.platform falls back to userAgent
+  assert.equal(
+    getCopyShortcutText({ userAgentData: { platform: '' }, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' }),
+    '⌘C',
+  );
+  assert.equal(
+    getCopyShortcutText({ userAgentData: { platform: '' }, userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }),
+    'Ctrl+C',
+  );
+
+  // Missing userAgentData falls back to userAgent
+  assert.equal(getCopyShortcutText({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' }), '⌘C');
+  assert.equal(getCopyShortcutText({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)' }), '⌘C');
+  assert.equal(getCopyShortcutText({ userAgent: 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)' }), '⌘C');
+  assert.equal(getCopyShortcutText({ userAgent: 'Mozilla/5.0 (iPod touch; CPU iPhone OS 15_0 like Mac OS X)' }), '⌘C');
+  assert.equal(getCopyShortcutText({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }), 'Ctrl+C');
+  assert.equal(getCopyShortcutText({}), 'Ctrl+C');
+
+  // Undefined navigator resolves to Ctrl+C
+  assert.equal(getCopyShortcutText(undefined), 'Ctrl+C');
+
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    assert.equal(getCopyShortcutText(), 'Ctrl+C');
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { userAgentData: { platform: 'macOS' } },
+      configurable: true,
+      writable: true,
+    });
+    assert.equal(getCopyShortcutText(), '⌘C');
+  } finally {
+    if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
+    else delete globalThis.navigator;
+  }
 });
