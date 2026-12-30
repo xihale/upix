@@ -8,6 +8,7 @@ import android.provider.DocumentsContract
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.IntSize
+import androidx.core.net.toUri
 import io.upix.data.repository.AvifFormat
 import io.upix.data.repository.InputSourceSpec
 import io.upix.data.repository.applyExifRotation
@@ -15,11 +16,12 @@ import io.upix.data.repository.isImageMimeOrName
 import io.upix.data.repository.readExifOrientationDegrees
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.InputStream
+import java.nio.channels.FileChannel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import androidx.core.net.toUri
 
 private const val THUMBNAIL_TARGET_SIZE_PX = 192
 private const val AVIF_HEADER_SNIFF_LIMIT_BYTES = 64 * 1024
@@ -32,6 +34,12 @@ internal data class DecodedThumbnail(
 private data class DecodedBitmapWithBounds(
     val bitmap: Bitmap,
     val sourceSize: IntSize
+)
+
+private data class SeekableDescriptor(
+    val fileDescriptor: FileDescriptor,
+    val inputStream: FileInputStream,
+    val channel: FileChannel
 )
 
 private fun decodeQueueThumbnailWithBounds(
@@ -121,78 +129,38 @@ private fun decodeThumbnailBitmap(
     source: String,
     targetSizePx: Int
 ): DecodedBitmapWithBounds? {
-    var shouldFallbackToStreams = true
-    val pfd = openThumbnailFileDescriptor(context = context, source = source)
-    if (pfd != null) {
-        pfd.use { descriptor ->
-            FileInputStream(descriptor.fileDescriptor).use { fis ->
-                val channel = fis.channel
-                val isSeekable = runCatching {
-                    channel.size()
-                    channel.position(0L)
-                    true
-                }.getOrDefault(false)
-
-                if (isSeekable) {
-                    val fileDescriptor = descriptor.fileDescriptor
-                    val boundsOptions = BitmapFactory.Options().apply {
-                        inJustDecodeBounds = true
-                    }
-                    val seekedForBounds = runCatching {
-                        channel.position(0L)
-                        true
-                    }.getOrDefault(false)
-
-                    if (seekedForBounds) {
-                        BitmapFactory.decodeFileDescriptor(fileDescriptor, null, boundsOptions)
-                        val sourceWidth = boundsOptions.outWidth
-                        val sourceHeight = boundsOptions.outHeight
-                        if (sourceWidth <= 0 || sourceHeight <= 0) {
-                            return null
-                        }
-
-                        val decodeOptions = BitmapFactory.Options().apply {
-                            inSampleSize = calculateInSampleSize(sourceWidth, sourceHeight, targetSizePx)
-                            // ARGB_8888：RGB_565 会色带/色偏；预览大图必须真彩。
-                            inPreferredConfig = Bitmap.Config.ARGB_8888
-                        }
-
-                        val seekedForDecode = runCatching {
-                            channel.position(0L)
-                            true
-                        }.getOrDefault(false)
-
-                        if (seekedForDecode) {
-                            shouldFallbackToStreams = false
-                            val thumbnail = BitmapFactory.decodeFileDescriptor(
-                                fileDescriptor,
-                                null,
-                                decodeOptions
-                            ) ?: return null
-
-                            // 竖拍照片按 EXIF 朝向旋转，复用同一 seekable 描述符读取 EXIF。
-                            val orientationDegrees = if (runCatching { channel.position(0L); true }.getOrDefault(false)) {
-                                readExifOrientationDegrees(fileDescriptor)
-                            } else {
-                                readExifOrientationDegrees {
-                                    openThumbnailInputStream(context = context, source = source)
-                                }
-                            }
-                            val rotated = applyExifRotation(thumbnail, orientationDegrees)
-                            return DecodedBitmapWithBounds(
-                                bitmap = rotated,
-                                sourceSize = orientedDimensions(sourceWidth, sourceHeight, orientationDegrees)
-                            )
-                        }
-                    }
-                }
-            }
+    withSeekableDescriptor(context = context, source = source) { seekable ->
+        if (!rewindChannel(seekable.channel)) {
+            return@withSeekableDescriptor
         }
+        val bounds = decodeBounds(seekable.fileDescriptor) ?: return null
+        if (!rewindChannel(seekable.channel)) {
+            return@withSeekableDescriptor
+        }
+        val decodeOptions = createDecodeOptions(
+            sourceWidth = bounds.width,
+            sourceHeight = bounds.height,
+            targetSizePx = targetSizePx
+        )
+        val thumbnail = BitmapFactory.decodeFileDescriptor(
+            seekable.fileDescriptor,
+            null,
+            decodeOptions
+        ) ?: return null
+
+        // 竖拍照片按 EXIF 朝向旋转，复用同一 seekable 描述符读取 EXIF。
+        val orientationDegrees = readExifOrientationDegreesFromSeekable(
+            context = context,
+            source = source,
+            seekable = seekable
+        )
+        return assembleDecodedBitmap(
+            thumbnail = thumbnail,
+            bounds = bounds,
+            orientationDegrees = orientationDegrees
+        )
     }
 
-    if (!shouldFallbackToStreams) {
-        return null
-    }
     return decodeThumbnailBitmapFromStreams(
         context = context,
         source = source,
@@ -205,28 +173,12 @@ private fun decodeThumbnailBitmapFromStreams(
     source: String,
     targetSizePx: Int
 ): DecodedBitmapWithBounds? {
-    val boundsOptions = BitmapFactory.Options().apply {
-        inJustDecodeBounds = true
-    }
-    val hasBounds = openThumbnailInputStream(context = context, source = source)?.use { stream ->
-        BitmapFactory.decodeStream(stream, null, boundsOptions)
-        true
-    } == true
-    if (!hasBounds) {
-        return null
-    }
-
-    val sourceWidth = boundsOptions.outWidth
-    val sourceHeight = boundsOptions.outHeight
-    if (sourceWidth <= 0 || sourceHeight <= 0) {
-        return null
-    }
-
-    val decodeOptions = BitmapFactory.Options().apply {
-        inSampleSize = calculateInSampleSize(sourceWidth, sourceHeight, targetSizePx)
-        // ARGB_8888：RGB_565 会色带/色偏；预览大图必须真彩。
-        inPreferredConfig = Bitmap.Config.ARGB_8888
-    }
+    val bounds = decodeBoundsFromStream(context = context, source = source) ?: return null
+    val decodeOptions = createDecodeOptions(
+        sourceWidth = bounds.width,
+        sourceHeight = bounds.height,
+        targetSizePx = targetSizePx
+    )
 
     val thumbnail = openThumbnailInputStream(context = context, source = source)?.use { stream ->
         BitmapFactory.decodeStream(stream, null, decodeOptions)
@@ -236,10 +188,10 @@ private fun decodeThumbnailBitmapFromStreams(
     val orientationDegrees = readExifOrientationDegrees {
         openThumbnailInputStream(context = context, source = source)
     }
-    val rotated = applyExifRotation(thumbnail, orientationDegrees)
-    return DecodedBitmapWithBounds(
-        bitmap = rotated,
-        sourceSize = orientedDimensions(sourceWidth, sourceHeight, orientationDegrees)
+    return assembleDecodedBitmap(
+        thumbnail = thumbnail,
+        bounds = bounds,
+        orientationDegrees = orientationDegrees
     )
 }
 
@@ -266,48 +218,97 @@ private fun readDirectImageDimensions(
     context: Context,
     source: String
 ): IntSize? {
-    val pfd = openThumbnailFileDescriptor(context = context, source = source)
-    if (pfd != null) {
-        pfd.use { descriptor ->
-            FileInputStream(descriptor.fileDescriptor).use { fis ->
-                val channel = fis.channel
-                val isSeekable = runCatching {
-                    channel.size()
-                    channel.position(0L)
-                    true
-                }.getOrDefault(false)
-                if (isSeekable) {
-                    val fileDescriptor = descriptor.fileDescriptor
-                    val boundsOptions = BitmapFactory.Options().apply {
-                        inJustDecodeBounds = true
-                    }
-                    if (runCatching { channel.position(0L); true }.getOrDefault(false)) {
-                        BitmapFactory.decodeFileDescriptor(fileDescriptor, null, boundsOptions)
-                        val sourceWidth = boundsOptions.outWidth
-                        val sourceHeight = boundsOptions.outHeight
-                        if (sourceWidth > 0 && sourceHeight > 0) {
-                            val orientationDegrees = if (runCatching { channel.position(0L); true }.getOrDefault(false)) {
-                                readExifOrientationDegrees(fileDescriptor)
-                            } else {
-                                readExifOrientationDegrees {
-                                    openThumbnailInputStream(context = context, source = source)
-                                }
-                            }
-                            return orientedDimensions(sourceWidth, sourceHeight, orientationDegrees)
-                        }
-                    }
-                    if (runCatching { channel.position(0L); true }.getOrDefault(false)) {
-                        val header = readHeaderBytes(fis)
-                        AvifFormat.sniffDimensions(header)?.let { (w, h) ->
-                            return IntSize(w, h)
-                        }
-                    }
-                    return null
-                }
+    withSeekableDescriptor(context = context, source = source) { seekable ->
+        if (rewindChannel(seekable.channel)) {
+            decodeBounds(seekable.fileDescriptor)?.let { bounds ->
+                val orientationDegrees = readExifOrientationDegreesFromSeekable(
+                    context = context,
+                    source = source,
+                    seekable = seekable
+                )
+                return orientedDimensions(bounds.width, bounds.height, orientationDegrees)
+            }
+        }
+        if (rewindChannel(seekable.channel)) {
+            val header = readHeaderBytes(seekable.inputStream)
+            AvifFormat.sniffDimensions(header)?.let { (w, h) ->
+                return IntSize(w, h)
+            }
+        }
+        return null
+    }
+
+    decodeBoundsFromStream(context = context, source = source)?.let { bounds ->
+        val orientationDegrees = readExifOrientationDegrees {
+            openThumbnailInputStream(context = context, source = source)
+        }
+        return orientedDimensions(bounds.width, bounds.height, orientationDegrees)
+    }
+
+    val header = openThumbnailInputStream(context = context, source = source)?.use { stream ->
+        readHeaderBytes(stream)
+    } ?: return null
+    return AvifFormat.sniffDimensions(header)?.let { (w, h) -> IntSize(w, h) }
+}
+
+private fun rewindChannel(channel: FileChannel): Boolean = runCatching {
+    channel.position(0L)
+    true
+}.getOrDefault(false)
+
+private inline fun withSeekableDescriptor(
+    context: Context,
+    source: String,
+    onSeekable: (SeekableDescriptor) -> Unit
+) {
+    val pfd = openThumbnailFileDescriptor(context = context, source = source) ?: return
+    pfd.use { descriptor ->
+        FileInputStream(descriptor.fileDescriptor).use { fis ->
+            val channel = fis.channel
+            val isSeekable = runCatching {
+                channel.size()
+                channel.position(0L)
+                true
+            }.getOrDefault(false)
+            if (isSeekable) {
+                onSeekable(
+                    SeekableDescriptor(
+                        fileDescriptor = descriptor.fileDescriptor,
+                        inputStream = fis,
+                        channel = channel
+                    )
+                )
             }
         }
     }
+}
 
+private fun readExifOrientationDegreesFromSeekable(
+    context: Context,
+    source: String,
+    seekable: SeekableDescriptor
+): Int {
+    return if (rewindChannel(seekable.channel)) {
+        readExifOrientationDegrees(seekable.fileDescriptor)
+    } else {
+        readExifOrientationDegrees {
+            openThumbnailInputStream(context = context, source = source)
+        }
+    }
+}
+
+private fun decodeBounds(fileDescriptor: FileDescriptor): IntSize? {
+    val boundsOptions = BitmapFactory.Options().apply {
+        inJustDecodeBounds = true
+    }
+    BitmapFactory.decodeFileDescriptor(fileDescriptor, null, boundsOptions)
+    return validBoundsOrNull(boundsOptions)
+}
+
+private fun decodeBoundsFromStream(
+    context: Context,
+    source: String
+): IntSize? {
     val boundsOptions = BitmapFactory.Options().apply {
         inJustDecodeBounds = true
     }
@@ -315,17 +316,35 @@ private fun readDirectImageDimensions(
         BitmapFactory.decodeStream(stream, null, boundsOptions)
         true
     } == true
-    if (hasBounds && boundsOptions.outWidth > 0 && boundsOptions.outHeight > 0) {
-        val orientationDegrees = readExifOrientationDegrees {
-            openThumbnailInputStream(context = context, source = source)
-        }
-        return orientedDimensions(boundsOptions.outWidth, boundsOptions.outHeight, orientationDegrees)
-    }
+    return if (hasBounds) validBoundsOrNull(boundsOptions) else null
+}
 
-    val header = openThumbnailInputStream(context = context, source = source)?.use { stream ->
-        readHeaderBytes(stream)
-    } ?: return null
-    return AvifFormat.sniffDimensions(header)?.let { (w, h) -> IntSize(w, h) }
+private fun validBoundsOrNull(options: BitmapFactory.Options): IntSize? {
+    val width = options.outWidth
+    val height = options.outHeight
+    return if (width > 0 && height > 0) IntSize(width, height) else null
+}
+
+private fun createDecodeOptions(
+    sourceWidth: Int,
+    sourceHeight: Int,
+    targetSizePx: Int
+): BitmapFactory.Options = BitmapFactory.Options().apply {
+    inSampleSize = calculateInSampleSize(sourceWidth, sourceHeight, targetSizePx)
+    // ARGB_8888：RGB_565 会色带/色偏；预览大图必须真彩。
+    inPreferredConfig = Bitmap.Config.ARGB_8888
+}
+
+private fun assembleDecodedBitmap(
+    thumbnail: Bitmap,
+    bounds: IntSize,
+    orientationDegrees: Int
+): DecodedBitmapWithBounds {
+    val rotated = applyExifRotation(thumbnail, orientationDegrees)
+    return DecodedBitmapWithBounds(
+        bitmap = rotated,
+        sourceSize = orientedDimensions(bounds.width, bounds.height, orientationDegrees)
+    )
 }
 
 private fun readHeaderBytes(stream: InputStream): ByteArray {
