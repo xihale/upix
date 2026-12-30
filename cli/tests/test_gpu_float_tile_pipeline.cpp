@@ -359,6 +359,43 @@ void test_vulkan_float_tile_band_ring(const char* self_exe) {
         std::println("3. multi-layer overlapping chunks (standard + TTA): OK");
     }
 
+    // 4b. RowBandSinkF32 streaming parity + strict top-to-bottom band ordering (output_data = nullptr).
+    {
+        constexpr int kW = 80;
+        constexpr int kH = 98;
+        TileConfig cfg{32, 8, 1};
+        const auto in = make_float_image(kW, kH, 3, 23);
+        const auto regions = TileProcessor{}.compute_tile_layout(kW, kH, cfg);
+        const int out_w = kW * kScale;
+        const int out_h = kH * kScale;
+        const size_t out_elems = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 3u;
+
+        std::vector<float> buffered(out_elems, -1.0f);
+        CHECK(gpu_engine->process_tiles_gpu(in.data(), buffered.data(), kW, kH, 3, regions, cfg, {}, no_cancel)
+                  .has_value());
+
+        std::vector<float> streamed(out_elems, -2.0f);
+        int expected_y = 0;
+        int bands = 0;
+        RowBandSinkF32 sink = [&](int y0, int rows, const float* data) {
+            CHECK(y0 == expected_y);
+            CHECK(rows > 0 && y0 + rows <= out_h);
+            CHECK(data != nullptr);
+            const size_t row_elems = static_cast<size_t>(out_w) * 3u;
+            std::copy_n(data, static_cast<size_t>(rows) * row_elems,
+                        streamed.data() + static_cast<size_t>(y0) * row_elems);
+            expected_y += rows;
+            ++bands;
+        };
+        CHECK(gpu_engine
+                  ->process_tiles_gpu(in.data(), nullptr, kW, kH, 3, regions, cfg, {}, no_cancel, std::move(sink))
+                  .has_value());
+        CHECK(expected_y == out_h);
+        CHECK(bands > 1);
+        CHECK(streamed == buffered);
+        std::println("3b. RowBandSinkF32 band ordering and buffered parity: OK");
+    }
+
     gpu_engine->unload_model();
 
 #if !defined(_WIN32)

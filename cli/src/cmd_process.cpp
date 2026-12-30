@@ -730,19 +730,29 @@ int cmd_process(const args::Process& a) {
         (config.encoder.bit_depth == upix::BitDepth::Bit16 &&
          upix::format_supports_16bit(resolved_out_format));
 
-    // Line-encodable formats (PNG/JPEG/TIFF/BMP) stream when output stays at
-    // native model scale and 8-bit fast path is active: finalized bands go
-    // straight from the tile pipeline into the encoder, so no whole-frame
-    // output buffer is allocated. When post-upscale resizing or 16-bit
-    // processing is active, inference writes to a whole-frame buffer before
-    // encoding.
+    // Line-encodable formats stream when output stays at native model scale:
+    // the 8-bit fast path streams every StreamingImageEncoder-supported format
+    // (PNG/JPEG/TIFF/BMP); the 16-bit pipeline streams PNG (bit_depth=16)
+    // unless explicit 8-bit downconversion was requested. Finalized bands go
+    // straight from the tile pipeline into the encoder, so no whole-frame output
+    // buffer is allocated. When post-upscale resizing or unsupported formats
+    // are active, inference writes to a whole-frame buffer before encoding.
     auto open_stream_encoder = [&]() -> std::unique_ptr<upix::StreamingImageEncoder> {
-        if (resolved_size.needs_resize || use_u16_pipeline) {
+        if (resolved_size.needs_resize) {
             return nullptr;
         }
         if (config.encoder.bit_depth == upix::BitDepth::Bit16 &&
             !upix::format_supports_16bit(resolved_out_format)) {
             return nullptr;  // let Image::save emit the unsupported-format warning
+        }
+        if (use_u16_pipeline) {
+            if (config.encoder.bit_depth == upix::BitDepth::Bit8 || resolved_out_format != "png") {
+                return nullptr;
+            }
+            return upix::StreamingImageEncoder::open(
+                final_output_path, resolved_out_format, native_width, native_height,
+                image.channels(), config.output_quality, sr_xmp, config.encoder,
+                image.metadata(), /*bit_depth=*/16);
         }
         if (!upix::StreamingImageEncoder::supports_format(resolved_out_format)) {
             return nullptr;
@@ -801,12 +811,19 @@ int cmd_process(const args::Process& a) {
         upix::TileProcessor processor;
         std::expected<void, upix::TileProcessorError> process_result;
         if (use_u16_pipeline) {
+            upix::RowBandSinkU16 row_band_sink;
+            if (streaming) {
+                row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint16_t* data) {
+                    enc->write_rows_u16(y0, rows, data);  // noexcept: poisons on failure
+                };
+            }
             process_result = processor.process_image_u16_multipass(
                 image, output_image,
                 *engine, tile_config,
                 config.double_upscale,
                 progress_cb,
-                g_cancel_requested
+                g_cancel_requested,
+                std::move(row_band_sink)
             );
         } else {
             upix::RowBandSink row_band_sink;

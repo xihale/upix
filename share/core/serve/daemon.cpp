@@ -682,15 +682,19 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
         stream_encoder.reset();
         out_image = Image{};
         const bool skip_stream_for_bit_depth =
-            use_u16_pipeline ||
             (req_encoder.bit_depth == BitDepth::Bit16 &&
-             !format_supports_16bit(out_format));
-        if (!skip_stream_for_bit_depth &&
-            StreamingImageEncoder::supports_format(out_format)) {
+             !format_supports_16bit(out_format)) ||
+            (use_u16_pipeline && req_encoder.bit_depth == BitDepth::Bit8);
+        const bool can_stream_format =
+            use_u16_pipeline
+                ? (out_format == "png")
+                : StreamingImageEncoder::supports_format(out_format);
+        if (!skip_stream_for_bit_depth && can_stream_format) {
             stream_encoder = StreamingImageEncoder::open(
                 final_path, out_format, out_w, out_h, in_ch,
                 static_cast<int>(req.output_quality), sr_xmp,
-                req_encoder, input_metadata);
+                req_encoder, input_metadata,
+                use_u16_pipeline ? 16 : 8);
         }
         if (!stream_encoder) {
             out_image = Image(out_w, out_h, in_ch, use_u16_pipeline ? 16 : 8);
@@ -787,9 +791,15 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
             };
             std::expected<void, TileProcessorError> res;
             if (use_u16_pipeline) {
+                RowBandSinkU16 row_band_sink;
+                if (stream_encoder) {
+                    row_band_sink = [enc = stream_encoder.get()](int y0, int rows, const uint16_t* data) {
+                        enc->write_rows_u16(y0, rows, data);
+                    };
+                }
                 res = processor_->process_image_u16_multipass(
                     image, out_image, engine, tc, /*double_upscale=*/false,
-                    progress_sink, cancel);
+                    progress_sink, cancel, std::move(row_band_sink));
             } else {
                 RowBandSink row_band_sink;
                 if (stream_encoder) {

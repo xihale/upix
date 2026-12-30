@@ -120,7 +120,8 @@ public:
     auto process_tiles_gpu(const float*, float* output, int width, int height, int channels,
                            const std::vector<TileRegion>&, const TileConfig& config,
                            std::function<void(const ProcessingProgress&)>,
-                           const std::atomic<bool>&)
+                           const std::atomic<bool>&,
+                           RowBandSinkF32 = {})
         -> std::expected<void, EngineError> override {
         float_gpu_calls++;
         saw_tta_in_float = config.tta_mode;

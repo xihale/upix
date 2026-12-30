@@ -46,6 +46,9 @@ namespace detail {
 struct FloatBandFlushCopy {
     ncnn::VkMat staging;
     float* dst = nullptr;
+    const RowBandSinkF32* sink = nullptr;
+    int sink_row0 = 0;
+    int sink_rows = 0;
     size_t bytes = 0;
 };
 
@@ -63,6 +66,15 @@ static auto publish_float_band_copies(std::vector<FloatBandFlushCopy>& copies) -
         copy.staging.allocator->invalidate(copy.staging.data);
         if (copy.dst != nullptr && copy.bytes > 0) {
             std::memcpy(copy.dst, copy.staging.mapped_ptr(), copy.bytes);
+        } else if (copy.sink != nullptr && *copy.sink && copy.sink_rows > 0) {
+            try {
+                (*copy.sink)(copy.sink_row0, copy.sink_rows,
+                             static_cast<const float*>(copy.staging.mapped_ptr()));
+            } catch (const std::exception& e) {
+                return std::unexpected(EngineError{1, std::format("output sink failed: {}", e.what())});
+            } catch (...) {
+                return std::unexpected(EngineError{1, "output sink failed (unknown exception)"});
+            }
         }
         copy.staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
         copy.staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
@@ -93,10 +105,14 @@ void NCNNEngineImpl::teardown_float_tile_runtime_state() { float_tile_runtime_.r
 auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_data, int input_width, int input_height,
                                        int channels, const std::vector<TileRegion>& regions, const TileConfig& config,
                                        std::function<void(const ProcessingProgress&)> progress_callback,
-                                       const std::atomic<bool>& cancel_flag) -> std::expected<void, EngineError> {
+                                       const std::atomic<bool>& cancel_flag,
+                                       RowBandSinkF32 row_band_sink) -> std::expected<void, EngineError> {
 #if NCNN_VULKAN
     if (!supports_gpu_tile_pipeline()) {
         return std::unexpected(EngineError{201, "GPU tile pipeline not available"});
+    }
+    if (input_data == nullptr || (output_data == nullptr && !row_band_sink)) {
+        return std::unexpected(EngineError{202, "Null image buffer for GPU float tile pipeline"});
     }
     if (channels <= 0 || input_width <= 0 || input_height <= 0) {
         return std::unexpected(EngineError{202, "Invalid input dimensions"});
@@ -134,7 +150,25 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
     }
 
     if (regions.empty()) {
-        std::fill_n(output_data, out_total, 0.0f);
+        if (row_band_sink) {
+            constexpr int kZeroBandRows = 64;
+            const int band_h = std::min(out_height, kZeroBandRows);
+            std::vector<float> zeros(static_cast<size_t>(band_h) * static_cast<size_t>(out_width) *
+                                         static_cast<size_t>(channels),
+                                     0.0f);
+            for (int y0 = 0; y0 < out_height; y0 += band_h) {
+                const int rows = std::min(band_h, out_height - y0);
+                try {
+                    row_band_sink(y0, rows, zeros.data());
+                } catch (const std::exception& e) {
+                    return std::unexpected(EngineError{1, std::format("output sink failed: {}", e.what())});
+                } catch (...) {
+                    return std::unexpected(EngineError{1, "output sink failed (unknown exception)"});
+                }
+            }
+        } else {
+            std::fill_n(output_data, out_total, 0.0f);
+        }
         return {};
     }
 
@@ -449,8 +483,15 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
 
         detail::FloatBandFlushCopy copy;
         copy.staging = std::move(out_staging);
-        copy.dst =
-            output_data + static_cast<size_t>(row0) * static_cast<size_t>(out_width) * static_cast<size_t>(channels);
+        if (row_band_sink) {
+            copy.dst = nullptr;
+            copy.sink = &row_band_sink;
+            copy.sink_row0 = row0;
+            copy.sink_rows = rows;
+        } else {
+            copy.dst = output_data +
+                       static_cast<size_t>(row0) * static_cast<size_t>(out_width) * static_cast<size_t>(channels);
+        }
         copy.bytes = band_elems * sizeof(float);
         copies.push_back(std::move(copy));
 
@@ -906,6 +947,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
     (void)config;
     (void)progress_callback;
     (void)cancel_flag;
+    (void)row_band_sink;
     return std::unexpected(EngineError{200, "Vulkan not available"});
 #endif
 }

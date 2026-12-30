@@ -18,6 +18,16 @@ namespace upix {
 // host allocation.
 using RowBandSink = std::function<void(int y0, int rows, const uint8_t* data)>;
 
+// Float32 streaming row-band output sink: same ordering and lifetime contract
+// as RowBandSink, delivering interleaved float32 [0, 1] rows (stride
+// out_width * channels).
+using RowBandSinkF32 = std::function<void(int y0, int rows, const float* data)>;
+
+// 16-bit streaming row-band output sink: same ordering and lifetime contract
+// as RowBandSink, delivering host-endian interleaved uint16_t rows (stride
+// out_width * channels).
+using RowBandSinkU16 = std::function<void(int y0, int rows, const uint16_t* data)>;
+
 struct TileRegion {
     uint32_t x;
     uint32_t y;
