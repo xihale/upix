@@ -119,9 +119,17 @@ struct NetIoIndexes {
     int output_idx = -1;
 };
 
+struct FloatStreamSlot;
 struct FloatStreamState;
 struct FloatStreamStateDeleter {
     void operator()(FloatStreamState* ptr) const noexcept;
+};
+
+struct WholeImageRecordConfig;
+struct RecordedWholeImagePass {
+    bool use_direct_staging = false;
+    size_t stage_total = 0;
+    size_t out_total = 0;
 };
 
 struct FloatTileRuntimeState;
@@ -344,6 +352,10 @@ private:
     auto try_init_vulkan(int gpu_id) -> std::expected<void, EngineError>;
     void detect_model_info(const std::string& param_path);
 #if NCNN_VULKAN
+    auto record_whole_image_vulkan_layout(detail::FloatStreamSlot& slot, const float* input, float* output, int width,
+                                          int height, int channels, const std::atomic<bool>& cancel_flag,
+                                          const detail::WholeImageRecordConfig& config)
+        -> std::expected<detail::RecordedWholeImagePass, EngineError>;
     void invalidate_heap_budget_cache() const;
     void clear_retained_staging_allocators();
     void teardown_float_stream_state();
