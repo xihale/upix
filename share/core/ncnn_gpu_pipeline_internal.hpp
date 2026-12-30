@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -32,6 +33,7 @@
 #include <mat.h>
 #include <option.h>
 #include <chrono>
+#include <format>
 #include <future>
 #include <memory>
 #include <string_view>
@@ -912,6 +914,367 @@ private:
     std::chrono::milliseconds timeout_;
     std::unique_ptr<State> state_;
 };
+
+// Reusable ordered host publisher pooled per NCNNEngineImpl: offloads band
+// copies / row_band_sink and progress callbacks off the Vulkan recording thread
+// while preserving strict chunk/band order, synchronizing at the end of every
+// call without tearing down and respawning the worker thread between images.
+template <typename Job, auto PublishCopiesFn> class PooledHostPublisher {
+public:
+    PooledHostPublisher() = default;
+    ~PooledHostPublisher() { shutdown(); }
+
+    PooledHostPublisher(const PooledHostPublisher&) = delete;
+    PooledHostPublisher& operator=(const PooledHostPublisher&) = delete;
+
+    void begin_call(std::function<void(const Job&)> progress_fn) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        progress_fn_ = std::move(progress_fn);
+        call_cancelled_ = false;
+        error_.reset();
+        uncaught_exc_ = nullptr;
+        has_error_.store(false, std::memory_order_release);
+    }
+
+    void enqueue(Job job) {
+        ensure_started();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            queue_.push_back(std::move(job));
+        }
+        cv_.notify_one();
+    }
+
+    auto check_error() -> std::optional<EngineError> {
+        if (!has_error_.load(std::memory_order_acquire)) {
+            return std::nullopt;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        return error_;
+    }
+
+    // Reclaim completed staging VkMats on the producer thread so
+    // VkStagingAllocator::fastFree() never races with fastMalloc().
+    void reclaim_retired_staging() {
+        std::vector<ncnn::VkMat> to_release;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            to_release.swap(retired_staging_);
+        }
+    }
+
+    std::vector<ncnn::VkMat> take_retired_staging() {
+        std::vector<ncnn::VkMat> out;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            out.swap(retired_staging_);
+        }
+        return out;
+    }
+
+    auto finish_call() -> std::optional<EngineError> {
+        std::optional<EngineError> err;
+        std::exception_ptr exc;
+        std::vector<ncnn::VkMat> to_release;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            done_cv_.wait(lock, [&] { return queue_.empty() && !worker_busy_; });
+            to_release.swap(retired_staging_);
+            progress_fn_ = {};
+            err = std::move(error_);
+            error_.reset();
+            exc = uncaught_exc_;
+            uncaught_exc_ = nullptr;
+            has_error_.store(false, std::memory_order_release);
+        }
+        to_release.clear();
+        if (err.has_value()) {
+            return err;
+        }
+        if (exc) {
+            std::rethrow_exception(exc);
+        }
+        return std::nullopt;
+    }
+
+    void cancel_call() {
+        std::deque<Job> cancelled_jobs;
+        std::vector<ncnn::VkMat> to_release;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            call_cancelled_ = true;
+            cancelled_jobs.swap(queue_);
+            done_cv_.wait(lock, [&] { return queue_.empty() && !worker_busy_; });
+            to_release.swap(retired_staging_);
+            progress_fn_ = {};
+            error_.reset();
+            uncaught_exc_ = nullptr;
+            has_error_.store(false, std::memory_order_release);
+        }
+        cancelled_jobs.clear();
+        to_release.clear();
+    }
+
+    void detach_for_leak() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            call_cancelled_ = true;
+            shutdown_requested_ = true;
+            queue_.clear();
+            progress_fn_ = {};
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.detach();
+        }
+    }
+
+    void shutdown() {
+        if (worker_.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                call_cancelled_ = true;
+                shutdown_requested_ = true;
+                queue_.clear();
+            }
+            cv_.notify_all();
+            worker_.join();
+        }
+    }
+
+private:
+    void ensure_started() {
+        if (worker_.joinable()) {
+            return;
+        }
+        worker_ = std::jthread([this]() { run(); });
+    }
+
+    void run() {
+        while (true) {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [&] { return shutdown_requested_ || !queue_.empty(); });
+                if (shutdown_requested_) {
+                    queue_.clear();
+                    done_cv_.notify_all();
+                    return;
+                }
+                if (queue_.empty()) {
+                    continue;
+                }
+                job = std::move(queue_.front());
+                queue_.pop_front();
+                worker_busy_ = true;
+            }
+            if (!has_error_.load(std::memory_order_acquire)) {
+                bool cancelled = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    cancelled = call_cancelled_;
+                }
+                if (!cancelled) {
+                    if (!job.band_flush_copies.empty()) {
+                        if (auto published = PublishCopiesFn(job.band_flush_copies); !published.has_value()) {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            if (!error_.has_value()) {
+                                error_ = published.error();
+                            }
+                            has_error_.store(true, std::memory_order_release);
+                        }
+                    }
+                    if (!has_error_.load(std::memory_order_acquire)) {
+                        try {
+                            if (progress_fn_) {
+                                progress_fn_(job);
+                            }
+                        } catch (...) {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            if (!uncaught_exc_) {
+                                uncaught_exc_ = std::current_exception();
+                            }
+                            has_error_.store(true, std::memory_order_release);
+                        }
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (auto& copy : job.band_flush_copies) {
+                    if (!copy.staging.empty()) {
+                        retired_staging_.push_back(std::move(copy.staging));
+                    }
+                }
+                worker_busy_ = false;
+                if (queue_.empty()) {
+                    done_cv_.notify_all();
+                }
+            }
+        }
+    }
+
+    std::function<void(const Job&)> progress_fn_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::deque<Job> queue_;
+    std::vector<ncnn::VkMat> retired_staging_;
+    bool worker_busy_ = false;
+    bool call_cancelled_ = false;
+    bool shutdown_requested_ = false;
+    std::atomic<bool> has_error_{false};
+    std::optional<EngineError> error_;
+    std::exception_ptr uncaught_exc_;
+    std::jthread worker_;
+};
+
+template <typename RuntimeState> struct HostPublisherCallGuard {
+    RuntimeState*& runtime_ref;
+    bool finished = false;
+    ~HostPublisherCallGuard() {
+        if (!finished && runtime_ref != nullptr) {
+            runtime_ref->host_publisher.cancel_call();
+        }
+    }
+};
+
+inline auto acquire_slot_in_chw(std::vector<ncnn::VkMat>& in_chw_pool, ncnn::VkAllocator* slot_blob, int w, int h,
+                                int c, size_t in_elemsize) -> std::expected<ncnn::VkMat, EngineError> {
+    for (size_t i = 0; i < in_chw_pool.size(); ++i) {
+        ncnn::VkMat& cand = in_chw_pool[i];
+        if (cand.w == w && cand.h == h && cand.c == c && cand.elemsize == in_elemsize && cand.elempack == 1) {
+            ncnn::VkMat reused = std::move(cand);
+            if (i + 1 < in_chw_pool.size()) {
+                cand = std::move(in_chw_pool.back());
+            }
+            in_chw_pool.pop_back();
+            return reused;
+        }
+    }
+    ncnn::VkMat fresh;
+    fresh.create(w, h, c, in_elemsize, 1, slot_blob);
+    if (auto oom = detail::check_vkmat_allocated(fresh, "tile net input")) {
+        return std::unexpected(*oom);
+    }
+    return fresh;
+}
+
+template <typename RuntimeState, typename ChunkSlot, typename LeakFn>
+auto drain_pending_slots(RuntimeState*& runtime, bool& init_pending, std::future<int>& init_future,
+                         std::vector<ncnn::VkMat>& upload_staging, ChunkSlot (&chunk_slots)[2],
+                         size_t last_submitted_slot, LeakFn&& leak_resources) -> std::optional<EngineError> {
+    if (runtime == nullptr) {
+        return std::nullopt;
+    }
+    if (init_pending) {
+        auto wait_res = runtime->watchdog_submitter.wait_inflight(init_future);
+        if (!wait_res.has_value()) {
+            leak_resources({}, {});
+            return wait_res.error();
+        }
+        init_pending = false;
+        upload_staging.clear();
+        if (runtime->init_cmd && runtime->init_cmd->reset() != 0) {
+            runtime->init_cmd.reset();
+        }
+    }
+    // Drain older submitted slot first so watchdog timeout applies per-slot.
+    for (size_t offset = 1; offset <= 2; ++offset) {
+        ChunkSlot& slot = chunk_slots[(last_submitted_slot + offset) & 1];
+        if (!slot.pending) {
+            continue;
+        }
+        auto wait_res = runtime->watchdog_submitter.wait_inflight(slot.pending_future);
+        if (!wait_res.has_value()) {
+            leak_resources({}, {});
+            return wait_res.error();
+        }
+        slot.pending = false;
+    }
+    return std::nullopt;
+}
+
+template <typename DrainFn> struct PendingSlotsGuard {
+    DrainFn drain;
+    ~PendingSlotsGuard() { (void)drain(); }
+};
+template <typename DrainFn> PendingSlotsGuard(DrainFn) -> PendingSlotsGuard<DrainFn>;
+
+template <typename RuntimeState, typename DrainFn>
+auto fail_with_drain(RuntimeState*& runtime, HostPublisherCallGuard<RuntimeState>& host_publisher_guard,
+                     DrainFn&& drain, EngineError err) -> std::expected<void, EngineError> {
+    auto stall = drain();
+    if (runtime != nullptr) {
+        runtime->host_publisher.cancel_call();
+        host_publisher_guard.finished = true;
+    }
+    if (stall) {
+        return std::unexpected(*stall);
+    }
+    return std::unexpected(std::move(err));
+}
+
+template <typename RuntimeState, typename ChunkSlot, typename ClearBandMaskFn, typename BuildPublishJobFn,
+          typename LeakFn, typename WaitTimingFn = std::nullptr_t>
+auto flush_chunk_slot(RuntimeState* runtime, ChunkSlot (&chunk_slots)[2], size_t s, size_t pool_cap,
+                      std::string_view download_error_prefix, ClearBandMaskFn&& clear_band_mask,
+                      BuildPublishJobFn&& build_publish_job, LeakFn&& leak_resources,
+                      WaitTimingFn&& on_wait_elapsed = nullptr) -> std::expected<void, EngineError> {
+    ChunkSlot& cs = chunk_slots[s];
+    if (!cs.pending) {
+        return {};
+    }
+    std::expected<int, EngineError> wait_res;
+    if constexpr (!std::is_same_v<std::decay_t<WaitTimingFn>, std::nullptr_t>) {
+        const auto wait_start = std::chrono::steady_clock::now();
+        wait_res = runtime->watchdog_submitter.wait_inflight(cs.pending_future);
+        on_wait_elapsed(std::chrono::steady_clock::now() - wait_start);
+    } else {
+        wait_res = runtime->watchdog_submitter.wait_inflight(cs.pending_future);
+    }
+    if (!wait_res.has_value()) {
+        leak_resources({}, {});
+        return std::unexpected(wait_res.error());
+    }
+    cs.pending = false;
+    clear_band_mask(static_cast<uint8_t>(1u << s));
+    const int submit_ret = wait_res.value();
+    if (submit_ret != 0) {
+        if (cs.all_tiles_scheduled) {
+            return std::unexpected(EngineError{214, std::format("{} (error {})", download_error_prefix, submit_ret),
+                                               /*transient_gpu=*/true});
+        }
+        return std::unexpected(EngineError{210, std::format("Vulkan submit failed (error {})", submit_ret),
+                                           /*transient_gpu=*/true});
+    }
+
+    if (auto pub_err = runtime->host_publisher.check_error()) {
+        return std::unexpected(*pub_err);
+    }
+    runtime->host_publisher.reclaim_retired_staging();
+    runtime->host_publisher.enqueue(build_publish_job(cs));
+
+    // Fence signaled: return in_chw_used back to this slot's scratch pool
+    // and release out_gpu keepalives before resetting the command buffer.
+    for (auto& m : cs.in_chw_used) {
+        if (cs.in_chw_pool.size() < pool_cap) {
+            cs.in_chw_pool.push_back(std::move(m));
+        }
+    }
+    cs.in_chw_used.clear();
+    cs.keepalive.clear();
+    if (runtime->chunk_cmds[s]) {
+        const int reset_ret = runtime->chunk_cmds[s]->reset();
+        if (reset_ret != 0) {
+            runtime->chunk_cmds[s].reset();
+            return std::unexpected(EngineError{210,
+                                               std::format("Vulkan command buffer reset failed (error {})", reset_ret),
+                                               /*transient_gpu=*/true});
+        }
+    }
+    return {};
+}
 
 #endif
 } // namespace detail
