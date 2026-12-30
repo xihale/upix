@@ -6,7 +6,9 @@
 #include "ui/controls.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cmath>
 #include <format>
 #include <iterator>
 #include <string>
@@ -15,6 +17,29 @@
 #include <vector>
 
 namespace upix::views::models_detail {
+
+inline constexpr int kSourceCount = 3;
+inline constexpr std::array<const char*, kSourceCount> kSourceLabels = {"HF-Mirror", "Hugging Face", "GitHub"};
+inline constexpr std::array<const char*, kSourceCount> kSourceValues = {"hf-mirror", "hf", "github"};
+
+inline constexpr int resolveSourceIndex(std::string_view modelSource) noexcept {
+    for (int i = 0; i < kSourceCount; ++i) {
+        if (modelSource == kSourceValues[static_cast<size_t>(i)]) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+inline float sourceSegmentedWidth(ImFont* font, float fontSize) {
+    using namespace upix::ui;
+    float maxSrcLblW = 0.0f;
+    for (int i = 0; i < kSourceCount; ++i) {
+        maxSrcLblW = std::max(maxSrcLblW, calcText(font, fontSize, kSourceLabels[static_cast<size_t>(i)]).x);
+    }
+    return std::max(dp(48.0f), std::ceil(maxSrcLblW + dp(24.0f))) * static_cast<float>(kSourceCount) +
+           dp(ctl::geom::SEG_PAD) * 2.0f;
+}
 
 inline std::string toLowerTrimmed(const char* raw) {
     if (!raw) return {};

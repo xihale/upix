@@ -1,5 +1,6 @@
 // views/workbench/model_picker_modal.cpp — Centered searchable model catalog modal.
 #include "views/workbench/internal.hpp"
+#include "views/models/catalog_error_card.hpp"
 #include "views/models/grouping.hpp"
 
 #include <algorithm>
@@ -12,29 +13,6 @@
 
 namespace upix::views::detail {
 inline namespace wb {
-
-namespace {
-
-constexpr const char* kSourceLabels[3] = {"HF-Mirror", "Hugging Face", "GitHub"};
-constexpr const char* kSourceValues[3] = {"hf-mirror", "hf", "github"};
-
-int resolveSourceIndex(const std::string& modelSource) {
-    for (int i = 0; i < 3; ++i) {
-        if (modelSource == kSourceValues[i]) return i;
-    }
-    return 0;
-}
-
-struct PickerErrorCardSlots {
-    upix::ui::flex::Container card;
-    upix::ui::flex::Slot icon;
-    upix::ui::flex::Slot title;
-    upix::ui::flex::Slot detail;
-    upix::ui::flex::Slot sourceSeg;
-    upix::ui::flex::Slot retryBtn;
-};
-
-} // namespace
 
 void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState& app,
                             const upix::gui::Snapshot& snap, ModelPickerState& state,
@@ -127,7 +105,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
         state.showSourceSwitcher = false;
     }
 
-    const int sourceIdx = resolveSourceIndex(snap.model_source);
+    const int sourceIdx = models_detail::resolveSourceIndex(snap.model_source);
 
     const float bodyFs = dp(geist::type::BODY);
     const float smallFs = dp(geist::type::BODY_SMALL);
@@ -154,11 +132,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                                   std::ceil(calcText(mediumFont, bodyFs, tr(Key::ModelsProbeText)).y) + dp(28.0f)});
     const float kGrpGap = dp(6.0f);
 
-    float maxSrcLblW = 0.0f;
-    for (int i = 0; i < 3; ++i) {
-        maxSrcLblW = std::max(maxSrcLblW, calcText(sansFont, labelFs, kSourceLabels[i]).x);
-    }
-    const float sourceSegW = std::max(dp(48.0f), std::ceil(maxSrcLblW + dp(24.0f))) * 3.0f + dp(ctl::geom::SEG_PAD) * 2.0f;
+    const float sourceSegW = models_detail::sourceSegmentedWidth(sansFont, labelFs);
     const float segH = dp(ctl::geom::SEG_H_COMPACT);
 
     const std::string errBannerText = showCatalogErrorBanner
@@ -391,10 +365,11 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
             const flex::Rect segR = fx.rect(errSrcSegSlot);
             int bannerSourceIdx = sourceIdx;
             if (ctl::segmented(mdl, ImGui::GetID("##picker_err_banner_source_seg"), segR.p0(), segR.size(),
-                               kSourceLabels, 3, bannerSourceIdx, sansFont, labelFs, !interactive, true)) {
+                               models_detail::kSourceLabels.data(), models_detail::kSourceCount, bannerSourceIdx,
+                               sansFont, labelFs, !interactive, true)) {
                 state.dismissedRemoteError.clear();
                 state.showSourceSwitcher = false;
-                app.setModelSource(kSourceValues[bannerSourceIdx]);
+                app.setModelSource(models_detail::kSourceValues[static_cast<size_t>(bannerSourceIdx)]);
             }
         }
     }
@@ -412,7 +387,20 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
 
     static flex::Context errCardCtx;
     flex::Layout errCardFx(errCardCtx);
-    PickerErrorCardSlots errCardSlots{};
+    models_detail::CatalogErrorCardSlots errCardSlots{};
+    const models_detail::CatalogErrorCardStyle errCardStyle{
+        .wrapPadding = flex::Edges::xy(spLg, spLg),
+        .cardWidth = std::min(dp(440.0f), std::max(dp(240.0f), listR.w - spLg * 2.0f)),
+        .cardPadX = dp(24.0f),
+        .cardPadY = dp(22.0f),
+        .cardBg = t.panelBg,
+        .iconBoxSize = dp(38.0f),
+        .iconGlyphSize = dp(18.0f),
+        .retryFontSize = bodyFs,
+        .retryMinWidth = dp(96.0f),
+        .retryPadX = dp(36.0f),
+        .showImportButton = false,
+    };
     float errCardContentH = 0.0f;
 
     const float frameInset = hairlinePx();
@@ -422,50 +410,8 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
         cachedRowRects.clear();
         cachedFlatItemTop.clear();
 
-        const float snappedSmallFs = snapFontPx(smallFs);
-        const float cardW = std::min(dp(440.0f), std::max(dp(240.0f), listR.w - spLg * 2.0f));
-        const float padX = dp(24.0f);
-        const float padY = dp(22.0f);
-        const float innerW = std::max(dp(160.0f), cardW - padX * 2.0f);
-
-        const char* titleStr = tr(Key::ModelsCatalogErrTitle);
-        const char* detailStr = snap.remote_error.c_str();
-        const char* retryStr = tr(Key::ModelsRetry);
-
-        const ImVec2 titleSz = calcText(mediumFont, bodyFs, titleStr);
-        const ImVec2 detailSz = (sansFont && detailStr[0])
-            ? sansFont->CalcTextSizeA(snappedSmallFs, FLT_MAX, innerW, detailStr)
-            : ImVec2(0.0f, 0.0f);
-        const float retryBtnH = std::max(dp(34.0f), std::ceil(calcText(mediumFont, bodyFs, retryStr).y) + dp(14.0f));
-        const float retryBtnW = std::max(dp(96.0f), std::ceil(calcText(mediumFont, bodyFs, retryStr).x) + dp(36.0f));
-        const float cardSegW = std::min(innerW, sourceSegW);
-
-        auto wrap = errCardFx.col({
-            .padding = flex::Edges::xy(spLg, spLg),
-            .justify = flex::Justify::Center,
-            .align = flex::Align::Center,
-        });
-        auto card = wrap.col({
-            .padding = flex::Edges::xy(padX, padY),
-            .gap = spSm,
-            .justify = flex::Justify::Center,
-            .align = flex::Align::Center,
-            .width = flex::Fixed(cardW),
-        });
-        const auto iconSlot = card.slot(flex::Fixed(dp(38.0f)), flex::Fixed(dp(38.0f)),
-                                        flex::AlignSelf::Center,
-                                        flex::Edges::only(0.0f, 0.0f, 0.0f, dp(geist::space::XS)));
-        const auto titleSlot = card.slot(flex::Fixed(innerW), flex::Fixed(std::ceil(titleSz.y) + dp(2.0f)));
-        const auto detailSlot = card.slot(flex::Fixed(innerW),
-                                          flex::Fixed(detailStr[0] ? (std::ceil(detailSz.y) + dp(2.0f)) : 0.0f),
-                                          flex::AlignSelf::Center,
-                                          flex::Edges::only(0.0f, 0.0f, 0.0f, spSm),
-                                          detailStr[0] != '\0');
-        const auto sourceSegSlot = card.slot(flex::Fixed(cardSegW), flex::Fixed(segH),
-                                             flex::AlignSelf::Center,
-                                             flex::Edges::only(0.0f, 0.0f, 0.0f, spSm));
-        const auto retrySlot = card.slot(flex::Fixed(retryBtnW), flex::Fixed(retryBtnH), flex::AlignSelf::Center);
-        errCardSlots = {card, iconSlot, titleSlot, detailSlot, sourceSegSlot, retrySlot};
+        errCardSlots = models_detail::addCatalogErrorCard(errCardFx, sansFont, mediumFont, sourceSegW,
+                                                          snap.remote_error.c_str(), errCardStyle);
 
         const float cardAvailW = std::max(1.0f, listR.w - frameInset * 2.0f);
         errCardContentH = errCardFx.solveWidth(ImVec2(0.0f, 0.0f), cardAvailW, false).h;
@@ -590,38 +536,17 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
             : (listR.y - state.scroll);
         errCardFx.solveWidth(ImVec2(listOrgX, cardTopY), cardAvailW);
 
-        const flex::Rect cardR = errCardSlots.card.rect();
-        ctl::flatSection(mdl, cardR.p0(), cardR.p1(), rLg, t.panelBg, t.errorBorder);
-
-        const flex::Rect iconR = errCardFx.rect(errCardSlots.icon);
-        ctl::flatSection(mdl, iconR.p0(), iconR.p1(), rMd, t.errorSoft, t.errorBorder);
-        drawIcon(mdl, "alert-circle", iconR.center(), dp(18.0f), t.error, dp(1.7f));
-
-        drawTextCentered(mdl, mediumFont, bodyFs, errCardFx.p0(errCardSlots.title), errCardFx.p1(errCardSlots.title),
-                         t.ink, tr(Key::ModelsCatalogErrTitle));
-
-        if (errCardFx.isVisible(errCardSlots.detail) && sansFont) {
-            const flex::Rect detR = errCardFx.rect(errCardSlots.detail);
-            const float snappedSmallFs = snapFontPx(smallFs);
-            const float wrapW = std::max(1.0f, detR.w);
-            const ImVec2 sz = sansFont->CalcTextSizeA(snappedSmallFs, FLT_MAX, wrapW, snap.remote_error.c_str());
-            const float tx = detR.x + std::max(0.0f, (detR.w - std::min(detR.w, sz.x)) * 0.5f);
-            mdl->AddText(sansFont, snappedSmallFs,
-                         snapTextPt(sansFont, snappedSmallFs, ImVec2(tx, detR.y)),
-                         t.body, snap.remote_error.c_str(), nullptr, wrapW);
-        }
-
-        const flex::Rect segR = errCardFx.rect(errCardSlots.sourceSeg);
-        int cardSourceIdx = sourceIdx;
-        if (ctl::segmented(mdl, ImGui::GetID("##picker_err_card_source"), segR.p0(), segR.size(),
-                           kSourceLabels, 3, cardSourceIdx, sansFont, labelFs, !interactive, true)) {
+        const models_detail::CatalogErrorCardActions errActions = models_detail::drawCatalogErrorCard(
+            mdl, errCardFx, errCardSlots, sansFont, mediumFont, snap.remote_error.c_str(), sourceIdx, errCardStyle,
+            {.sourceSeg = ImGui::GetID("##picker_err_card_source"),
+             .retryBtn = ImGui::GetID("##picker_err_card_retry")},
+            interactive);
+        if (errActions.selectedSourceIdx >= 0) {
             state.dismissedRemoteError.clear();
             state.showSourceSwitcher = false;
-            app.setModelSource(kSourceValues[cardSourceIdx]);
+            app.setModelSource(models_detail::kSourceValues[static_cast<size_t>(errActions.selectedSourceIdx)]);
         }
-
-        if (ctl::primaryButton(mdl, ImGui::GetID("##picker_err_card_retry"), tr(Key::ModelsRetry), mediumFont,
-                               errCardFx.p0(errCardSlots.retryBtn), errCardFx.p1(errCardSlots.retryBtn), interactive)) {
+        if (errActions.retryClicked) {
             state.dismissedRemoteError.clear();
             state.showSourceSwitcher = false;
             app.refreshModels();

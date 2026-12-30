@@ -1,5 +1,6 @@
 #include "views/common.hpp"
 #include "i18n.hpp"
+#include "views/models/catalog_error_card.hpp"
 #include "views/models/grouping.hpp"
 #include "views/models/model_row.hpp"
 
@@ -35,85 +36,6 @@ struct EmptyStateSlots {
     upix::ui::flex::Slot title;
     upix::ui::flex::Slot button;
 };
-
-struct CatalogErrorCardSlots {
-    upix::ui::flex::Container card;
-    upix::ui::flex::Slot icon;
-    upix::ui::flex::Slot title;
-    upix::ui::flex::Slot detail;
-    upix::ui::flex::Slot sourceSeg;
-    upix::ui::flex::Slot retryBtn;
-    upix::ui::flex::Slot importBtn;
-};
-
-CatalogErrorCardSlots addCatalogErrorCard(upix::ui::flex::Container& parent, ImFont* sans, ImFont* sansMed,
-                                          float colW, float sourceSegW, const char* errorMsg, bool visible) {
-    using namespace upix::ui;
-    using upix::i18n::Key;
-    using upix::i18n::tr;
-
-    const float bodyFs = dp(geist::type::BODY);
-    const float smallFs = dp(geist::type::BODY_SMALL);
-    const float snappedSmallFs = snapFontPx(smallFs);
-    const float cardW = std::min(dp(460.0f), colW);
-    const float padX = dp(28.0f);
-    const float padY = dp(28.0f);
-    const float innerW = std::max(dp(160.0f), cardW - padX * 2.0f);
-
-    const char* titleStr = tr(Key::ModelsCatalogErrTitle);
-    const char* detailStr = (errorMsg && errorMsg[0]) ? errorMsg : "";
-    const char* retryStr = tr(Key::ModelsRetry);
-    const char* importStr = tr(Key::ModelsImportLocal);
-
-    const ImVec2 titleSz = calcText(sansMed, bodyFs, titleStr);
-    const ImVec2 detailSz = (sans && detailStr[0])
-        ? sans->CalcTextSizeA(snappedSmallFs, FLT_MAX, innerW, detailStr)
-        : ImVec2(0.0f, 0.0f);
-    const float btnH = std::max(dp(34.0f), std::ceil(calcText(sansMed, smallFs, retryStr).y) + dp(14.0f));
-    const float retryW = std::max(dp(84.0f), std::ceil(calcText(sansMed, smallFs, retryStr).x) + dp(32.0f));
-    const float importW = std::max(dp(120.0f), std::ceil(calcText(sansMed, smallFs, importStr).x) + dp(28.0f));
-    const float segW = std::min(innerW, sourceSegW);
-    const float segH = dp(ctl::geom::SEG_H_COMPACT);
-
-    auto wrap = parent.col({
-        .padding = flex::Edges::xy(0.0f, dp(geist::space::XXL)),
-        .justify = flex::Justify::Center,
-        .align = flex::Align::Center,
-        .width = flex::Fixed(colW),
-        .visible = visible,
-    });
-    auto card = wrap.col({
-        .padding = flex::Edges::xy(padX, padY),
-        .gap = dp(geist::space::SM),
-        .justify = flex::Justify::Center,
-        .align = flex::Align::Center,
-        .width = flex::Fixed(cardW),
-    });
-    const auto iconSlot = card.slot(flex::Fixed(dp(40.0f)), flex::Fixed(dp(40.0f)),
-                                    flex::AlignSelf::Center,
-                                    flex::Edges::only(0.0f, 0.0f, 0.0f, dp(geist::space::XS)));
-    const auto titleSlot = card.slot(flex::Fixed(innerW), flex::Fixed(std::ceil(titleSz.y) + dp(2.0f)));
-    const auto detailSlot = card.slot(flex::Fixed(innerW),
-                                      flex::Fixed(detailStr[0] ? (std::ceil(detailSz.y) + dp(2.0f)) : 0.0f),
-                                      flex::AlignSelf::Center,
-                                      flex::Edges::only(0.0f, 0.0f, 0.0f, dp(geist::space::SM)),
-                                      detailStr[0] != '\0');
-    const auto sourceSegSlot = card.slot(flex::Fixed(segW), flex::Fixed(segH),
-                                         flex::AlignSelf::Center,
-                                         flex::Edges::only(0.0f, 0.0f, 0.0f, dp(geist::space::SM)));
-    auto btnRow = card.row({
-        .gap = dp(geist::space::SM),
-        .rowGap = dp(geist::space::SM),
-        .justify = flex::Justify::Center,
-        .align = flex::Align::Center,
-        .wrap = flex::Wrap::Wrap,
-        .width = flex::Fixed(innerW),
-    });
-    const auto retrySlot = btnRow.slot(flex::Fixed(retryW), flex::Fixed(btnH));
-    const auto importSlot = btnRow.slot(flex::Fixed(importW), flex::Fixed(btnH));
-
-    return {card, iconSlot, titleSlot, detailSlot, sourceSegSlot, retrySlot, importSlot};
-}
 
 EmptyStateSlots addEmptyState(upix::ui::flex::Container& parent, ImFont* sans, ImFont* sansMed,
                               float colW, const char* title, bool withClearFilter, bool visible) {
@@ -224,22 +146,10 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     const float hdrBtnH = std::max(dp(34.0f), std::ceil(calcText(sansMed, bodyFs, tr(Key::ModelsImport)).y) + dp(14.0f));
     const float importW = std::ceil(calcText(sansMed, bodyFs, tr(Key::ModelsImport)).x) + dp(22.0f);
 
-    static constexpr const char* kSourceLabels[3] = {"HF-Mirror", "Hugging Face", "GitHub"};
-    static constexpr const char* kSourceValues[3] = {"hf-mirror", "hf", "github"};
-    int sourceIdx = 0;
-    for (int i = 0; i < 3; ++i) {
-        if (snap.model_source == kSourceValues[i]) {
-            sourceIdx = i;
-            break;
-        }
-    }
-    const char* activeSourceLabel = kSourceLabels[sourceIdx];
+    int sourceIdx = resolveSourceIndex(snap.model_source);
+    const char* activeSourceLabel = kSourceLabels[static_cast<size_t>(sourceIdx)];
     const float optsW = std::ceil(calcText(mono, smallFs, activeSourceLabel).x) + dp(38.0f);
-    float maxSrcLblW = 0.0f;
-    for (int i = 0; i < 3; ++i) {
-        maxSrcLblW = std::max(maxSrcLblW, calcText(sans, labelFs, kSourceLabels[i]).x);
-    }
-    const float sourceSegW = std::max(dp(48.0f), std::ceil(maxSrcLblW + dp(24.0f))) * 3.0f + dp(ctl::geom::SEG_PAD) * 2.0f;
+    const float sourceSegW = sourceSegmentedWidth(sans, labelFs);
     const ImVec2 srcLblSz = calcText(sansMed, smallFs, tr(Key::ModelsSourceLabel));
 
     const char* kTabLabels[6] = {
@@ -412,8 +322,22 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     const auto errCloseSlot = errBanner.slot(flex::Fixed(closeSz), flex::Fixed(closeSz));
 
     // 4. EmptyState, Catalog Error Recovery Card, or Model Family Groups & Rows
+    const CatalogErrorCardStyle errCardStyle{
+        .wrapPadding = flex::Edges::xy(0.0f, dp(geist::space::XXL)),
+        .wrapWidth = colW,
+        .cardWidth = std::min(dp(460.0f), colW),
+        .cardPadX = dp(28.0f),
+        .cardPadY = dp(28.0f),
+        .cardBg = t.surface,
+        .iconBoxSize = dp(40.0f),
+        .iconGlyphSize = dp(20.0f),
+        .retryFontSize = smallFs,
+        .retryMinWidth = dp(84.0f),
+        .retryPadX = dp(32.0f),
+        .showImportButton = true,
+    };
     const CatalogErrorCardSlots errCardSlots = addCatalogErrorCard(
-        page, sans, sansMed, colW, sourceSegW, snap.remote_error.c_str(), showCatalogErrorCard);
+        page, sans, sansMed, sourceSegW, snap.remote_error.c_str(), errCardStyle, showCatalogErrorCard);
     const EmptyStateSlots emptySlots = addEmptyState(page, sans, sansMed, colW, emptyTitle,
                                                      hasFilter, groups.empty() && !showCatalogErrorCard);
     std::vector<GroupSlots> groupSlots;
@@ -570,44 +494,21 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
 
     // Draw Catalog Error Card, EmptyState, or Model Family Groups & Rows
     if (showCatalogErrorCard) {
-        const flex::Rect cardR = errCardSlots.card.rect();
-        ctl::flatSection(cdl, cardR.p0(), cardR.p1(), rLg, t.surface, t.errorBorder);
-
-        const flex::Rect iconR = pageFx.rect(errCardSlots.icon);
-        const float iconRad = dp(geist::radius::MD);
-        ctl::flatSection(cdl, iconR.p0(), iconR.p1(), iconRad, t.errorSoft, t.errorBorder);
-        drawIcon(cdl, "alert-circle", iconR.center(), dp(20.0f), t.error, dp(1.7f));
-
-        drawTextCentered(cdl, sansMed, bodyFs, pageFx.p0(errCardSlots.title), pageFx.p1(errCardSlots.title),
-                         t.ink, tr(Key::ModelsCatalogErrTitle));
-
-        if (pageFx.isVisible(errCardSlots.detail) && sans) {
-            const flex::Rect detR = pageFx.rect(errCardSlots.detail);
-            const float snappedSmallFs = snapFontPx(smallFs);
-            const float wrapW = std::max(1.0f, detR.w);
-            const ImVec2 sz = sans->CalcTextSizeA(snappedSmallFs, FLT_MAX, wrapW, snap.remote_error.c_str());
-            const float tx = detR.x + std::max(0.0f, (detR.w - std::min(detR.w, sz.x)) * 0.5f);
-            cdl->AddText(sans, snappedSmallFs,
-                         snapTextPt(sans, snappedSmallFs, ImVec2(tx, detR.y)),
-                         t.body, snap.remote_error.c_str(), nullptr, wrapW);
-        }
-
-        const flex::Rect segR = pageFx.rect(errCardSlots.sourceSeg);
-        int cardSourceIdx = sourceIdx;
-        if (ctl::segmented(cdl, ImGui::GetID("models.err_card.source"), segR.p0(), segR.size(),
-                           kSourceLabels, 3, cardSourceIdx, sans, labelFs, false, true)) {
+        const CatalogErrorCardActions errActions = drawCatalogErrorCard(
+            cdl, pageFx, errCardSlots, sans, sansMed, snap.remote_error.c_str(), sourceIdx, errCardStyle,
+            {.sourceSeg = ImGui::GetID("models.err_card.source"),
+             .retryBtn = ImGui::GetID("models.err_card.retry"),
+             .importBtn = ImGui::GetID("models.err_card.import")},
+            true);
+        if (errActions.selectedSourceIdx >= 0) {
             gDismissedRemoteError.clear();
-            app.setModelSource(kSourceValues[cardSourceIdx]);
+            app.setModelSource(kSourceValues[static_cast<size_t>(errActions.selectedSourceIdx)]);
         }
-
-        if (ctl::primaryButton(cdl, ImGui::GetID("models.err_card.retry"), tr(Key::ModelsRetry), sansMed,
-                               pageFx.p0(errCardSlots.retryBtn), pageFx.p1(errCardSlots.retryBtn), true)) {
+        if (errActions.retryClicked) {
             gDismissedRemoteError.clear();
             app.refreshModels();
         }
-        if (ctl::secondaryButton(cdl, ImGui::GetID("models.err_card.import"), tr(Key::ModelsImportLocal), sansMed,
-                                 pageFx.p0(errCardSlots.importBtn), pageFx.p1(errCardSlots.importBtn),
-                                 nullptr, true, false, smallFs)) {
+        if (errActions.importClicked) {
             SDL_ShowOpenFileDialog(onFileDialog, dlgImport, window, nullptr, 0, nullptr, true);
         }
     } else if (groups.empty()) {
@@ -701,9 +602,9 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
                 drawTextCenteredY(fg, sansMed, smallFs, slR.x, slR.y, slR.bottom(),
                                   t.body, tr(Key::ModelsSourceLabel));
                 const flex::Rect segR = popFx.rect(srcSegSlot);
-                if (ctl::segmented(fg, ImGui::GetID("models.source"), segR.p0(), segR.size(),
-                                   kSourceLabels, 3, sourceIdx, sans, labelFs, false, true)) {
-                    app.setModelSource(kSourceValues[sourceIdx]);
+                if (ctl::segmented(fg, ImGui::GetID("models.source"), segR.p0(), segR.size(), kSourceLabels.data(),
+                                   kSourceCount, sourceIdx, sans, labelFs, false, true)) {
+                    app.setModelSource(kSourceValues[static_cast<size_t>(sourceIdx)]);
                 }
                 const flex::Rect rR = popFx.rect(ruleSlot);
                 ctl::hairlineRule(fg, rR.x, rR.right(), rR.y, t.outline);

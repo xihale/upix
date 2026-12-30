@@ -224,6 +224,19 @@ target("test_gui_math_and_motion")
     end
     set_targetdir("$(projectdir)/desktop/build/tests")
 
+-- Headless model view helpers test (catalog source registry & error card slots)
+target("test_views_models")
+    set_kind("binary")
+    set_default(false)
+    add_tests("default", {rundir = "$(projectdir)"})
+    add_packages("imgui")
+    add_includedirs("src", "$(projectdir)/share")
+    add_files("tests/test_views_models.cpp", "src/i18n.cpp", "src/ui/icon_svg.cpp")
+    if is_plat("macosx") then
+        add_frameworks("CoreFoundation")
+    end
+    set_targetdir("$(projectdir)/desktop/build/tests")
+
 -- Headless GUI texture-budget test: CPU-side downscale caps & no full-res
 -- RGBA intermediate before a Vulkan upload (no GPU/display needed).
 target("test_gui_image_scale")
