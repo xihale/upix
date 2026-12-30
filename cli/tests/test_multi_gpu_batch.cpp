@@ -13,12 +13,17 @@
 
 #include "core/batch_internal.hpp"
 #include "core/engine.hpp"
+#include "core/ncnn_engine_impl.hpp"
 #include "utils/image.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
 #include <print>
 #include <string>
 #include <thread>
@@ -57,6 +62,7 @@ public:
     auto process(const float* in, float* out, int w, int h, int c,
                  const std::atomic<bool>& /*cancel*/) -> std::expected<void, upix::EngineError> override {
         ++calls_;
+        record_tile_dim(w, h);
         if (delay_ms_ > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
         }
@@ -83,6 +89,7 @@ public:
                     std::function<void(const upix::ProcessingProgress&)> /*progress_callback*/)
         -> std::expected<void, upix::EngineError> override {
         ++calls_;
+        record_tile_dim(w, h);
         if (delay_ms_ > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
         }
@@ -117,8 +124,19 @@ public:
 
     int delay_ms_ = 0;
     std::atomic<int> calls_{0};
+    std::atomic<int> max_tile_w_{0};
+    std::atomic<int> max_tile_h_{0};
 
 private:
+    void record_tile_dim(int w, int h) {
+        int cur_w = max_tile_w_.load(std::memory_order_relaxed);
+        while (w > cur_w && !max_tile_w_.compare_exchange_weak(cur_w, w, std::memory_order_relaxed)) {
+        }
+        int cur_h = max_tile_h_.load(std::memory_order_relaxed);
+        while (h > cur_h && !max_tile_h_.compare_exchange_weak(cur_h, h, std::memory_order_relaxed)) {
+        }
+    }
+
     int scale_ = 2;
     bool fail_transient_ = false;
 };
@@ -353,12 +371,239 @@ void test_multi_engine_pipeline_and_device_isolation() {
     std::println("3. multi-engine pipeline dispatch and device isolation: OK");
 }
 
+void test_heterogeneous_per_gpu_tile_selection_and_budgeting() {
+    std::vector<std::pair<std::string, std::string>> tasks;
+    for (int i = 0; i < 8; ++i) {
+        tasks.emplace_back("in_" + std::to_string(i) + ".png", "out_" + std::to_string(i) + ".png");
+    }
+    auto hd_sniffer = [](const fs::path&) -> std::pair<uint32_t, uint32_t> { return {1920, 1080}; };
+
+    // Heterogeneous pair: 16 GB discrete GPU (recommended 384px, larger tile
+    // working set) paired with a 1.5 GB iGPU (recommended 128px, smaller tile
+    // working set). Each GPU passes its own est_tile_size and worker_overhead_mb
+    // into plan_multi_gpu_workers and keeps its own selected tile size.
+    const std::vector<upix::detail::GpuDeviceBudgetInput> devices{
+        {.gpu_id = 0, .budget_mb = 16384, .banded_queue = true, .est_tile_size = 384, .worker_overhead_mb = 520},
+        {.gpu_id = 1, .budget_mb = 1500, .banded_queue = true, .est_tile_size = 128, .worker_overhead_mb = 380},
+    };
+    const auto plans =
+        upix::detail::plan_multi_gpu_workers(devices, tasks, /*worker_overhead_mb=*/400, /*param_bytes=*/16384,
+                                             /*scale=*/4, /*est_tile_size=*/256, /*est_overlap=*/16,
+                                             /*requested_jobs=*/2, /*jobs_explicit=*/false, hd_sniffer);
+    CHECK(plans.size() == 2);
+    if (plans.size() == 2) {
+        CHECK(plans[0].worker_overhead_mb == 520);
+        CHECK(plans[1].worker_overhead_mb == 380);
+        CHECK(plans[0].probe.largest_task_mb > plans[1].probe.largest_task_mb);
+        CHECK(plans[0].workers == 2);
+        CHECK(plans[1].workers == 1);
+
+        const int gpu0_tile = upix::detail::select_gpu_multi_worker_tile_size(upix::detail::GpuMultiWorkerTileConfig{
+            .recommended_tile_size = 384,
+            .min_tile_size = 64,
+            .max_tile_size = 512,
+            .worker_count = plans[0].workers,
+            .banded_queue = true,
+            .budget_mb = plans[0].budget_mb,
+            .ceiling_mb = plans[0].probe.ceiling_mb,
+            .projected_peak_mb = plans[0].probe.peak_by_workers[plans[0].workers - 1],
+        });
+        const int gpu1_tile = upix::detail::select_gpu_multi_worker_tile_size(upix::detail::GpuMultiWorkerTileConfig{
+            .recommended_tile_size = 128,
+            .min_tile_size = 64,
+            .max_tile_size = 512,
+            .worker_count = plans[1].workers,
+            .banded_queue = true,
+            .budget_mb = plans[1].budget_mb,
+            .ceiling_mb = plans[1].probe.ceiling_mb,
+            .projected_peak_mb = plans[1].probe.peak_by_workers[plans[1].workers - 1],
+        });
+        CHECK(gpu0_tile == 384);
+        CHECK(gpu1_tile == 128);
+    }
+
+    // Post-recovery tile selection: when a GPU with 384px recommended tile size
+    // was previously capped to kMultiWorkerTightTileCap (128px) under 2 workers
+    // without headroom, rebuilding at worker_count=1 after device-loss recovery
+    // drops the tight multi-worker cap and restores 384px.
+    const int capped_multi_worker_tile =
+        upix::detail::select_gpu_multi_worker_tile_size(upix::detail::GpuMultiWorkerTileConfig{
+            .recommended_tile_size = 384,
+            .min_tile_size = 64,
+            .max_tile_size = 512,
+            .worker_count = 2,
+            .banded_queue = true,
+            .budget_mb = 4096,
+            .ceiling_mb = 2867,
+            .projected_peak_mb = 3200,
+        });
+    CHECK(capped_multi_worker_tile == upix::detail::kMultiWorkerTightTileCap);
+
+    const int post_recovery_tile =
+        upix::detail::select_gpu_multi_worker_tile_size(upix::detail::GpuMultiWorkerTileConfig{
+            .recommended_tile_size = 384,
+            .min_tile_size = 64,
+            .max_tile_size = 512,
+            .worker_count = 1,
+            .banded_queue = true,
+            .budget_mb = 4096,
+            .ceiling_mb = 0,
+            .projected_peak_mb = 0,
+        });
+    CHECK(post_recovery_tile == 384);
+    std::println("4. heterogeneous per-GPU tile selection and post-recovery uncapping: OK");
+}
+
+void test_pipeline_per_engine_tile_propagation() {
+    const fs::path tmp = fs::temp_directory_path() / "upix_test_multi_gpu_per_engine_tile";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+
+    std::vector<std::pair<std::string, std::string>> tasks;
+    for (int i = 0; i < 6; ++i) {
+        const fs::path in = tmp / "in" / ("tile_" + std::to_string(i) + ".png");
+        const fs::path out = tmp / "out" / ("tile_" + std::to_string(i) + ".png");
+        CHECK(make_test_png(in, 64, 64));
+        tasks.emplace_back(in.string(), out.string());
+    }
+
+    upix::ProcessingConfig cfg;
+    cfg.tile_size = 16;
+    cfg.min_tile_size = 16;
+    cfg.max_tile_size = 512;
+    cfg.tile_overlap = 0;
+
+    upix::BatchCallbacks callbacks;
+    std::atomic<bool> cancel{false};
+    const std::string model = "stub";
+    upix::detail::BatchRunner runner{
+        .config = cfg,
+        .callbacks = callbacks,
+        .cancel = cancel,
+        .stop_token = {},
+        .model_name_used = model,
+        .model_total_size = 0,
+        .model_input_channels = 3,
+        .model_scale_factor = 2,
+        .force = true,
+        .overwrite_original = false,
+        .backup_original = false,
+        .overwrite_policy = upix::OverwritePolicy::Overwrite,
+        .batch_start_time = std::chrono::steady_clock::now(),
+    };
+
+    MultiGpuStubEngine eng0(2, /*fail_transient=*/false);
+    MultiGpuStubEngine eng1(2, /*fail_transient=*/false);
+    eng0.delay_ms_ = 10;
+    eng1.delay_ms_ = 10;
+    std::vector<upix::Engine*> engines{&eng0, &eng1};
+    const std::vector<int> engine_tile_sizes{64, 32};
+
+    const size_t saved =
+        upix::detail::run_gpu_pipeline(runner, tasks, engines, nullptr, nullptr, nullptr, engine_tile_sizes);
+    CHECK(saved == tasks.size());
+    CHECK(eng0.calls_.load() > 0);
+    CHECK(eng1.calls_.load() > 0);
+    // Engine 0 received 64x64 tiles while Engine 1 received 32x32 tiles without
+    // cross-GPU clamping, and shared cfg.tile_size stayed untouched at 16.
+    CHECK(eng0.max_tile_w_.load() == 64 && eng0.max_tile_h_.load() == 64);
+    CHECK(eng1.max_tile_w_.load() == 32 && eng1.max_tile_h_.load() == 32);
+    CHECK(cfg.tile_size == 16);
+
+    fs::remove_all(tmp, ec);
+    std::println("5. per-engine tile size propagation in run_gpu_pipeline: OK");
+}
+
+void test_per_device_model_load_mutex_concurrency() {
+#if NCNN_VULKAN
+    upix::detail::clear_vulkan_device_model_load_mutexes();
+
+    const auto* dev_a = reinterpret_cast<const ncnn::VulkanDevice*>(uintptr_t{0x10000});
+    const auto* dev_b = reinterpret_cast<const ncnn::VulkanDevice*>(uintptr_t{0x20000});
+
+    // Identity and clear semantics.
+    auto m_a1 = upix::detail::acquire_vulkan_device_model_load_mutex(dev_a);
+    auto m_a2 = upix::detail::acquire_vulkan_device_model_load_mutex(dev_a);
+    auto m_b1 = upix::detail::acquire_vulkan_device_model_load_mutex(dev_b);
+    CHECK(m_a1 != nullptr && m_a1 == m_a2);
+    CHECK(m_b1 != nullptr && m_a1 != m_b1);
+
+    auto m_null1 = upix::detail::acquire_vulkan_device_model_load_mutex(nullptr);
+    auto m_null2 = upix::detail::acquire_vulkan_device_model_load_mutex(nullptr);
+    CHECK(m_null1 != nullptr && m_null2 != nullptr && m_null1 != m_null2);
+
+    // Distinct device keys overlap in parallel (2-party barrier inside lock).
+    {
+        std::mutex barrier_mtx;
+        std::condition_variable barrier_cv;
+        int inside = 0;
+        bool both_overlapped = false;
+
+        auto worker = [&](const ncnn::VulkanDevice* key) {
+            auto dev_mtx = upix::detail::acquire_vulkan_device_model_load_mutex(key);
+            std::unique_lock<std::mutex> lock(*dev_mtx);
+            std::unique_lock<std::mutex> b_lock(barrier_mtx);
+            if (++inside == 2) {
+                both_overlapped = true;
+                barrier_cv.notify_all();
+            } else {
+                barrier_cv.wait_for(b_lock, std::chrono::seconds(2), [&]() { return inside >= 2; });
+            }
+        };
+
+        std::jthread t0(worker, dev_a);
+        std::jthread t1(worker, dev_b);
+        t0.join();
+        t1.join();
+        CHECK(both_overlapped);
+    }
+
+    // Same device key serializes concurrent threads strictly (max_active == 1).
+    {
+        std::atomic<int> active{0};
+        std::atomic<int> max_active{0};
+        std::atomic<bool> go{false};
+
+        auto worker = [&]() {
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            for (int iter = 0; iter < 16; ++iter) {
+                auto dev_mtx = upix::detail::acquire_vulkan_device_model_load_mutex(dev_a);
+                std::unique_lock<std::mutex> lock(*dev_mtx);
+                const int cur = active.fetch_add(1, std::memory_order_acq_rel) + 1;
+                int prev = max_active.load(std::memory_order_relaxed);
+                while (cur > prev && !max_active.compare_exchange_weak(prev, cur, std::memory_order_relaxed)) {
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                active.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        };
+
+        std::jthread t0(worker);
+        std::jthread t1(worker);
+        go.store(true, std::memory_order_release);
+        t0.join();
+        t1.join();
+        CHECK(max_active.load() == 1);
+    }
+
+    upix::detail::clear_vulkan_device_model_load_mutexes();
+    std::println("6. per-device model-load mutex concurrency: OK");
+#else
+    std::println("6. per-device model-load mutex concurrency: SKIP (NCNN_VULKAN=0)");
+#endif
+}
+
 }  // namespace
 
 int main() {
     test_per_gpu_vram_admission();
     test_multi_gpu_recovery_planning();
     test_multi_engine_pipeline_and_device_isolation();
+    test_heterogeneous_per_gpu_tile_selection_and_budgeting();
+    test_pipeline_per_engine_tile_propagation();
+    test_per_device_model_load_mutex_concurrency();
 
     if (g_failures > 0) {
         std::println(stderr, "test_multi_gpu_batch: {} failure(s)", g_failures);

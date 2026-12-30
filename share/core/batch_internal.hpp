@@ -148,14 +148,16 @@ struct BatchRunner {
     auto can_coalesce_u8_queue_task(const PreparedTask& prepared,
                                     const Engine& eng) const -> bool;
 
-    auto estimate_u8_queue_task_tiles_and_vram(const PreparedTask& prepared,
-                                               const Engine& eng) const -> U8QueueTaskEstimate;
+    auto estimate_u8_queue_task_tiles_and_vram(const PreparedTask& prepared, const Engine& eng,
+                                               std::optional<int> tile_size_override = std::nullopt) const
+        -> U8QueueTaskEstimate;
 
-    auto infer_prepared_task(PreparedTask&& prepared, Engine& eng,
-                             InferenceFailure* failure = nullptr) const
-        -> std::optional<ProcessedTask>;
+    auto
+    infer_prepared_task(PreparedTask&& prepared, Engine& eng, InferenceFailure* failure = nullptr,
+                        std::optional<int> tile_size_override = std::nullopt) const -> std::optional<ProcessedTask>;
 
-    auto infer_prepared_batch(std::vector<PreparedTask>&& batch, Engine& eng) const
+    auto infer_prepared_batch(std::vector<PreparedTask>&& batch, Engine& eng,
+                              std::optional<int> tile_size_override = std::nullopt) const
         -> std::vector<BatchInferItemResult>;
 
     auto save_processed_task(ProcessedTask&& processed,
@@ -216,12 +218,15 @@ struct GpuDeviceBudgetInput {
     int gpu_id = -1;
     size_t budget_mb = 0;
     bool banded_queue = true;
+    int est_tile_size = 0;
+    size_t worker_overhead_mb = 0;
 };
 
 struct GpuDeviceWorkerPlan {
     int gpu_id = -1;
     size_t budget_mb = 0;
     size_t workers = 1;
+    size_t worker_overhead_mb = 0;
     GpuVramProbeResult probe{};
     bool capped_by_vram = false;
     bool capped_by_max_workers = false;
@@ -335,13 +340,11 @@ auto run_cpu_batch_workers(BatchRunner& runner, std::span<const std::pair<std::s
 // cancellation — stay FailedPermanent). When `outcome_engine_indices` is given,
 // it records the 0-based index into `engines` for each failed inference (-1
 // otherwise) so multi-GPU recovery can identify which device failed.
-auto run_gpu_pipeline(
-    BatchRunner& runner,
-    std::span<const std::pair<std::string, std::string>> tasks,
-    std::span<Engine* const> engines,
-    std::vector<GpuTaskStatus>* outcomes = nullptr,
-    std::vector<std::string>* outcome_errors = nullptr,
-    std::vector<int>* outcome_engine_indices = nullptr) -> size_t;
+auto run_gpu_pipeline(BatchRunner& runner, std::span<const std::pair<std::string, std::string>> tasks,
+                      std::span<Engine* const> engines, std::vector<GpuTaskStatus>* outcomes = nullptr,
+                      std::vector<std::string>* outcome_errors = nullptr,
+                      std::vector<int>* outcome_engine_indices = nullptr,
+                      std::span<const int> engine_tile_sizes = {}) -> size_t;
 
 // Multi-engine GPU branch: initializes primary engine #0, runs VRAM admission
 // control, initializes remaining workers, applies optional tile-size
