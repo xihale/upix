@@ -448,9 +448,12 @@ auto prepare_task_output_sink(const BatchRunner& runner, const PreparedTask& pre
     return sink;
 }
 
-auto make_u8_queue_tile_config(const ProcessingConfig& config, const Engine& eng) -> TileConfig {
+auto make_u8_queue_tile_config(const ProcessingConfig& config, const Engine& eng,
+                               std::optional<int> tile_size_override = std::nullopt) -> TileConfig {
     TileConfig tile_config;
-    tile_config.tile_size = std::max(1, config.tile_size);
+    const int effective_tile_size =
+        (tile_size_override.has_value() && *tile_size_override > 0) ? *tile_size_override : config.tile_size;
+    tile_config.tile_size = std::max(1, effective_tile_size);
     tile_config.overlap = std::clamp(config.tile_overlap, 0, tile_config.tile_size - 1);
     tile_config.batch_size = std::max(1, config.batch_size);
     if (eng.current_device() == DeviceType::GPU_VULKAN && tile_config.batch_size == 1) {
@@ -505,8 +508,8 @@ auto assemble_processed_task(PreparedTask& prepared, const ResolvedOutputSize& r
 
 } // namespace
 
-auto BatchRunner::infer_prepared_task(PreparedTask&& prepared, Engine& eng,
-                                      InferenceFailure* failure) const -> std::optional<ProcessedTask> {
+auto BatchRunner::infer_prepared_task(PreparedTask&& prepared, Engine& eng, InferenceFailure* failure,
+                                      std::optional<int> tile_size_override) const -> std::optional<ProcessedTask> {
     if (failure != nullptr) {
         *failure = InferenceFailure{};
     }
@@ -515,6 +518,9 @@ auto BatchRunner::infer_prepared_task(PreparedTask&& prepared, Engine& eng,
     }
 
     ProcessingConfig local_config = config;
+    if (tile_size_override.has_value() && *tile_size_override > 0) {
+        local_config.tile_size = *tile_size_override;
+    }
 
     if (local_config.auto_tile_size) {
         LOG_INFO("Task", "Auto-tile for {}", prepared.in_path);
@@ -691,9 +697,10 @@ auto BatchRunner::can_coalesce_u8_queue_task(const PreparedTask& prepared,
     return true;
 }
 
-auto BatchRunner::estimate_u8_queue_task_tiles_and_vram(const PreparedTask& prepared,
-                                                        const Engine& eng) const -> U8QueueTaskEstimate {
-    const TileConfig tile_config = make_u8_queue_tile_config(config, eng);
+auto BatchRunner::estimate_u8_queue_task_tiles_and_vram(const PreparedTask& prepared, const Engine& eng,
+                                                        std::optional<int> tile_size_override) const
+    -> U8QueueTaskEstimate {
+    const TileConfig tile_config = make_u8_queue_tile_config(config, eng, tile_size_override);
 
     const auto regions = TileProcessor{}.compute_tile_layout(
         prepared.width, prepared.height, tile_config);
@@ -721,8 +728,8 @@ auto BatchRunner::estimate_u8_queue_task_tiles_and_vram(const PreparedTask& prep
     return {tile_count, resident_bytes, working_set_bytes};
 }
 
-auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch,
-                                       Engine& eng) const
+auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch, Engine& eng,
+                                       std::optional<int> tile_size_override) const
     -> std::vector<BatchInferItemResult> {
     std::vector<BatchInferItemResult> results;
     if (batch.empty()) {
@@ -733,14 +740,14 @@ auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch,
         for (auto& prepared : batch) {
             BatchInferItemResult item;
             item.task_index = prepared.task_index;
-            item.processed = infer_prepared_task(std::move(prepared), eng, &item.failure);
+            item.processed = infer_prepared_task(std::move(prepared), eng, &item.failure, tile_size_override);
             results.push_back(std::move(item));
         }
         return results;
     }
 
     const int scale_factor = eng.get_scale_factor();
-    const TileConfig tile_config = make_u8_queue_tile_config(config, eng);
+    const TileConfig tile_config = make_u8_queue_tile_config(config, eng, tile_size_override);
 
     struct ActiveItem {
         size_t result_index = 0;
@@ -765,7 +772,7 @@ auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch,
 
         if (!can_coalesce_u8_queue_task(prepared, eng)) {
             results[i].processed =
-                infer_prepared_task(std::move(prepared), eng, &results[i].failure);
+                infer_prepared_task(std::move(prepared), eng, &results[i].failure, tile_size_override);
             continue;
         }
 
@@ -922,7 +929,7 @@ auto BatchRunner::infer_prepared_batch(std::vector<PreparedTask>&& batch,
             out.failure.message = "Processing cancelled";
             continue;
         }
-        out.processed = infer_prepared_task(std::move(item.prepared), eng, &out.failure);
+        out.processed = infer_prepared_task(std::move(item.prepared), eng, &out.failure, tile_size_override);
     }
     return results;
 }

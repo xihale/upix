@@ -48,15 +48,40 @@
 namespace upix {
 
 #if NCNN_VULKAN
+namespace detail {
+
 namespace {
 
-// g_vulkan_init_mutex moved to upix::detail (defined in
-// ncnn_gpu_init.cpp); declared extern in ncnn_engine_impl.hpp.
-std::mutex g_vulkan_model_load_mutex;
+struct VulkanDeviceModelLoadMutexRegistry {
+    std::mutex mutex;
+    std::unordered_map<const ncnn::VulkanDevice*, std::shared_ptr<std::mutex>> by_device;
+};
+
+VulkanDeviceModelLoadMutexRegistry& vulkan_device_model_load_mutex_registry() {
+    static VulkanDeviceModelLoadMutexRegistry registry;
+    return registry;
+}
 
 } // namespace
 
-namespace detail {
+std::shared_ptr<std::mutex> acquire_vulkan_device_model_load_mutex(const ncnn::VulkanDevice* vkdev) {
+    if (vkdev == nullptr) {
+        return std::make_shared<std::mutex>();
+    }
+    auto& registry = vulkan_device_model_load_mutex_registry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    auto& entry = registry.by_device[vkdev];
+    if (!entry) {
+        entry = std::make_shared<std::mutex>();
+    }
+    return entry;
+}
+
+void clear_vulkan_device_model_load_mutexes() {
+    auto& registry = vulkan_device_model_load_mutex_registry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.by_device.clear();
+}
 
 namespace {
 
@@ -1475,10 +1500,12 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
             const char* env_value = std::getenv("UPIX_GPU_DISABLE_INT8");
             return env_value != nullptr && std::string(env_value) == "1";
         }();
+        std::shared_ptr<std::mutex> gpu_model_load_mutex;
         std::unique_lock<std::mutex> gpu_model_load_lock;
         if (current_device_ == DeviceType::GPU_VULKAN && vkdev_ != nullptr) {
-            gpu_model_load_lock = std::unique_lock<std::mutex>(g_vulkan_model_load_mutex);
-            LOG_INFO("Engine", "Serializing Vulkan model load to avoid concurrent queue submits");
+            gpu_model_load_mutex = detail::acquire_vulkan_device_model_load_mutex(vkdev_);
+            gpu_model_load_lock = std::unique_lock<std::mutex>(*gpu_model_load_mutex);
+            LOG_INFO("Engine", "Serializing Vulkan model load per device to avoid concurrent queue submits");
             // Cap the blob-allocator VRAM cache (UPIX_GPU_BLOB_BUDGET_MB, 0 =
             // stock ncnn behavior). One-shot per process; must run before any
             // pipeline acquires a blob allocator, so every acquire from every
