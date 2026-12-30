@@ -650,7 +650,18 @@ export function mountInspector({ host, store, actions }) {
   });
 
   let lastSyncedActiveKey = null;
-  store.subscribe(['settings', 'queue', 'activeId', 'models', 'folderExport', 'locale'], ({ settings: s, queue, activeId, models, folderExport }) => {
+  store.subscribe(['settings', 'queue', 'activeId', 'models', 'folderExport', 'locale'], (state, prev) => {
+    const onlyFolderExportChanged = state !== prev
+      && state.folderExport !== prev.folderExport
+      && state.settings === prev.settings
+      && state.queue === prev.queue
+      && state.activeId === prev.activeId
+      && state.models === prev.models
+      && state.locale === prev.locale;
+    if (onlyFolderExportChanged && Boolean(state.folderExport?.active) === Boolean(prev.folderExport?.active)) {
+      return;
+    }
+    const { settings: s, queue, activeId, models, folderExport } = state;
     format.set(s.outputFormat);
     const follow = isFollowOutputFormat(s.outputFormat);
     const active = queue.find(i => i.id === activeId) ?? null;
@@ -794,6 +805,28 @@ export function mountInspector({ host, store, actions }) {
 
   let lastCtaDlKey = null;
   store.subscribe(['queue', 'models', 'settings', 'caps', 'running', 'folderExport', 'downloads', 'activeId', 'bootError', 'locale'], (s, prev) => {
+    const onlyFolderExportTick = s !== prev
+      && s.folderExport !== prev.folderExport
+      && Boolean(s.folderExport?.active)
+      && Boolean(prev.folderExport?.active)
+      && s.queue === prev.queue
+      && s.models === prev.models
+      && s.settings === prev.settings
+      && s.caps === prev.caps
+      && s.running === prev.running
+      && s.downloads === prev.downloads
+      && s.activeId === prev.activeId
+      && s.bootError === prev.bootError
+      && s.locale === prev.locale;
+    if (onlyFolderExportTick) {
+      if (!s.running) {
+        const { current, total } = s.folderExport;
+        const progressLabel = t('inspector.saveToFolderProgress', { current, total });
+        folderBtn.title = progressLabel;
+        text(folderLabel, progressLabel);
+      }
+      return;
+    }
     const m = modelOf(s);
     const dl = m && s.downloads[m.name];
     const downloading = !!dl && !dl.error;
