@@ -595,7 +595,7 @@ auto GifPaletteKdTree::nearest(uint8_t r, uint8_t g, uint8_t b) const noexcept -
         int min_dist;
     };
     std::array<StackEntry, 32> stack{};
-    int sp = 0;
+    size_t sp = 0;
     stack[sp++] = StackEntry{root_, 0};
 
     while (sp > 0) {
