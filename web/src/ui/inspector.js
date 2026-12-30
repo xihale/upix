@@ -10,17 +10,16 @@ import {
   accordion, pickBadge, progressBar, rangeRow, scaleBadge, sceneBadges, section, segmented, selectControl, stackField, switchRow,
 } from './controls.js';
 import { getModelHint, isCuratedPick } from './modelCatalogMeta.js';
-import { mountModelPicker } from './modelPicker.js';
 import { resolveWebModelSource } from '../runtime/model-store.js';
 import { t } from '../i18n/index.js';
-import { DEFAULT_FILENAME_TEMPLATE, formatOutputFilename } from '../runtime/image-io.js';
+import { DEFAULT_FILENAME_TEMPLATE, formatOutputFilename } from '../runtime/filename.js';
 import {
   canCopyImageToClipboard, canSaveToFolder, findOutputSizingError, formatOutputSizingError,
   shouldShowFileConflicts,
 } from '../actions.js';
 import {
   MAX_WEB_EDGE, RESIZE_ERROR_CODES, resolveOutputDimensions,
-} from '../runtime/resize.js';
+} from '../runtime/resize-dimensions.js';
 
 export const FILENAME_TEMPLATE_TOKENS = ['{stem}', '{model}', '{scale}', '{w}', '{h}'];
 
@@ -49,7 +48,41 @@ export function getCopyShortcutText(nav) {
 
 export function mountInspector({ host, store, actions }) {
   host.classList.add('inspector');
-  const picker = mountModelPicker({ store, actions });
+  let picker = null;
+  let pickerPromise = null;
+  let pendingPickerAnchor = null;
+  let pickerOpening = false;
+  const openModelPicker = (anchor) => {
+    if (picker) {
+      picker.open(anchor);
+      return;
+    }
+    pendingPickerAnchor = anchor;
+    if (pickerOpening) return;
+    pickerOpening = true;
+    if (!pickerPromise) {
+      pickerPromise = import('./modelPicker.js')
+        .then(({ mountModelPicker }) => {
+          picker = mountModelPicker({ store, actions });
+          return picker;
+        })
+        .catch((err) => {
+          pickerPromise = null;
+          throw err;
+        });
+    }
+    pickerPromise
+      .then((instance) => {
+        const targetAnchor = pendingPickerAnchor;
+        pendingPickerAnchor = null;
+        pickerOpening = false;
+        instance.open(targetAnchor);
+      })
+      .catch(() => {
+        pendingPickerAnchor = null;
+        pickerOpening = false;
+      });
+  };
   const set = actions.setSettings;
 
   // ── 1. Model ─────────────────────────────────────────────────────────────
@@ -72,7 +105,7 @@ export function mountInspector({ host, store, actions }) {
   const modelTrigger = h('button', {
     type: 'button', class: 'model-trigger', 'aria-haspopup': 'dialog',
     title: t('inspector.selectModelTitle'),
-    onclick: () => picker.open(modelTrigger),
+    onclick: () => openModelPicker(modelTrigger),
   },
   h('span', { class: 'model-main' }, modelName, modelDesc, modelTags),
   icon('chevron-down', 14, 'model-chevron'));
@@ -486,7 +519,7 @@ export function mountInspector({ host, store, actions }) {
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
       if (store.get().tab === 'workbench') {
         event.preventDefault();
-        picker.open(modelTrigger);
+        openModelPicker(modelTrigger);
       }
     }
   });

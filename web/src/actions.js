@@ -7,7 +7,7 @@ import {
 } from './ui/format.js';
 import {
   buildZipEntryName, dedupeArchivePath, getRelativeDir, isIgnoredMetadataFile, sanitizeRelativePath,
-} from './ui/folder-import.js';
+} from './ui/folder-paths.js';
 import { getDemoSample, loadSampleFile } from './sample.js';
 import {
   clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems,
@@ -16,11 +16,11 @@ import {
 import { WasmBootError } from './runtime/wasm-bridge.js';
 import { normalizePowerPreference } from './runtime/backends/probe.js';
 import {
-  appendFilenameSuffix, createThumbnailBlob, formatBatchZipFilename, sanitizeFilename,
-} from './runtime/image-io.js';
+  appendFilenameSuffix, formatBatchZipFilename, sanitizeFilename,
+} from './runtime/filename.js';
 import {
   MAX_OUTPUT_SCALE, MAX_WEB_EDGE, MAX_WEB_PIXELS, RESIZE_ERROR_CODES, resolveOutputDimensions,
-} from './runtime/resize.js';
+} from './runtime/resize-dimensions.js';
 import { formatNumber, t } from './i18n/index.js';
 
 export function formatOutputSizingError(err) {
@@ -387,11 +387,15 @@ export function createActions({
     }
   }
 
+  let cachedCreateThumbnailBlob = null;
   function generateThumbnails(items) {
     return runWithConcurrency(items, probeConcurrency, async (item) => {
       if (disposed || !findItem(item.id)) return;
       try {
-        const blob = await createThumbnailBlob(item.file);
+        if (!cachedCreateThumbnailBlob) {
+          ({ createThumbnailBlob: cachedCreateThumbnailBlob } = await import('./runtime/image-io.js'));
+        }
+        const blob = await cachedCreateThumbnailBlob(item.file);
         const thumbUrl = URL.createObjectURL(blob);
         const live = findItem(item.id);
         if (disposed || !live) {
