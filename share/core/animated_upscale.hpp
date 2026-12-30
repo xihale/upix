@@ -36,19 +36,36 @@ struct AnimatedUpscaleError {
     bool submit_stalled = false;
 };
 
-// Sequential frame-sequence upscale pipeline for animated GIF and WebP inputs.
-// Decodes frames incrementally via AnimatedDecoder, normalizes channels, runs
-// TileProcessor::process_image_u8_multipass + optional post-upscale resize on
-// each composited frame, and encodes incrementally via AnimatedEncoder.
+// Frame-sequence upscale pipeline for animated GIF and WebP inputs.
+// For multi-frame animated outputs, overlaps decode + channel normalization,
+// TileProcessor::process_image_u8_multipass (calling thread), and optional
+// post-upscale resize + AnimatedEncoder::add_frame/finish across bounded
+// frame/byte queues in strict frame order.
 //
 // When `output_format` is a static-only format (not "gif" or "webp"), emits a
-// clear warning, upscales only the first frame, and returns it in
-// `static_first_frame` with `wrote_static_fallback = true`.
+// clear warning, upscales only the first frame synchronously (no worker
+// threads), and returns it in `static_first_frame` with
+// `wrote_static_fallback = true`.
 auto upscale_animated_from_memory(
     std::string_view input_format, std::span<const uint8_t> raw_bytes, std::string_view output_format,
     std::string_view input_label, Engine& engine, const ProcessingConfig& config, const TileConfig& tile_config,
     int model_input_channels, const std::string& sr_xmp,
     std::function<void(const ProcessingProgress&)> progress_callback = {}, const std::atomic<bool>& cancel_flag = {},
     uint64_t max_total_pixels = 0) -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError>;
+
+namespace detail {
+
+using AnimatedResizeFn = std::function<std::expected<Image, ImageError>(
+    const Image& source, int dst_width, int dst_height, ResizeFilter filter)>;
+
+// Internal pipeline entry point used by upscale_animated_from_memory and
+// unit tests to inject mock decoders, encoders, or resize callbacks.
+auto run_animated_upscale_pipeline(
+    AnimatedDecoder& dec, AnimatedEncoder* encoder, bool target_is_animated, std::string_view input_label,
+    Engine& engine, const ProcessingConfig& config, const TileConfig& tile_config, int model_input_channels,
+    std::function<void(const ProcessingProgress&)> progress_callback, const std::atomic<bool>& cancel_flag,
+    AnimatedResizeFn resize_fn = {}) -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError>;
+
+} // namespace detail
 
 } // namespace upix
