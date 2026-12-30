@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -236,6 +237,13 @@ struct Snapshot {
     bool has_batch_root = false;
 };
 
+struct ClipboardImageBuffer {
+    std::string format; // "png", "webp", "jpeg", "avif", "bmp"
+    std::vector<std::uint8_t> bytes;
+};
+
+using ClipboardBmpFallback = std::function<std::optional<upix::Image>(std::span<const std::uint8_t>)>;
+
 // Resolve the default desktop diagnostic logs directory (adjacent to gui-prefs.json).
 std::string defaultLogsDir();
 
@@ -258,6 +266,16 @@ public:
     // Drain queued main-thread tasks; returns true if state changed
     bool pollEvents();
 
+    // Post a callback to run on the main thread during pollEvents()
+    void post(std::function<void()> fn);
+
+    // Spawn a lifecycle-managed background worker joined cleanly on AppState shutdown
+    void spawnWorker(std::function<void(std::shared_ptr<std::atomic<bool>> alive)> fn);
+
+    // Monotonic generation token for coalescing rapid clipboard copy requests
+    std::uint64_t beginClipboardCopyGeneration() noexcept;
+    std::uint64_t clipboardCopyGeneration() const noexcept;
+
     // Fixture states for --shot / preview
     void applyFixture(const std::string& state);
 
@@ -268,6 +286,8 @@ public:
     void addFolderAsync(const std::string& path, bool recursive);
     bool addFromClipboardText(const std::string& text);
     bool addFromClipboardRgba(int width, int height, const std::uint8_t* rgba, std::size_t bytes);
+    void pasteFromClipboardAsync(std::string text, std::vector<ClipboardImageBuffer> images = {},
+                                 ClipboardBmpFallback bmpFallback = {});
     void clearInputs();
     void removeInput(const std::string& path);
     void setActiveInput(int idx);
@@ -356,8 +376,6 @@ private:
     void initRuntime();
     void launchJob(JobRunMode mode, std::uint64_t targetItemId, bool forceOverride,
                    std::optional<upix::OverwritePolicy> overwritePolicyOverride = std::nullopt);
-    void post(std::function<void()> fn);
-    void spawnWorker(std::function<void(std::shared_ptr<std::atomic<bool>> alive)> fn);
     void reapWorkers();
     void rebuildModelGroups();
     void startModelDownload(const std::string& name, std::optional<upix::RemoteModel> prefetched);
@@ -388,6 +406,7 @@ private:
     bool auto_dl_default_attempted_ = false;
     bool fake_mode_ = false;
     std::atomic<bool> gpu_devices_probe_started_{false};
+    std::atomic<std::uint64_t> clipboard_copy_gen_{0};
     std::function<std::vector<upix::DeviceCapability>()> gpu_device_prober_;
 
     std::mutex wakeup_mtx_;
