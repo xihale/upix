@@ -813,10 +813,25 @@ export function mountStage({ host, dropTarget, store, actions }) {
   // ── render from store ────────────────────────────────────────────────────
   let dragDepth = 0;
 
+  let lastRender = null;
   function render() {
-    const { settings, caps, bootError, bootRetrying } = store.get();
+    const { queue, activeId, settings, caps, running, bootError, bootRetrying, locale } = store.get();
+    const item = queue.find(i => i.id === activeId) ?? null;
+    if (
+      lastRender
+      && lastRender.item === item
+      && lastRender.activeId === activeId
+      && lastRender.settings === settings
+      && lastRender.caps === caps
+      && lastRender.running === running
+      && lastRender.bootError === bootError
+      && lastRender.bootRetrying === bootRetrying
+      && lastRender.locale === locale
+    ) {
+      return;
+    }
+    lastRender = { item, activeId, settings, caps, running, bootError, bootRetrying, locale };
     const offline = Boolean(bootError);
-    const item = activeItem();
     const nextState = item ? 'image' : (offline ? 'boot-error' : 'empty');
     host.dataset.state = nextState;
     empty.hidden = nextState !== 'empty';
@@ -954,13 +969,25 @@ export function mountStage({ host, dropTarget, store, actions }) {
     well.dataset.busy = String(item.status === 'processing');
   }
 
+  let lastTelemetry = null;
   function renderTelemetry() {
-    const { progress } = store.get();
-    const item = activeItem();
+    const { queue, activeId, progress, settings, locale } = store.get();
+    const item = queue.find(i => i.id === activeId) ?? null;
     const busy = item?.status === 'processing';
+    const p = busy && progress?.itemId === item.id ? progress : null;
+    if (
+      lastTelemetry
+      && lastTelemetry.item === item
+      && lastTelemetry.activeId === activeId
+      && lastTelemetry.progress === p
+      && lastTelemetry.settings === settings
+      && lastTelemetry.locale === locale
+    ) {
+      return;
+    }
+    lastTelemetry = { item, activeId, progress: p, settings, locale };
     telemetry.hidden = !busy;
     if (!busy) return;
-    const p = progress?.itemId === item.id ? progress : null;
     teleBar.set(p?.percentage ?? 0);
     text(telePhase, p ? phaseLabel(p) : t('stage.preparing'));
     text(telePct, formatPercent(p?.percentage ?? 0));

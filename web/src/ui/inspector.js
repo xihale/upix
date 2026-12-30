@@ -650,10 +650,40 @@ export function mountInspector({ host, store, actions }) {
   });
 
   let lastSyncedActiveKey = null;
-  store.subscribe(['settings', 'queue', 'activeId', 'models', 'folderExport', 'locale'], ({ settings: s, queue, activeId, models, folderExport }) => {
+  let lastOutputPanel = null;
+  store.subscribe(['settings', 'queue', 'activeId', 'models', 'folderExport', 'locale'], ({ settings: s, queue, activeId, models, folderExport, locale }) => {
+    const active = queue.find(i => i.id === activeId) ?? null;
+    const showFileConflicts = shouldShowFileConflicts({
+      canExportFolder: canSaveToFolder(),
+      queueLength: queue.length,
+      exportingFolder: Boolean(folderExport?.active),
+    });
+    const hasQueue = queue.length > 0;
+    if (
+      lastOutputPanel
+      && lastOutputPanel.settings === s
+      && lastOutputPanel.active === active
+      && lastOutputPanel.activeId === activeId
+      && lastOutputPanel.models === models
+      && lastOutputPanel.folderExport === folderExport
+      && lastOutputPanel.locale === locale
+      && lastOutputPanel.showFileConflicts === showFileConflicts
+      && lastOutputPanel.hasQueue === hasQueue
+    ) {
+      return;
+    }
+    lastOutputPanel = {
+      settings: s,
+      active,
+      activeId,
+      models,
+      folderExport,
+      locale,
+      showFileConflicts,
+      hasQueue,
+    };
     format.set(s.outputFormat);
     const follow = isFollowOutputFormat(s.outputFormat);
-    const active = queue.find(i => i.id === activeId) ?? null;
     const activeModel = models.find(m => m.name === s.modelName) ?? null;
     const srcFmt = follow ? inferInputFormat(active) : '';
     const effectiveFmt = follow
@@ -744,11 +774,7 @@ export function mountInspector({ host, store, actions }) {
     fp16.set(s.preferFp16);
     skipUpscaled.set(!s.force);
     conflictSeg.set(s.fileConflictPolicy);
-    conflictField.hidden = !shouldShowFileConflicts({
-      canExportFolder: canSaveToFolder(),
-      queueLength: queue.length,
-      exportingFolder: Boolean(folderExport?.active),
-    });
+    conflictField.hidden = !showFileConflicts;
 
     const tmplVal = s.filenameTemplate ?? DEFAULT_FILENAME_TEMPLATE;
     if (document.activeElement !== templateInput && templateInput.value !== tmplVal) {
@@ -793,7 +819,31 @@ export function mountInspector({ host, store, actions }) {
   });
 
   let lastCtaDlKey = null;
+  let lastCancelLocale = null;
   store.subscribe(['queue', 'models', 'settings', 'caps', 'running', 'folderExport', 'downloads', 'activeId', 'bootError', 'locale'], (s, prev) => {
+    // While a run is active the dock is the cancel control.
+    if (s.running) {
+      if (ctaMode === 'cancel' && lastCancelLocale === s.locale) return;
+      ctaMode = 'cancel';
+      lastCancelLocale = s.locale;
+      lastCtaDlKey = null;
+      cta.classList.add('is-cancel');
+      cta.classList.remove('is-disabled');
+      cta.removeAttribute('aria-disabled');
+      cta.removeAttribute('aria-label');
+      cta.title = t('inspector.cancelTitle');
+      text(ctaLabel, t('common.cancel'));
+      ctaHint.hidden = true;
+      copyBtn.hidden = true;
+      saveBtn.hidden = true;
+      folderBtn.hidden = true;
+      zipBtn.hidden = true;
+      batchExportRow.hidden = true;
+      reupscaleBtn.hidden = true;
+      return;
+    }
+    lastCancelLocale = null;
+
     const m = modelOf(s);
     const dl = m && s.downloads[m.name];
     const downloading = !!dl && !dl.error;
@@ -824,24 +874,6 @@ export function mountInspector({ host, store, actions }) {
         : !s.caps[s.settings.backend]?.available)
       : false;
 
-    // While a run is active the dock is the cancel control.
-    if (s.running) {
-      ctaMode = 'cancel';
-      cta.classList.add('is-cancel');
-      cta.classList.remove('is-disabled');
-      cta.removeAttribute('aria-disabled');
-      cta.removeAttribute('aria-label');
-      cta.title = t('inspector.cancelTitle');
-      text(ctaLabel, t('common.cancel'));
-      ctaHint.hidden = true;
-      copyBtn.hidden = true;
-      saveBtn.hidden = true;
-      folderBtn.hidden = true;
-      zipBtn.hidden = true;
-      batchExportRow.hidden = true;
-      reupscaleBtn.hidden = true;
-      return;
-    }
     cta.classList.remove('is-cancel');
 
     const active = s.queue.find(i => i.id === s.activeId);
