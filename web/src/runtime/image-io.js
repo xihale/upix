@@ -650,6 +650,7 @@ export async function encodeOutputImage(
     signal,
     encodeWorker = null,
     metadata = null,
+    resize = null,
   } = {},
   xmp = '',
 ) {
@@ -671,6 +672,7 @@ export async function encodeOutputImage(
         xmp,
         signal,
         metadata,
+        resize,
       );
       if (workerBytes) {
         return {
@@ -695,6 +697,7 @@ export async function encodeOutputImage(
       jpegSubsampling,
       xmp,
       metadata,
+      resize,
     );
     return {
       blob: new Blob([bytes], { type: 'image/jpeg' }),
@@ -713,6 +716,7 @@ export async function encodeOutputImage(
           channels,
           xmp,
           signal,
+          resize,
         );
         if (workerBytes) {
           return {
@@ -731,6 +735,7 @@ export async function encodeOutputImage(
         height,
         channels,
         xmp,
+        resize,
       );
       return {
         blob: new Blob([bytes], { type: 'image/webp' }),
@@ -794,6 +799,7 @@ export async function encodeOutputImage(
       xmp,
       signal,
       metadata,
+      resize,
     );
     if (workerBytes) {
       return {
@@ -815,6 +821,7 @@ export async function encodeOutputImage(
     pngLevel,
     xmp,
     metadata,
+    resize,
   );
   return {
     blob: new Blob([bytes], { type: 'image/png' }),

@@ -641,3 +641,81 @@ test('loadModel falls back to upix_model_load when streaming ABI exports are abs
   assert.deepEqual(loaded.meta, { scale_factor: 4 });
   assert.equal(live.size, 0);
 });
+
+test('encodePng with resize fuses resize+encode inside WASM memory, frees src before encode, and cleans up on error', () => {
+  const expected = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+  let srcPtrSeen = 0;
+  let dstPtrSeen = 0;
+  let srcFreedBeforeEncode = false;
+  const { bridge, live, setResult, setLastError } = createMockWasmBridge({
+    extraExports: {
+      upix_resize_image_u8(srcPtr, srcLen, sW, sH, dstPtr, dstLen, dW, dH, ch, filter) {
+        srcPtrSeen = srcPtr;
+        dstPtrSeen = dstPtr;
+        assert.equal(srcLen, 4 * 4 * 3);
+        assert.equal(dstLen, 2 * 2 * 3);
+        assert.equal(sW, 4);
+        assert.equal(sH, 4);
+        assert.equal(dW, 2);
+        assert.equal(dH, 2);
+        assert.equal(ch, 3);
+        assert.equal(filter, 1);
+        return 0;
+      },
+      upix_encode_png(pxPtr, pxLen, w, h, c) {
+        assert.equal(pxPtr, dstPtrSeen);
+        assert.equal(pxLen, 2 * 2 * 3);
+        assert.equal(w, 2);
+        assert.equal(h, 2);
+        assert.equal(c, 3);
+        srcFreedBeforeEncode = !live.has(srcPtrSeen);
+        setResult(expected);
+        return 0;
+      },
+    },
+  });
+
+  const out = bridge.encodePng(
+    new Uint8Array(4 * 4 * 3),
+    2,
+    2,
+    3,
+    90,
+    -1,
+    '<x/>',
+    { exif: new Uint8Array([1, 2]), icc: new Uint8Array([3, 4]) },
+    { srcW: 4, srcH: 4, dstW: 2, dstH: 2, filter: 'bicubic' },
+  );
+  assert.deepEqual(out, expected);
+  assert.equal(srcFreedBeforeEncode, true, 'source pixel buffer must be freed before encoding starts');
+  assert.equal(live.size, 0, 'all WASM allocations must be freed after fused encode');
+
+  // Verify cleanup when upix_resize_image_u8 returns an error.
+  const errMock = createMockWasmBridge({
+    extraExports: {
+      upix_resize_image_u8() {
+        errMock.setLastError('resize error: InvalidDimensions');
+        return -1;
+      },
+      upix_encode_png() {
+        assert.fail('encode must not run when resize fails');
+      },
+    },
+  });
+  setLastError('unused');
+  assert.throws(
+    () => errMock.bridge.encodePng(
+      new Uint8Array(4 * 4 * 3),
+      2,
+      2,
+      3,
+      90,
+      -1,
+      '<x/>',
+      null,
+      { srcW: 4, srcH: 4, dstW: 2, dstH: 2, filter: 'lanczos3' },
+    ),
+    /resize error: InvalidDimensions/,
+  );
+  assert.equal(errMock.live.size, 0);
+});

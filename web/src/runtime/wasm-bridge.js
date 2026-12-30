@@ -4,6 +4,11 @@
 // memory grew (`memory.grow`).
 
 import { t } from '../i18n/index.js';
+import { resizeImageU8 as resizeImageU8Js } from './resize.js';
+
+function resizeFilterToCode(filter) {
+  return filter === 'bicubic' ? 1 : 0;
+}
 
 const WASM_SIMD_PROBE = new Uint8Array([
   0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
@@ -272,6 +277,79 @@ export class UpixWasmBridge {
       return fn(payload, xmpBuf, exif, icc);
     } finally {
       this.free(payload.ptr, payload.len);
+      this.free(xmpBuf.ptr, xmpBuf.len);
+      this.free(exif.ptr, exif.len);
+      this.free(icc.ptr, icc.len);
+    }
+  }
+
+  withEncodedPixelsAndMetadata(pixelsU8, width, height, channels, xmp, metadata, resize, fn) {
+    const needsResize = Boolean(
+      resize
+      && resize.srcW > 0
+      && resize.srcH > 0
+      && resize.dstW > 0
+      && resize.dstH > 0
+      && (resize.srcW !== resize.dstW || resize.srcH !== resize.dstH),
+    );
+    if (!needsResize) {
+      return this.withPayloadAndMetadata(pixelsU8, xmp, metadata, (px, x, exif, icc) => (
+        fn(px, width, height, x, exif, icc)
+      ));
+    }
+
+    const { srcW, srcH, dstW, dstH, filter = 'lanczos3' } = resize;
+    if (typeof this.exports?.upix_resize_image_u8 !== 'function') {
+      const resized = resizeImageU8Js(pixelsU8, srcW, srcH, dstW, dstH, channels, filter);
+      return this.withPayloadAndMetadata(resized, xmp, metadata, (px, x, exif, icc) => (
+        fn(px, dstW, dstH, x, exif, icc)
+      ));
+    }
+
+    const srcBytes = srcW * srcH * channels;
+    const dstBytes = dstW * dstH * channels;
+    if (!(pixelsU8 instanceof Uint8Array) || pixelsU8.byteLength < srcBytes) {
+      throw new Error('resizeImageU8 source buffer is smaller than srcW * srcH * channels');
+    }
+
+    let srcAlloc = { ptr: 0, len: 0 };
+    let dstPtr = 0;
+    let xmpBuf = { ptr: 0, len: 0 };
+    let exif = { ptr: 0, len: 0 };
+    let icc = { ptr: 0, len: 0 };
+    try {
+      const srcView = pixelsU8.byteLength === srcBytes ? pixelsU8 : pixelsU8.subarray(0, srcBytes);
+      srcAlloc = this.allocBytes(srcView);
+      dstPtr = this.exports.upix_alloc(dstBytes) >>> 0;
+      if (!dstPtr) {
+        throw new Error(t('runtime.wasmMemAllocFailed', { bytes: dstBytes }));
+      }
+      const rc = this.exports.upix_resize_image_u8(
+        srcAlloc.ptr,
+        srcAlloc.len,
+        srcW,
+        srcH,
+        dstPtr,
+        dstBytes,
+        dstW,
+        dstH,
+        channels,
+        resizeFilterToCode(filter),
+      );
+      if (rc !== 0) {
+        throw new Error(this.readLastError());
+      }
+      // Free source pixels immediately so source and encoded output never coexist in WASM memory.
+      this.free(srcAlloc.ptr, srcAlloc.len);
+      srcAlloc = { ptr: 0, len: 0 };
+
+      xmpBuf = this.allocString(xmp);
+      exif = this.allocBytes(metadata?.exif);
+      icc = this.allocBytes(metadata?.icc);
+      return fn({ ptr: dstPtr, len: dstBytes }, dstW, dstH, xmpBuf, exif, icc);
+    } finally {
+      this.free(srcAlloc.ptr, srcAlloc.len);
+      this.free(dstPtr, dstBytes);
       this.free(xmpBuf.ptr, xmpBuf.len);
       this.free(exif.ptr, exif.len);
       this.free(icc.ptr, icc.len);
@@ -650,6 +728,58 @@ export class UpixWasmBridge {
     }
   }
 
+  resizeImageU8(srcU8, srcW, srcH, dstW, dstH, channels, filter = 'lanczos3') {
+    if (!(srcU8 instanceof Uint8Array)) {
+      throw new Error('resizeImageU8 expects a Uint8Array source buffer');
+    }
+    if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) {
+      throw new Error('resizeImageU8 dimensions must be positive');
+    }
+    if (channels < 1 || channels > 4) {
+      throw new Error(`resizeImageU8 unsupported channel count: ${channels}`);
+    }
+    const srcBytes = srcW * srcH * channels;
+    if (srcU8.byteLength < srcBytes) {
+      throw new Error('resizeImageU8 source buffer is smaller than srcW * srcH * channels');
+    }
+    if (srcW === dstW && srcH === dstH) {
+      return srcU8.slice(0, srcBytes);
+    }
+    if (typeof this.exports?.upix_resize_image_u8 !== 'function') {
+      return resizeImageU8Js(srcU8, srcW, srcH, dstW, dstH, channels, filter);
+    }
+
+    const dstBytes = dstW * dstH * channels;
+    const srcView = srcU8.byteLength === srcBytes ? srcU8 : srcU8.subarray(0, srcBytes);
+    const srcAlloc = this.allocBytes(srcView);
+    const dstPtr = this.exports.upix_alloc(dstBytes) >>> 0;
+    if (!dstPtr) {
+      this.free(srcAlloc.ptr, srcAlloc.len);
+      throw new Error(t('runtime.wasmMemAllocFailed', { bytes: dstBytes }));
+    }
+    try {
+      const rc = this.exports.upix_resize_image_u8(
+        srcAlloc.ptr,
+        srcAlloc.len,
+        srcW,
+        srcH,
+        dstPtr,
+        dstBytes,
+        dstW,
+        dstH,
+        channels,
+        resizeFilterToCode(filter),
+      );
+      if (rc !== 0) {
+        throw new Error(this.readLastError());
+      }
+      return new Uint8Array(this.memory.buffer, dstPtr, dstBytes).slice();
+    } finally {
+      this.free(srcAlloc.ptr, srcAlloc.len);
+      this.free(dstPtr, dstBytes);
+    }
+  }
+
   probeSrMarker(fileBytes) {
     const b = this.allocBytes(fileBytes);
     try {
@@ -704,69 +834,91 @@ export class UpixWasmBridge {
     }
   }
 
-  encodePng(pixelsU8, width, height, channels, quality = 90, pngLevel = -1, xmp = '', metadata = null) {
-    return this.withPayloadAndMetadata(pixelsU8, xmp, metadata, (px, x, exif, icc) => {
-      const rc = this.exports.upix_encode_png(
-        px.ptr,
-        px.len,
-        width,
-        height,
-        channels,
-        quality,
-        pngLevel,
-        x.ptr,
-        x.len,
-        exif.ptr,
-        exif.len,
-        icc.ptr,
-        icc.len,
-      );
-      if (rc !== 0) throw new Error(this.readLastError());
-      return this.readResultBytesView();
-    });
+  encodePng(pixelsU8, width, height, channels, quality = 90, pngLevel = -1, xmp = '', metadata = null, resize = null) {
+    return this.withEncodedPixelsAndMetadata(
+      pixelsU8,
+      width,
+      height,
+      channels,
+      xmp,
+      metadata,
+      resize,
+      (px, outW, outH, x, exif, icc) => {
+        const rc = this.exports.upix_encode_png(
+          px.ptr,
+          px.len,
+          outW,
+          outH,
+          channels,
+          quality,
+          pngLevel,
+          x.ptr,
+          x.len,
+          exif.ptr,
+          exif.len,
+          icc.ptr,
+          icc.len,
+        );
+        if (rc !== 0) throw new Error(this.readLastError());
+        return this.readResultBytesView();
+      },
+    );
   }
 
-  encodeJpeg(pixelsU8, width, height, channels, quality = 92, subsampling = 420, xmp = '', metadata = null) {
-    return this.withPayloadAndMetadata(pixelsU8, xmp, metadata, (px, x, exif, icc) => {
-      const rc = this.exports.upix_encode_jpeg(
-        px.ptr,
-        px.len,
-        width,
-        height,
-        channels,
-        quality,
-        subsampling,
-        x.ptr,
-        x.len,
-        exif.ptr,
-        exif.len,
-        icc.ptr,
-        icc.len,
-      );
-      if (rc !== 0) throw new Error(this.readLastError());
-      return this.readResultBytesView();
-    });
+  encodeJpeg(pixelsU8, width, height, channels, quality = 92, subsampling = 420, xmp = '', metadata = null, resize = null) {
+    return this.withEncodedPixelsAndMetadata(
+      pixelsU8,
+      width,
+      height,
+      channels,
+      xmp,
+      metadata,
+      resize,
+      (px, outW, outH, x, exif, icc) => {
+        const rc = this.exports.upix_encode_jpeg(
+          px.ptr,
+          px.len,
+          outW,
+          outH,
+          channels,
+          quality,
+          subsampling,
+          x.ptr,
+          x.len,
+          exif.ptr,
+          exif.len,
+          icc.ptr,
+          icc.len,
+        );
+        if (rc !== 0) throw new Error(this.readLastError());
+        return this.readResultBytesView();
+      },
+    );
   }
 
-  encodeWebpLossless(pixelsU8, width, height, channels, xmp = '') {
-    const px = this.allocBytes(pixelsU8);
-    const x = this.allocString(xmp);
-    try {
-      const rc = this.exports.upix_encode_webp_lossless(
-        px.ptr,
-        px.len,
-        width,
-        height,
-        channels,
-        x.ptr,
-        x.len,
-      );
-      if (rc !== 0) throw new Error(this.readLastError());
-      return this.readResultBytesView();
-    } finally {
-      this.free(px.ptr, px.len);
-      this.free(x.ptr, x.len);
-    }
+  encodeWebpLossless(pixelsU8, width, height, channels, xmp = '', resize = null) {
+    return this.withEncodedPixelsAndMetadata(
+      pixelsU8,
+      width,
+      height,
+      channels,
+      xmp,
+      null,
+      resize,
+      (px, outW, outH, x) => {
+        const rc = this.exports.upix_encode_webp_lossless(
+          px.ptr,
+          px.len,
+          outW,
+          outH,
+          channels,
+          x.ptr,
+          x.len,
+        );
+        if (rc !== 0) throw new Error(this.readLastError());
+        return this.readResultBytesView();
+      },
+    );
   }
 
   webpAttachMetadata(webpBytes, xmp = '', metadata = null) {
