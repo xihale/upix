@@ -31,6 +31,7 @@ import io.upix.util.StringProvider
 import java.util.LinkedHashMap
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
@@ -47,14 +48,16 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-// One queued output-commit job: the inference result is already in the
-// staging file; the commit (SAF copy / MediaStore insert / filesystem move)
-// runs asynchronously and its bookkeeping is applied at a drain point.
+// One queued output-commit job: the inference result is either in memory
+// (local direct-byte path) or in a staging file (remote path); the commit
+// (SAF copy / MediaStore insert / filesystem write) runs asynchronously and
+// its bookkeeping is applied at a drain point.
 private data class QueuedCommit(
     val item: ResolvedImageInput,
     val outputFile: java.io.File,
     val elapsedMs: Long,
-    val job: Deferred<Result<String>>
+    val job: Deferred<Result<String>>,
+    val releasePayload: () -> Unit = {}
 )
 
 private fun ProcessingTask.clearItemProgress(
@@ -107,7 +110,8 @@ internal class ProcessingRunEngine(
     private val stringProvider: StringProvider,
     private val devicePowerMonitor: DevicePowerSource? = null,
     private val localBatchPacingPolicy: LocalBatchPacingPolicy = LocalBatchPacingPolicy(),
-    private val gpuIdleReleaseScheduler: GpuIdleReleaseScheduler? = null
+    private val gpuIdleReleaseScheduler: GpuIdleReleaseScheduler? = null,
+    private val maxInFlightLocalCommits: Int = DEFAULT_MAX_IN_FLIGHT_LOCAL_COMMITS
 ) {
     @Volatile
     private var activeLocalSession: ImageProcessingSession? = null
@@ -379,13 +383,14 @@ internal class ProcessingRunEngine(
             var remoteSendAheadError: Exception? = null
 
             // 提交（落盘）流水线：commit 是纯文件 IO（SAF copy/MediaStore/
-            // rename），不在 GPU/网络关键路径上。远程路径把它异步入串行通道
-            // （Semaphore(1)，SAF 慢时也不与推理收流抢 IO），成功计数/
-            // pending 移除/checkpoint 一并延后到收割点；批次终态判定前必须
-            // 全量收割，保证 checkpoint 与磁盘一致。取消时未启动的 job 随
-            // scope 终止，暂存文件名是确定性的，下次 run 原地覆盖。
+            // rename），不在 GPU/网络关键路径上。远程与本地路径均将其异步入
+            // 串行通道（Semaphore(1)），成功计数/pending 移除/checkpoint delta
+            // 一并延后到收割点；本地路径额外施加有界在途上限，避免慢存储时
+            // 编码字节在堆上无限积压。批次终态判定前全量收割，保证 checkpoint
+            // 与磁盘一致；取消时仅结算已完成项并立即释放未提交的内存字节缓冲。
             val pendingCommits = mutableListOf<QueuedCommit>()
             val commitLimiter = Semaphore(1)
+            val localCommitCapacity = maxInFlightLocalCommits.coerceAtLeast(1)
             val committedOutputs = LinkedHashSet<String>()
             val committedComparePairs = LinkedHashMap<String, String>()
             var lastCommittedOutputUri: String? = null
@@ -559,42 +564,87 @@ internal class ProcessingRunEngine(
             // failure records the item and discards its staging file. In FIFO
             // order — the commit channel is serial, so completion order equals
             // enqueue order. waitAll=false only reaps what already finished
-            // (per-round opportunity); waitAll=true suspends until every
-            // queued commit is settled (PC-failure exit and terminal state).
-            suspend fun drainCompletedCommits(waitAll: Boolean) {
-                val deltaCompletedUris = mutableListOf<String>()
-                val deltaFailedItems = mutableListOf<ProcessingFailureDetail>()
-                var deltaLastError: String? = null
+            // (per-round opportunity) unless pendingCommits exceeds maxRemaining
+            // (backpressure bound); waitAll=true suspends until every queued
+            // commit is settled (PC-failure exit, thermal pause, terminal state).
+            suspend fun drainCompletedCommits(
+                waitAll: Boolean,
+                maxRemaining: Int = Int.MAX_VALUE
+            ) {
+                var drainedAny = false
                 while (pendingCommits.isNotEmpty()) {
                     val head = pendingCommits.first()
-                    if (!waitAll && !head.job.isCompleted) {
+                    val mustWaitForCapacity = pendingCommits.size > maxRemaining
+                    if (!waitAll && !mustWaitForCapacity && !head.job.isCompleted) {
                         break
                     }
                     pendingCommits.removeAt(0)
-                    val commitResult = head.job.await()
+                    val commitResult = try {
+                        head.job.await()
+                    } finally {
+                        head.releasePayload()
+                    }
+                    var completedUri: String? = null
+                    var failedItem: ProcessingFailureDetail? = null
                     applyCommitOutcome(
                         item = head.item,
                         outputFile = head.outputFile,
                         elapsedMs = head.elapsedMs,
                         commitResult = commitResult,
                         asyncCommit = true,
-                        onCompleted = { deltaCompletedUris += it },
-                        onFailed = { failureDetail ->
-                            deltaLastError = failureDetail.errorMessage
-                            deltaFailedItems += failureDetail
-                        }
+                        onCompleted = { completedUri = it },
+                        onFailed = { failedItem = it }
                     )
-                }
-                if (deltaCompletedUris.isNotEmpty() || deltaFailedItems.isNotEmpty()) {
-                    checkpointRepository.appendCheckpointDelta(
-                        ProcessingCheckpointDelta(
-                            taskId = taskId,
-                            completedUris = deltaCompletedUris,
-                            failedItems = deltaFailedItems,
-                            lastErrorMessage = deltaLastError,
-                            updatedAtEpochMs = System.currentTimeMillis()
+                    if (completedUri != null || failedItem != null) {
+                        drainedAny = true
+                        checkpointRepository.appendCheckpointDelta(
+                            ProcessingCheckpointDelta(
+                                taskId = taskId,
+                                completedUris = listOfNotNull(completedUri),
+                                failedItems = listOfNotNull(failedItem),
+                                lastErrorMessage = failedItem?.errorMessage,
+                                updatedAtEpochMs = System.currentTimeMillis()
+                            )
                         )
-                    )
+                    }
+                }
+                if (drainedAny) {
+                    publishTaskProgress(currentItemName = null, clearRemoteProgress = false)
+                }
+            }
+
+            // On cancellation or unexpected error, record only commits that have
+            // already settled cleanly and immediately cancel/release all other
+            // queued commits and their in-memory byte buffers.
+            suspend fun settleCompletedAndReleasePendingCommits() {
+                var settledAny = false
+                val iterator = pendingCommits.iterator()
+                while (iterator.hasNext()) {
+                    val entry = iterator.next()
+                    iterator.remove()
+                    if (entry.job.isCompleted && !entry.job.isCancelled) {
+                        val commitResult = try {
+                            entry.job.await()
+                        } catch (_: CancellationException) {
+                            entry.releasePayload()
+                            continue
+                        } finally {
+                            entry.releasePayload()
+                        }
+                        settledAny = true
+                        applyCommitOutcome(
+                            item = entry.item,
+                            outputFile = entry.outputFile,
+                            elapsedMs = entry.elapsedMs,
+                            commitResult = commitResult,
+                            asyncCommit = true
+                        )
+                    } else {
+                        entry.releasePayload()
+                        entry.job.cancel()
+                    }
+                }
+                if (settledAny) {
                     publishTaskProgress(currentItemName = null, clearRemoteProgress = false)
                 }
             }
@@ -764,7 +814,11 @@ internal class ProcessingRunEngine(
                         break
                     }
                     // 先收割上一拍已完成的异步 commit:成功计数/进度及时推进。
-                    drainCompletedCommits(waitAll = false)
+                    // 本地路径同时在下一张推理前执行有界背压，避免编码字节无限积压。
+                    drainCompletedCommits(
+                        waitAll = false,
+                        maxRemaining = if (remoteRouting) Int.MAX_VALUE else localCommitCapacity - 1
+                    )
 
                     if (!remoteRouting && processingSession == null) {
                         if (!ensureLocalSessionOpen()) {
@@ -772,6 +826,7 @@ internal class ProcessingRunEngine(
                         }
                     }
 
+                    val completedOrQueuedForProgress = successfulCount + pendingCommits.size
                     viewModel.updateUiState { state ->
                         val currentTask = state.task ?: return@updateUiState state
                         state.copy(
@@ -781,18 +836,26 @@ internal class ProcessingRunEngine(
                                     currentItemName = item.displayName,
                                     pendingItems = pendingByUri.size,
                                     localPhase = if (!remoteRouting) LocalItemPhase.PREPARING else null,
-                                    progress = if (!remoteRouting && successfulCount == 0) {
+                                    progress = if (!remoteRouting && completedOrQueuedForProgress == 0) {
                                         null
                                     } else {
-                                        planner.progressOf(successfulCount, totalItems)
+                                        planner.progressOf(completedOrQueuedForProgress, totalItems)
                                     }
                                 )
                         )
                     }
 
-                    // 输出文件路径推导涉及临时目录创建，归入 IO 调度器。
-                    val outputFile = withContext(ioDispatcher) {
-                        batchOutputRepository.outputFileFor(outputDirectory = outputDirectory, input = item)
+                    // 远程路径需要临时目录承载暂存文件；本地路径直写内存字节，不创建暂存目录。
+                    val outputFile = if (remoteRouting) {
+                        withContext(ioDispatcher) {
+                            batchOutputRepository.outputFileFor(outputDirectory = outputDirectory, input = item)
+                        }
+                    } else {
+                        batchOutputRepository.stagingFileFor(
+                            outputDirectory = outputDirectory,
+                            input = item,
+                            createDirectory = false
+                        )
                     }
 
                     val startedAt = System.currentTimeMillis()
@@ -900,7 +963,7 @@ internal class ProcessingRunEngine(
                             }
                             try {
                                 val result = try {
-                                    sessionForAhead.process(
+                                    sessionForAhead.processToBytes(
                                         input = item,
                                         outputFile = outputFile,
                                         onProgress = { stage, percent, etaSeconds ->
@@ -909,7 +972,7 @@ internal class ProcessingRunEngine(
                                                 stage = stage,
                                                 percent = percent,
                                                 etaSeconds = etaSeconds,
-                                                completedItems = successfulCount,
+                                                completedItems = completedOrQueuedForProgress,
                                                 totalItems = totalItems
                                             )
                                         }
@@ -978,7 +1041,6 @@ internal class ProcessingRunEngine(
                         break
                     }
                     val elapsedMs = System.currentTimeMillis() - startedAt
-                    var localCompletedUri: String? = null
                     var localFailedItem: ProcessingFailureDetail? = null
 
                     if (result.isSuccess) {
@@ -1001,24 +1063,49 @@ internal class ProcessingRunEngine(
                             )
                             pendingCommits.add(queued)
                         } else {
-                            // 本地路径:推理就是瓶颈,保持同步提交。
-                            val commitResult = withContext(ioDispatcher) {
-                                batchOutputRepository.commitOutput(
-                                    outputDirectory = outputDirectory,
-                                    input = item,
-                                    outputFile = outputFile
+                            // 本地路径:校验后的编码字节直交有界异步串行提交通道,
+                            // 与下一张推理重叠;提交完成或取消后立即释放字节数组引用。
+                            val encodedBytes = result.getOrNull()?.encodedBytes
+                            val queued = if (encodedBytes != null) {
+                                val payloadRef = AtomicReference<ByteArray?>(encodedBytes)
+                                QueuedCommit(
+                                    item = item,
+                                    outputFile = outputFile,
+                                    elapsedMs = elapsedMs,
+                                    releasePayload = { payloadRef.set(null) },
+                                    job = async(ioDispatcher) {
+                                        try {
+                                            commitLimiter.withPermit {
+                                                val bytes = payloadRef.getAndSet(null)
+                                                    ?: throw CancellationException("Local output payload released")
+                                                batchOutputRepository.commitOutputBytes(
+                                                    outputDirectory = outputDirectory,
+                                                    input = item,
+                                                    encodedBytes = bytes
+                                                )
+                                            }
+                                        } finally {
+                                            payloadRef.set(null)
+                                        }
+                                    }
+                                )
+                            } else {
+                                QueuedCommit(
+                                    item = item,
+                                    outputFile = outputFile,
+                                    elapsedMs = elapsedMs,
+                                    job = async(ioDispatcher) {
+                                        commitLimiter.withPermit {
+                                            batchOutputRepository.commitOutput(
+                                                outputDirectory = outputDirectory,
+                                                input = item,
+                                                outputFile = outputFile
+                                            )
+                                        }
+                                    }
                                 )
                             }
-                            applyCommitOutcome(
-                                item = item,
-                                outputFile = outputFile,
-                                elapsedMs = elapsedMs,
-                                commitResult = commitResult,
-                                fallbackDestination = result.getOrNull()?.outputFile?.absolutePath
-                                    ?: outputFile.absolutePath,
-                                onCompleted = { localCompletedUri = it },
-                                onFailed = { localFailedItem = it }
-                            )
+                            pendingCommits.add(queued)
                         }
                     } else {
                         val errText = result.exceptionOrNull()?.message
@@ -1033,15 +1120,15 @@ internal class ProcessingRunEngine(
                             "Failed to process ${item.displayName}: $lastError (pending=${pendingByUri.size})"
                         )
                     }
-                    // 远程路径的 checkpoint delta 已随 commit 收割追加(有变化才写);
-                    // 本地路径每轮仅追加当前图的增量 delta，避免 O(N^2) 全量重写。
-                    if (!remoteRouting && (localCompletedUri != null || localFailedItem != null)) {
+                    // 异步 commit 的成功/失败 checkpoint delta 随 drainCompletedCommits 追加;
+                    // 本地推理直接失败的项未进入提交队列，在此立即追加增量 delta。
+                    if (!remoteRouting && localFailedItem != null) {
                         checkpointRepository.appendCheckpointDelta(
                             ProcessingCheckpointDelta(
                                 taskId = taskId,
-                                completedUris = listOfNotNull(localCompletedUri),
-                                failedItems = listOfNotNull(localFailedItem),
-                                lastErrorMessage = localFailedItem?.errorMessage,
+                                completedUris = emptyList(),
+                                failedItems = listOf(localFailedItem),
+                                lastErrorMessage = localFailedItem.errorMessage,
                                 updatedAtEpochMs = System.currentTimeMillis()
                             )
                         )
@@ -1161,8 +1248,10 @@ internal class ProcessingRunEngine(
                 }
             } catch (cancellationException: CancellationException) {
                 // The coroutine is already cancelled; wrap in NonCancellable so
-                // the final checkpoint still reaches disk before rethrowing.
+                // settled commits are recorded, queued byte buffers are released,
+                // and the final checkpoint still reaches disk before rethrowing.
                 withContext(NonCancellable) {
+                    settleCompletedAndReleasePendingCommits()
                     flushQueueOutputUris()
                     try {
                         saveCheckpointSnapshot()
@@ -1179,6 +1268,7 @@ internal class ProcessingRunEngine(
                 val errorMessage = throwable.message
                     ?: stringProvider.getString(R.string.processing_error_unknown_failure)
                 lastError = errorMessage
+                settleCompletedAndReleasePendingCommits()
                 flushQueueOutputUris()
                 try {
                     saveCheckpointSnapshot()
@@ -1764,5 +1854,6 @@ internal class ProcessingRunEngine(
         // than the phone could be about the PC's GPU/VRAM).
         private const val DISTRIBUTED_TILE_SIZE = 0
         private const val DISTRIBUTED_TILE_OVERLAP = 16
+        internal const val DEFAULT_MAX_IN_FLIGHT_LOCAL_COMMITS = 2
     }
 }

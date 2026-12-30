@@ -27,7 +27,29 @@ data class NativeProcessResult(
     val inputHeight: Int,
     val outputWidth: Int,
     val outputHeight: Int,
-)
+    val encodedBytes: ByteArray? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is NativeProcessResult) return false
+        return outputFile == other.outputFile &&
+            inputWidth == other.inputWidth &&
+            inputHeight == other.inputHeight &&
+            outputWidth == other.outputWidth &&
+            outputHeight == other.outputHeight &&
+            encodedBytes.contentEquals(other.encodedBytes)
+    }
+
+    override fun hashCode(): Int {
+        var result = outputFile.hashCode()
+        result = 31 * result + inputWidth
+        result = 31 * result + inputHeight
+        result = 31 * result + outputWidth
+        result = 31 * result + outputHeight
+        result = 31 * result + (encodedBytes?.contentHashCode() ?: 0)
+        return result
+    }
+}
 
 internal interface NativeEngineBackend {
     fun init(deviceType: Int): Long
@@ -823,6 +845,24 @@ class NativeImageProcessingRepository internal constructor(
             input: ResolvedImageInput,
             outputFile: File,
             onProgress: ((stage: Int, percent: Int, etaSeconds: Int) -> Unit)?
+        ): Result<NativeProcessResult> = processToBytes(input, outputFile, onProgress).mapCatching { result ->
+            if (cancelRequested) {
+                throw CancellationException("Local processing canceled")
+            }
+            val encodedBytes = requireNotNull(result.encodedBytes) {
+                "Encoded output bytes missing for ${input.displayName}"
+            }
+            writeOutputBytes(
+                file = outputFile,
+                encodedBytes = encodedBytes
+            )
+            result.copy(encodedBytes = null)
+        }
+
+        override fun processToBytes(
+            input: ResolvedImageInput,
+            outputFile: File,
+            onProgress: ((stage: Int, percent: Int, etaSeconds: Int) -> Unit)?
         ): Result<NativeProcessResult> = runCatching {
             if (cancelRequested) {
                 throw CancellationException("Local processing canceled")
@@ -970,17 +1010,13 @@ class NativeImageProcessingRepository internal constructor(
                 throw CancellationException("Local processing canceled")
             }
 
-            writeOutputBytes(
-                file = outputFile,
-                encodedBytes = outputBytes
-            )
-
             NativeProcessResult(
                 outputFile = outputFile,
                 inputWidth = decoded.width,
                 inputHeight = decoded.height,
                 outputWidth = outputWidth,
                 outputHeight = outputHeight,
+                encodedBytes = outputBytes,
             )
         }
 
