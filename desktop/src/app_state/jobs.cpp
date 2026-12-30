@@ -95,37 +95,24 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         const bool paramExists = fs::exists(fs::path(modelsDir) / (snap_.model + ".param"));
         const bool binExists = fs::exists(fs::path(modelsDir) / (snap_.model + ".bin"));
         if (!paramExists || !binExists) {
-            std::vector<std::string> prevOutputs;
-            if (mode != JobRunMode::All) {
-                prevOutputs = std::move(snap_.job.outputs);
-            }
-            snap_.job = JobState{};
-            if (mode != JobRunMode::All) {
-                snap_.job.outputs = std::move(prevOutputs);
-            }
+            resetJobState(/*preserveOutputs=*/mode != JobRunMode::All);
             snap_.job.phase = JobPhase::Error;
             snap_.job.missing_model = snap_.model;
             snap_.job.message = upix::i18n::fmt(upix::i18n::Key::JobErrMissingModelFmt, snap_.model);
             snap_.job.diag_detail = upix::i18n::tr(upix::i18n::Key::JobErrMissingModelDetail);
             for (size_t idx : targetIndices) {
-                auto& inp = snap_.inputs[idx];
-                inp.status_kind = 3;
-                inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusMissingModel);
-                inp.error_message = snap_.job.message;
-                inp.error_detail = snap_.job.diag_detail;
+                mutateInputItem(idx, [&](InputItem& inp) {
+                    inp.status_kind = 3;
+                    inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusMissingModel);
+                    inp.error_message = snap_.job.message;
+                    inp.error_detail = snap_.job.diag_detail;
+                });
             }
             publishLocked();
             return;
         }
 
-        std::vector<std::string> prevOutputs;
-        if (mode != JobRunMode::All) {
-            prevOutputs = std::move(snap_.job.outputs);
-        }
-        snap_.job = JobState{};
-        if (mode != JobRunMode::All) {
-            snap_.job.outputs = std::move(prevOutputs);
-        }
+        resetJobState(/*preserveOutputs=*/mode != JobRunMode::All);
         snap_.job.phase = JobPhase::Running;
         snap_.job.total = static_cast<int>(targetIndices.size());
         snap_.job.index = 1;
@@ -135,9 +122,9 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
             probeCfg.use_gpu = true;
             probeCfg.gpu_id = snap_.gpu_id;
             probeCfg.auto_multi_gpu = snap_.auto_multi_gpu;
-            probeCfg.gpu_ids = snap_.gpu_ids;
+            probeCfg.gpu_ids = snap_.gpu_ids.vec();
             if (!snap_.gpu_devices.empty()) {
-                if (auto targets = upix::resolve_batch_gpu_targets(probeCfg, snap_.gpu_devices);
+                if (auto targets = upix::resolve_batch_gpu_targets(probeCfg, snap_.gpu_devices.vec());
                     targets.has_value() && !targets->empty()) {
                     snap_.job.active_gpu_workers = static_cast<int>(targets->size());
                 } else {
@@ -152,19 +139,22 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
             snap_.job.active_gpu_workers = 0;
         }
         for (size_t idx : targetIndices) {
-            auto& inp = snap_.inputs[idx];
-            inp.status_kind = 0;
-            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
-            inp.output_path.clear();
-            inp.skipped = false;
-            inp.skip_reason = upix::SkipReason::AlreadySuperResolved;
-            inp.sr_model.clear();
-            inp.sr_scale = 0;
-            inp.error_message.clear();
-            inp.error_detail.clear();
+            mutateInputItem(idx, [](InputItem& inp) {
+                inp.status_kind = 0;
+                inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
+                inp.output_path.clear();
+                inp.skipped = false;
+                inp.skip_reason = upix::SkipReason::AlreadySuperResolved;
+                inp.sr_model.clear();
+                inp.sr_scale = 0;
+                inp.error_message.clear();
+                inp.error_detail.clear();
+            });
         }
-        snap_.inputs[targetIndices.front()].status_kind = 1;
-        snap_.inputs[targetIndices.front()].status_text = upix::i18n::tr(upix::i18n::Key::StatusInferring);
+        mutateInputItem(targetIndices.front(), [](InputItem& inp) {
+            inp.status_kind = 1;
+            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusInferring);
+        });
         runSnap = snap_;
         publishLocked();
     }
@@ -198,7 +188,7 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
         req.config.gpu_id = runSnap.gpu ? runSnap.gpu_id : -1;
         req.config.auto_multi_gpu = runSnap.gpu && runSnap.auto_multi_gpu;
         if (runSnap.gpu && !runSnap.auto_multi_gpu) {
-            req.config.gpu_ids = runSnap.gpu_ids;
+            req.config.gpu_ids = runSnap.gpu_ids.vec();
         }
         req.config.auto_tile_size = (runSnap.tile_size <= 0);
         req.config.tile_size = (runSnap.tile_size > 0) ? runSnap.tile_size : 256;
@@ -272,12 +262,13 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                         lastGatherErr = err;
                         post([this, idx, err]() {
                             if (idx < snap_.inputs.size()) {
-                                snap_.inputs[idx].status_kind = 3;
-                                snap_.inputs[idx].status_text = upix::i18n::tr(upix::i18n::Key::StatusError);
-                                snap_.inputs[idx].error_message = upix::i18n::tr(upix::i18n::Key::JobErrReadDir);
-                                snap_.inputs[idx].error_detail = err.empty()
-                                    ? upix::i18n::tr(upix::i18n::Key::JobErrReadDir)
-                                    : err;
+                                mutateInputItem(idx, [&](InputItem& item) {
+                                    item.status_kind = 3;
+                                    item.status_text = upix::i18n::tr(upix::i18n::Key::StatusError);
+                                    item.error_message = upix::i18n::tr(upix::i18n::Key::JobErrReadDir);
+                                    item.error_detail =
+                                        err.empty() ? upix::i18n::tr(upix::i18n::Key::JobErrReadDir) : err;
+                                });
                             }
                             if (!err.empty()) snap_.job.diag_detail = err;
                         });
@@ -325,14 +316,17 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                 for (size_t idx : targetIndices) {
                     if (idx < snap_.inputs.size() &&
                         (snap_.inputs[idx].status_kind == 0 || snap_.inputs[idx].status_kind == 1)) {
-                        snap_.inputs[idx].status_kind = 3;
-                        snap_.inputs[idx].status_text = upix::i18n::tr(upix::i18n::Key::StatusError);
-                        if (snap_.inputs[idx].error_detail.empty()) {
-                            snap_.inputs[idx].error_detail = !lastGatherErr.empty()
-                                ? lastGatherErr
-                                : upix::i18n::tr(hadGatherError ? upix::i18n::Key::JobErrReadDir
-                                                                : upix::i18n::Key::JobErrInferFailed);
-                        }
+                        mutateInputItem(idx, [&](InputItem& inp) {
+                            inp.status_kind = 3;
+                            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusError);
+                            if (inp.error_detail.empty()) {
+                                inp.error_detail =
+                                    !lastGatherErr.empty()
+                                        ? lastGatherErr
+                                        : upix::i18n::tr(hadGatherError ? upix::i18n::Key::JobErrReadDir
+                                                                        : upix::i18n::Key::JobErrInferFailed);
+                            }
+                        });
                     }
                 }
                 std::size_t totalSucceeded = 0;
@@ -390,10 +384,12 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                 snap_.job.percent = 0;
                 if (idxCopy < snap_.inputs.size()) {
                     if (!snap_.inputs[idxCopy].is_dir || snap_.inputs[idxCopy].status_kind != 3) {
-                        snap_.inputs[idxCopy].status_kind = 1;
-                        snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusInferring);
-                        snap_.inputs[idxCopy].error_message.clear();
-                        snap_.inputs[idxCopy].error_detail.clear();
+                        mutateInputItem(idxCopy, [](InputItem& inp) {
+                            inp.status_kind = 1;
+                            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusInferring);
+                            inp.error_message.clear();
+                            inp.error_detail.clear();
+                        });
                     }
                 }
             });
@@ -451,9 +447,7 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                 inDims = upix::Image::probe_dimensions(runSnap.inputs[idxCopy].path);
             }
             post([this, finalOut, szStr, idxCopy, itemSec, outDims, inDims, savedInfo]() {
-                if (std::find(snap_.job.outputs.begin(), snap_.job.outputs.end(), finalOut) == snap_.job.outputs.end()) {
-                    snap_.job.outputs.push_back(finalOut);
-                }
+                appendJobOutput(finalOut);
                 if (!szStr.empty()) snap_.job.out_size_str = szStr;
                 if (outDims) {
                     snap_.job.out_w = outDims->first;
@@ -464,26 +458,28 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                     snap_.job.in_h = inDims->second;
                 }
                 if (idxCopy < snap_.inputs.size()) {
-                    snap_.inputs[idxCopy].output_path = finalOut;
-                    snap_.inputs[idxCopy].skipped = false;
-                    snap_.inputs[idxCopy].skip_reason = upix::SkipReason::AlreadySuperResolved;
-                    snap_.inputs[idxCopy].wrote_static_fallback = savedInfo.wrote_static_fallback;
-                    snap_.inputs[idxCopy].output_frame_count = savedInfo.frame_count;
-                    snap_.inputs[idxCopy].error_message.clear();
-                    snap_.inputs[idxCopy].error_detail.clear();
-                    if (inDims) {
-                        snap_.inputs[idxCopy].width = inDims->first;
-                        snap_.inputs[idxCopy].height = inDims->second;
-                    }
-                    if (!snap_.inputs[idxCopy].is_dir) {
-                        snap_.inputs[idxCopy].status_kind = 2;
-                        snap_.inputs[idxCopy].status_text =
-                            savedInfo.wrote_static_fallback ? upix::i18n::tr(upix::i18n::Key::StatusStaticFallback)
-                                                            : upix::i18n::fmt(upix::i18n::Key::StatusDoneFmt, itemSec);
-                    } else if (snap_.inputs[idxCopy].status_kind != 3) {
-                        snap_.inputs[idxCopy].status_kind = 2;
-                        snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusBatchDone);
-                    }
+                    mutateInputItem(idxCopy, [&](InputItem& inp) {
+                        inp.output_path = finalOut;
+                        inp.skipped = false;
+                        inp.skip_reason = upix::SkipReason::AlreadySuperResolved;
+                        inp.wrote_static_fallback = savedInfo.wrote_static_fallback;
+                        inp.output_frame_count = savedInfo.frame_count;
+                        inp.error_message.clear();
+                        inp.error_detail.clear();
+                        if (inDims) {
+                            inp.width = inDims->first;
+                            inp.height = inDims->second;
+                        }
+                        if (!inp.is_dir) {
+                            inp.status_kind = 2;
+                            inp.status_text = savedInfo.wrote_static_fallback
+                                                  ? upix::i18n::tr(upix::i18n::Key::StatusStaticFallback)
+                                                  : upix::i18n::fmt(upix::i18n::Key::StatusDoneFmt, itemSec);
+                        } else if (inp.status_kind != 3) {
+                            inp.status_kind = 2;
+                            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusBatchDone);
+                        }
+                    });
                 }
                 if (savedInfo.wrote_static_fallback) {
                     assignNotice(upix::i18n::tr(upix::i18n::Key::NoticeStaticFallback), NoticeSeverity::Warning);
@@ -512,14 +508,16 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
             }
             post([this, idxCopy, reason, srModel = std::move(srModel), srScale]() {
                 if (idxCopy < snap_.inputs.size() && !snap_.inputs[idxCopy].is_dir) {
-                    snap_.inputs[idxCopy].status_kind = 2;
-                    snap_.inputs[idxCopy].skipped = true;
-                    snap_.inputs[idxCopy].skip_reason = reason;
-                    snap_.inputs[idxCopy].error_message.clear();
-                    snap_.inputs[idxCopy].error_detail.clear();
-                    snap_.inputs[idxCopy].sr_model = srModel;
-                    snap_.inputs[idxCopy].sr_scale = srScale;
-                    snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusSkipped);
+                    mutateInputItem(idxCopy, [&](InputItem& inp) {
+                        inp.status_kind = 2;
+                        inp.skipped = true;
+                        inp.skip_reason = reason;
+                        inp.error_message.clear();
+                        inp.error_detail.clear();
+                        inp.sr_model = srModel;
+                        inp.sr_scale = srScale;
+                        inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusSkipped);
+                    });
                 }
             });
         };
@@ -532,14 +530,16 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
             }
             post([this, idxCopy, reason]() {
                 if (idxCopy < snap_.inputs.size()) {
-                    snap_.inputs[idxCopy].status_kind = 3;
-                    snap_.inputs[idxCopy].status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
-                    snap_.inputs[idxCopy].error_message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
-                    if (!reason.empty()) {
-                        snap_.inputs[idxCopy].error_detail = reason;
-                    } else if (snap_.inputs[idxCopy].error_detail.empty()) {
-                        snap_.inputs[idxCopy].error_detail = upix::i18n::tr(upix::i18n::Key::JobErrInferDetail);
-                    }
+                    mutateInputItem(idxCopy, [&](InputItem& inp) {
+                        inp.status_kind = 3;
+                        inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
+                        inp.error_message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
+                        if (!reason.empty()) {
+                            inp.error_detail = reason;
+                        } else if (inp.error_detail.empty()) {
+                            inp.error_detail = upix::i18n::tr(upix::i18n::Key::JobErrInferDetail);
+                        }
+                    });
                 }
                 if (!reason.empty()) snap_.job.diag_detail = reason;
             });
@@ -559,8 +559,10 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                 for (size_t idx : targetIndices) {
                     if (idx < snap_.inputs.size() &&
                         (snap_.inputs[idx].status_kind == 1 || snap_.inputs[idx].status_kind == 0)) {
-                        snap_.inputs[idx].status_kind = 0;
-                        snap_.inputs[idx].status_text = upix::i18n::tr(upix::i18n::Key::StatusCancelled);
+                        mutateInputItem(idx, [](InputItem& inp) {
+                            inp.status_kind = 0;
+                            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusCancelled);
+                        });
                     }
                 }
             });
@@ -590,32 +592,37 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                 for (size_t idx : targetIndices) {
                     if (idx < snap_.inputs.size() &&
                         (snap_.inputs[idx].status_kind == 1 || snap_.inputs[idx].status_kind == 0)) {
-                        snap_.inputs[idx].status_kind = 3;
-                        snap_.inputs[idx].status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
-                        if (snap_.inputs[idx].error_message.empty()) {
-                            snap_.inputs[idx].error_message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
-                        }
-                        if (snap_.inputs[idx].error_detail.empty()) {
-                            snap_.inputs[idx].error_detail = snap_.job.diag_detail;
-                        }
+                        mutateInputItem(idx, [&](InputItem& inp) {
+                            inp.status_kind = 3;
+                            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
+                            if (inp.error_message.empty()) {
+                                inp.error_message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
+                            }
+                            if (inp.error_detail.empty()) {
+                                inp.error_detail = snap_.job.diag_detail;
+                            }
+                        });
                     }
                 }
                 if (failIdx < snap_.inputs.size() && snap_.inputs[failIdx].status_kind == 0) {
-                    snap_.inputs[failIdx].status_kind = 3;
-                    snap_.inputs[failIdx].status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
-                    if (snap_.inputs[failIdx].error_message.empty()) {
-                        snap_.inputs[failIdx].error_message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
-                    }
-                    if (snap_.inputs[failIdx].error_detail.empty()) {
-                        snap_.inputs[failIdx].error_detail = snap_.job.diag_detail;
-                    }
+                    mutateInputItem(failIdx, [&](InputItem& inp) {
+                        inp.status_kind = 3;
+                        inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
+                        if (inp.error_message.empty()) {
+                            inp.error_message = upix::i18n::tr(upix::i18n::Key::JobErrInferFailed);
+                        }
+                        if (inp.error_detail.empty()) {
+                            inp.error_detail = snap_.job.diag_detail;
+                        }
+                    });
                 }
             } else {
                 for (size_t idx : targetIndices) {
                     if (idx >= snap_.inputs.size()) continue;
-                    auto& inp = snap_.inputs[idx];
+                    const int statusKind = snap_.inputs[idx].status_kind;
+                    if (statusKind != 1 && statusKind != 0) continue;
                     if (batchPartialFailure) {
-                        if (inp.status_kind == 1 || inp.status_kind == 0) {
+                        mutateInputItem(idx, [&](InputItem& inp) {
                             inp.status_kind = 3;
                             inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusFailed);
                             if (inp.error_message.empty()) {
@@ -626,14 +633,16 @@ void AppState::launchJob(JobRunMode mode, std::uint64_t targetItemId, bool force
                                     ? upix::i18n::tr(upix::i18n::Key::JobErrInferDetail)
                                     : snap_.job.diag_detail;
                             }
-                        }
-                    } else if (inp.status_kind == 1 || inp.status_kind == 0) {
-                        inp.status_kind = 2;
-                        inp.error_detail.clear();
-                        if (inp.status_text == upix::i18n::tr(upix::i18n::Key::StatusInferring) ||
-                            inp.status_text == upix::i18n::tr(upix::i18n::Key::StatusPending)) {
-                            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusDone);
-                        }
+                        });
+                    } else {
+                        mutateInputItem(idx, [](InputItem& inp) {
+                            inp.status_kind = 2;
+                            inp.error_detail.clear();
+                            if (inp.status_text == upix::i18n::tr(upix::i18n::Key::StatusInferring) ||
+                                inp.status_text == upix::i18n::tr(upix::i18n::Key::StatusPending)) {
+                                inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusDone);
+                            }
+                        });
                     }
                 }
             }
@@ -691,14 +700,7 @@ void AppState::dismissError() {
     snap_.job.message.clear();
     snap_.job.diag_detail.clear();
     snap_.job.missing_model.clear();
-    for (auto& inp : snap_.inputs) {
-        if (inp.status_kind == 3) {
-            inp.status_kind = 0;
-            inp.status_text = upix::i18n::tr(upix::i18n::Key::StatusPending);
-            inp.error_message.clear();
-            inp.error_detail.clear();
-        }
-    }
+    resetFailedInputsLocked();
     publishLocked();
 }
 

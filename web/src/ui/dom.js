@@ -45,18 +45,21 @@ export function text(el, value) {
  * Keyed list reconciliation. `create(item)` returns `{ el, update(item) }`;
  * existing rows are updated in place so focus, hover and scroll survive.
  */
-export function reconcile(parent, items, getKey, create, cache) {
+export function reconcile(parent, items, getKey, create, cache, shouldUpdate) {
   const seen = new Set();
   let cursor = parent.firstElementChild;
   for (const item of items) {
     const key = getKey(item);
     seen.add(key);
     let row = cache.get(key);
-    if (!row) {
+    const created = !row;
+    if (created) {
       row = create(item);
       cache.set(key, row);
     }
-    row.update(item);
+    if (created || !shouldUpdate || shouldUpdate(item, row)) {
+      row.update(item);
+    }
     if (row.el === cursor) cursor = cursor.nextElementSibling;
     else parent.insertBefore(row.el, cursor);
   }

@@ -804,6 +804,20 @@ auto Image::save(const std::filesystem::path& path, int quality, const std::stri
                                           effective_meta, opts);
     }
 
+    if (fmt == "tif" || fmt == "tiff") {
+        return detail::save_tiff_streaming(*this, path, xmp, effective_meta, opts);
+    }
+
+    if (fmt == "bmp") {
+        if (opts.bit_depth == BitDepth::Bit16) {
+            LOG_WARNING("Image",
+                        "16-bit output requested (--bit-depth 16) is not supported for '{}' format; "
+                        "falling back to 8-bit",
+                        fmt);
+        }
+        return detail::save_bmp_streaming(*this, path);
+    }
+
     auto encoded = save_to_memory(path.extension().string(), quality, xmp, opts, effective_meta);
     if (!encoded.has_value()) {
         return std::unexpected(encoded.error());

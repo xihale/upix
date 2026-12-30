@@ -599,7 +599,237 @@ void test_encoder_rejects_bad_feeds(const std::filesystem::path& dir) {
                                                img.width, img.height, 2, 90, {}, {});
         CHECK(enc == nullptr);
     }
+
+    // supports_format contract across supported and unsupported formats.
+    CHECK(StreamingImageEncoder::supports_format("png"));
+    CHECK(StreamingImageEncoder::supports_format(".PNG"));
+    CHECK(StreamingImageEncoder::supports_format("jpg"));
+    CHECK(StreamingImageEncoder::supports_format("jpeg"));
+    CHECK(StreamingImageEncoder::supports_format("bmp"));
+    CHECK(StreamingImageEncoder::supports_format(".BMP"));
+#ifdef UPIX_WITH_TIFF
+    CHECK(StreamingImageEncoder::supports_format("tif"));
+    CHECK(StreamingImageEncoder::supports_format(".TIFF"));
+#else
+    CHECK(!StreamingImageEncoder::supports_format("tif"));
+    CHECK(!StreamingImageEncoder::supports_format("tiff"));
+#endif
+    CHECK(!StreamingImageEncoder::supports_format("webp"));
+    CHECK(!StreamingImageEncoder::supports_format("avif"));
+    CHECK(!StreamingImageEncoder::supports_format("gif"));
+
+    // BMP out-of-order, incomplete, and 16-bit mismatch feeds fail & clean up.
+    {
+        const auto sub = dir / "bad_bmp";
+        std::filesystem::create_directories(sub);
+        const auto path = sub / "bad_order.bmp";
+        auto enc = StreamingImageEncoder::open(path, "bmp", img.width, img.height,
+                                               img.channels, 90, {}, {});
+        CHECK(enc != nullptr);
+        enc->write_rows(4, 3, img.pixels.data() + 4 * img.width * img.channels);
+        CHECK(!enc->finish().has_value());
+        enc.reset();
+        CHECK(std::filesystem::is_empty(sub));
+    }
+    {
+        const auto sub = dir / "incomplete_bmp";
+        std::filesystem::create_directories(sub);
+        const auto path = sub / "incomplete.bmp";
+        auto enc = StreamingImageEncoder::open(path, "bmp", img.width, img.height,
+                                               img.channels, 90, {}, {});
+        CHECK(enc != nullptr);
+        enc->write_rows(0, 4, img.pixels.data());
+        CHECK(!enc->finish().has_value());
+        enc.reset();
+        CHECK(std::filesystem::is_empty(sub));
+    }
+    {
+        const auto sub = dir / "u16_bmp";
+        std::filesystem::create_directories(sub);
+        // 16-bit BMP open returns nullptr (8-bit only)
+        CHECK(StreamingImageEncoder::open(sub / "u16.bmp", "bmp", img.width, img.height,
+                                          img.channels, 90, {}, {}, {}, 16) == nullptr);
+        // Feeding write_rows_u16 to an 8-bit BMP writer poisons and cleans up.
+        const auto path = sub / "mismatch.bmp";
+        auto enc = StreamingImageEncoder::open(path, "bmp", img.width, img.height,
+                                               img.channels, 90, {}, {}, {}, 8);
+        CHECK(enc != nullptr);
+        std::vector<uint16_t> u16_band(static_cast<size_t>(img.width) * 4u * static_cast<size_t>(img.channels), 0);
+        enc->write_rows_u16(0, 4, u16_band.data());
+        CHECK(!enc->finish().has_value());
+        enc.reset();
+        CHECK(std::filesystem::is_empty(sub));
+    }
+
+#ifdef UPIX_WITH_TIFF
+    // TIFF out-of-order, incomplete, and bit-depth mismatch feeds fail & clean up.
+    {
+        const auto sub = dir / "bad_tiff";
+        std::filesystem::create_directories(sub);
+        const auto path = sub / "bad_order.tiff";
+        auto enc = StreamingImageEncoder::open(path, "tiff", img.width, img.height,
+                                               img.channels, 90, {}, {});
+        CHECK(enc != nullptr);
+        enc->write_rows(3, 4, img.pixels.data() + 3 * img.width * img.channels);
+        CHECK(!enc->finish().has_value());
+        enc.reset();
+        CHECK(std::filesystem::is_empty(sub));
+    }
+    {
+        const auto sub = dir / "incomplete_tiff";
+        std::filesystem::create_directories(sub);
+        const auto path = sub / "incomplete.tif";
+        auto enc = StreamingImageEncoder::open(path, "tif", img.width, img.height,
+                                               img.channels, 90, {}, {});
+        CHECK(enc != nullptr);
+        enc->write_rows(0, 5, img.pixels.data());
+        CHECK(!enc->finish().has_value());
+        enc.reset();
+        CHECK(std::filesystem::is_empty(sub));
+    }
+    {
+        const auto sub = dir / "mismatch_tiff";
+        std::filesystem::create_directories(sub);
+        const auto path = sub / "mismatch.tiff";
+        auto enc = StreamingImageEncoder::open(path, "tiff", img.width, img.height,
+                                               img.channels, 90, {}, {}, {}, 16);
+        CHECK(enc != nullptr);
+        enc->write_rows(0, 4, img.pixels.data());
+        auto fin = enc->finish();
+        CHECK(!fin.has_value());
+        CHECK(fin.error().code == 3);
+        enc.reset();
+        CHECK(std::filesystem::is_empty(sub));
+    }
+#endif
 }
+
+void test_bmp_band_parity(const std::filesystem::path& dir) {
+    // Odd width (61) exercises 4-byte row padding on 24-bit (1/3 ch) and
+    // BITMAPV4HEADER on 32-bit (2/4 ch).
+    for (int ch : {1, 2, 3, 4}) {
+        const SyntheticImage syn = SyntheticImage::make(61, 37, ch);
+        const Image img = syn.to_image();
+
+        auto ref_mem = detail::save_bmp_to_memory(img);
+        CHECK(ref_mem.has_value());
+
+        const auto stream_path = dir / ("banded_c" + std::to_string(ch) + ".bmp");
+        auto enc = StreamingImageEncoder::open(stream_path, "bmp", img.width(), img.height(),
+                                               ch, 90, kXmp, {});
+        CHECK(enc != nullptr);
+        constexpr int kBandRows = 7;
+        const size_t row_bytes = static_cast<size_t>(img.width()) * static_cast<size_t>(ch);
+        for (int y0 = 0; y0 < img.height(); y0 += kBandRows) {
+            const int rows = std::min(kBandRows, img.height() - y0);
+            enc->write_rows(y0, rows, syn.pixels.data() + static_cast<size_t>(y0) * row_bytes);
+        }
+        auto finished = enc->finish();
+        CHECK(finished.has_value());
+
+        // Wire-format parity: streamed BMP is byte-identical to save_bmp_to_memory.
+        const auto streamed_bytes = read_file_bytes(stream_path);
+        CHECK(streamed_bytes == *ref_mem);
+
+        auto dec = Image::load(stream_path);
+        CHECK(dec.has_value());
+        CHECK(dec->width() == img.width() && dec->height() == img.height());
+        if (ch == 3 || ch == 4) {
+            CHECK(dec->channels() == ch);
+            CHECK(std::memcmp(dec->data(), img.data(), img.size()) == 0);
+        } else if (ch == 1) {
+            CHECK(dec->channels() == 3);
+            for (int i = 0; i < img.width() * img.height(); ++i) {
+                const uint8_t g = img.data()[static_cast<size_t>(i)];
+                CHECK(dec->data()[static_cast<size_t>(i) * 3u + 0u] == g);
+                CHECK(dec->data()[static_cast<size_t>(i) * 3u + 1u] == g);
+                CHECK(dec->data()[static_cast<size_t>(i) * 3u + 2u] == g);
+            }
+        } else {
+            CHECK(dec->channels() == 4);
+            for (int i = 0; i < img.width() * img.height(); ++i) {
+                const uint8_t g = img.data()[static_cast<size_t>(i) * 2u + 0u];
+                const uint8_t a = img.data()[static_cast<size_t>(i) * 2u + 1u];
+                CHECK(dec->data()[static_cast<size_t>(i) * 4u + 0u] == g);
+                CHECK(dec->data()[static_cast<size_t>(i) * 4u + 1u] == g);
+                CHECK(dec->data()[static_cast<size_t>(i) * 4u + 2u] == g);
+                CHECK(dec->data()[static_cast<size_t>(i) * 4u + 3u] == a);
+            }
+        }
+    }
+}
+
+#ifdef UPIX_WITH_TIFF
+void test_tiff_band_parity(const std::filesystem::path& dir) {
+    const ImageMetadata meta = make_rich_png_metadata();
+
+    // 8-bit 1, 2, 3, and 4 channels via both "tif" and "tiff"
+    for (int ch : {1, 2, 3, 4}) {
+        const SyntheticImage syn = SyntheticImage::make(61, 37, ch);
+        const Image img = syn.to_image();
+        const std::string fmt = (ch % 2 == 0) ? "tif" : "tiff";
+
+        auto ref_mem = detail::save_tiff_to_memory(img, kXmp, meta, {});
+        CHECK(ref_mem.has_value());
+
+        const auto stream_path = dir / ("banded_u8_c" + std::to_string(ch) + "." + fmt);
+        auto enc = StreamingImageEncoder::open(stream_path, fmt, img.width(), img.height(),
+                                               ch, 90, kXmp, {}, meta, 8);
+        CHECK(enc != nullptr);
+        constexpr int kBandRows = 7;
+        const size_t row_bytes = static_cast<size_t>(img.width()) * static_cast<size_t>(ch);
+        for (int y0 = 0; y0 < img.height(); y0 += kBandRows) {
+            const int rows = std::min(kBandRows, img.height() - y0);
+            enc->write_rows(y0, rows, syn.pixels.data() + static_cast<size_t>(y0) * row_bytes);
+        }
+        auto finished = enc->finish();
+        CHECK(finished.has_value());
+
+        auto dec_stream = Image::load(stream_path);
+        auto dec_ref = Image::load_from_memory(fmt, *ref_mem);
+        CHECK(dec_stream.has_value() && dec_ref.has_value());
+        CHECK(dec_stream->width() == img.width() && dec_stream->height() == img.height() &&
+              dec_stream->channels() == ch && dec_stream->bit_depth() == 8);
+        CHECK(std::memcmp(dec_stream->data(), img.data(), img.size()) == 0);
+        CHECK(std::memcmp(dec_stream->data(), dec_ref->data(), img.size()) == 0);
+        CHECK(dec_stream->metadata().icc == meta.icc);
+    }
+
+    // 16-bit 1, 2, 3, and 4 channels via write_rows_u16
+    for (int ch : {1, 2, 3, 4}) {
+        Image img16(53, 39, ch, 16);
+        for (size_t i = 0; i < img16.sample_count(); ++i) {
+            img16.data16()[i] = static_cast<uint16_t>((i * 1031u + 29u) & 0xFFFFu);
+        }
+        EncoderOptions opts16;
+        opts16.bit_depth = BitDepth::Bit16;
+        auto ref_mem = detail::save_tiff_to_memory(img16, kXmp, meta, opts16);
+        CHECK(ref_mem.has_value());
+
+        const auto stream_path = dir / ("banded_u16_c" + std::to_string(ch) + ".tiff");
+        auto enc = StreamingImageEncoder::open(stream_path, "tiff", img16.width(), img16.height(),
+                                               ch, 90, kXmp, opts16, meta, 16);
+        CHECK(enc != nullptr);
+        constexpr int kBandRows = 9;
+        const size_t row_samples = static_cast<size_t>(img16.width()) * static_cast<size_t>(ch);
+        for (int y0 = 0; y0 < img16.height(); y0 += kBandRows) {
+            const int rows = std::min(kBandRows, img16.height() - y0);
+            enc->write_rows_u16(y0, rows, img16.data16() + static_cast<size_t>(y0) * row_samples);
+        }
+        auto finished = enc->finish();
+        CHECK(finished.has_value());
+
+        auto dec_stream = Image::load(stream_path);
+        auto dec_ref = Image::load_from_memory("tiff", *ref_mem);
+        CHECK(dec_stream.has_value() && dec_ref.has_value());
+        CHECK(dec_stream->width() == img16.width() && dec_stream->height() == img16.height() &&
+              dec_stream->channels() == ch && dec_stream->is_16bit());
+        CHECK(std::memcmp(dec_stream->data16(), img16.data16(), img16.size()) == 0);
+        CHECK(std::memcmp(dec_stream->data16(), dec_ref->data16(), img16.size()) == 0);
+        CHECK(dec_stream->metadata().icc == meta.icc);
+    }
+}
+#endif
 
 // Real-device section: the banded GPU queue tier must honor the sink exactly
 // like the host path. Skips loudly without a Vulkan device + model.
@@ -810,6 +1040,10 @@ int main() {
     test_save_png_to_memory_parallel_threshold(dir);
     test_jpeg_band_parity(dir);
     test_jpeg_rgba_band_parity(dir);
+    test_bmp_band_parity(dir);
+#ifdef UPIX_WITH_TIFF
+    test_tiff_band_parity(dir);
+#endif
     test_encoder_rejects_bad_feeds(dir);
 
     // ── 4. GPU queue tier sink (skips without a device) ─────────────────────

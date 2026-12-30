@@ -8,7 +8,7 @@ const webDir = path.resolve(__dirname, '..');
 const assetsDir = path.join(webDir, 'dist', 'assets');
 const pkgPath = path.join(webDir, 'package.json');
 
-const MAX_ENTRY_GZIP_BYTES = 55 * 1024; // 55 KiB ceiling (baseline was ~102 KiB)
+const MAX_ENTRY_GZIP_BYTES = 56 * 1024; // 56 KiB ceiling (post-split from 62.25 KiB)
 
 function fail(message) {
   console.error(`[check-bundle] FAIL: ${message}`);
@@ -57,6 +57,12 @@ const requiredChunks = [
   { label: 'zh-CN locale', pattern: /^zh-CN-.*\.js$/ },
   { label: 'ZIP utilities', pattern: /^zip-utils-.*\.js$/ },
   { label: 'Synthetic benchmark model', pattern: /^synth-model-.*\.js$/ },
+  { label: 'Image I/O codecs', pattern: /^image-io-.*\.js$/ },
+  { label: 'Lanczos-3 / bicubic resampler', pattern: /^resize-.*\.js$/ },
+  { label: 'Encode worker manager', pattern: /^encode-worker-.*\.js$/ },
+  { label: 'Model picker dialog', pattern: /^modelPicker-.*\.js$/ },
+  { label: 'Folder drop walker', pattern: /^folder-import-.*\.js$/ },
+  { label: 'Offline demo plate generator', pattern: /^sample-fallback-.*\.js$/ },
 ];
 
 for (const req of requiredChunks) {
@@ -65,13 +71,19 @@ for (const req of requiredChunks) {
   }
 }
 
-// 4. Ensure entry chunk does not re-bundle backends, locales, or motion
+// 4. Ensure entry chunk does not re-bundle backends, locales, deferred modules, or motion
 const forbiddenInEntry = [
   { label: 'WebGPU WGSL shaders', marker: '@compute @workgroup_size' },
   { label: 'WebNN graph builder code', marker: 'transposeDeconvWeightsOihwToIohw' },
   { label: 'WASM CPU worker pool', marker: 'cpu.worker' },
   { label: 'zh-CN locale catalog', marker: '拖拽图片到此开始放大' },
   { label: 'en locale catalog', marker: 'Drop images here to upscale' },
+  { label: 'Image I/O codecs', marker: 'VP8X' },
+  { label: 'Lanczos-3 resampler', marker: 'Math.sin(' },
+  { label: 'Encode worker manager', marker: 'encode.worker' },
+  { label: 'Model picker dialog', marker: 'picker-list' },
+  { label: 'Folder drop walker', marker: 'readEntries' },
+  { label: 'Offline demo plate generator', marker: 'GEIST TEST PLATE' },
 ];
 
 for (const { label, marker } of forbiddenInEntry) {

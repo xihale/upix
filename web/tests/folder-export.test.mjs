@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   canSaveToFolder,
   createActions,
+  DEFAULT_FOLDER_EXPORT_CONCURRENCY,
   resolveFolderFilename,
   shouldShowFileConflicts,
 } from '../src/actions.js';
@@ -11,7 +12,7 @@ import {
   appendFilenameSuffix,
   sanitizeFilename,
 } from '../src/runtime/image-io.js';
-import { createInitialState, persist } from '../src/store.js';
+import { createInitialState, createStore, persist } from '../src/store.js';
 import { loadLocale, setActiveLocale } from '../src/i18n/index.js';
 import en from '../src/i18n/locales/en.js';
 import zhCN from '../src/i18n/locales/zh-CN.js';
@@ -781,4 +782,440 @@ test('en and zh-CN locale tables include all folder export and file conflict key
     assert.ok(en[section][key].length > 0);
     assert.ok(zhCN[section][key].length > 0);
   }
+});
+
+test('saveToFolder snapshots dirHandle.keys() once per directory with zero conflict probes', async () => {
+  for (const policy of ['rename', 'skip', 'overwrite']) {
+    const files = new Map([
+      ['photo_x2.png', new Blob(['old1'])],
+      ['photo_x2-2.png', new Blob(['old2'])],
+      ['sub/item_x2.png', new Blob(['old-sub'])],
+    ]);
+    let keysCalls = 0;
+    let probeCalls = 0;
+
+    function makeSnapshotHandle(prefix = '') {
+      const fullPath = name => (prefix ? `${prefix}/${name}` : name);
+      return {
+        async *keys() {
+          keysCalls += 1;
+          const seen = new Set();
+          for (const key of files.keys()) {
+            const rel = prefix ? (key.startsWith(`${prefix}/`) ? key.slice(prefix.length + 1) : null) : key;
+            if (!rel || rel.includes('/')) continue;
+            if (!seen.has(rel)) {
+              seen.add(rel);
+              yield rel;
+            }
+          }
+        },
+        async getDirectoryHandle(name) {
+          return makeSnapshotHandle(fullPath(name));
+        },
+        async getFileHandle(name, opts = {}) {
+          const path = fullPath(name);
+          if (!opts.create) {
+            probeCalls += 1;
+            if (!files.has(path)) throw new DOMException('NotFound', 'NotFoundError');
+          }
+          return {
+            async createWritable() {
+              let pending = null;
+              return {
+                async write(blob) { pending = blob; },
+                async close() { files.set(path, pending); },
+                async abort() {},
+              };
+            },
+          };
+        },
+      };
+    }
+
+    const dirHandle = makeSnapshotHandle('');
+    const { indexedDB } = createMockIndexedDB([1, 2, 3]);
+    const store = createMockStore({
+      queue: [
+        { id: 1, name: 'photo.png', status: 'done', result: { blob: new Blob(['n1']), filename: 'photo_x2.png' } },
+        { id: 2, name: 'photo.png', status: 'done', result: { blob: new Blob(['n2']), filename: 'photo_x2.png' } },
+        { id: 3, name: 'item.png', relativePath: 'sub/item.png', status: 'done', result: { blob: new Blob(['n3']), filename: 'item_x2.png' } },
+      ],
+      models: [],
+      settings: { fileConflictPolicy: policy },
+      folderExport: null,
+    });
+
+    await withPatchedGlobals({
+      window: { showDirectoryPicker: async () => dirHandle },
+      indexedDB,
+    }, async () => {
+      const actions = createActions({ runtime: {}, store, toast: () => {} });
+      const ok = await actions.saveToFolder();
+      await flushMicrotasks();
+
+      assert.equal(ok, true, `policy=${policy}`);
+      assert.equal(probeCalls, 0, `policy=${policy} must issue zero create:false probes`);
+      if (policy === 'overwrite') {
+        assert.equal(keysCalls, 0, 'overwrite should not enumerate directory keys');
+      } else {
+        // Root dir + sub dir = 2 unique directories, enumerated once each.
+        assert.equal(keysCalls, 2, `policy=${policy} should enumerate keys once per directory`);
+      }
+      if (policy === 'rename') {
+        assert.equal(files.has('photo_x2-3.png'), true);
+        assert.equal(files.has('photo_x2-4.png'), true);
+        assert.equal(files.has('sub/item_x2-2.png'), true);
+      } else if (policy === 'skip') {
+        assert.equal(files.has('photo_x2-3.png'), false);
+        assert.equal(files.has('sub/item_x2-2.png'), false);
+      }
+    });
+  }
+});
+
+test('saveToFolder runs bounded parallel writes and deletes written IDs in a single IndexedDB open and transaction', async () => {
+  const N = 10;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let idbOpenCalls = 0;
+  let idbTxCalls = 0;
+  const deletedIds = [];
+  const stored = new Set(Array.from({ length: N }, (_, i) => i + 1));
+
+  const dirHandle = {
+    async *keys() {},
+    async getFileHandle() {
+      return {
+        async createWritable() {
+          return {
+            async write() {
+              inFlight += 1;
+              if (inFlight > maxInFlight) maxInFlight = inFlight;
+              await new Promise(resolve => globalThis.setTimeout(resolve, 15));
+              inFlight -= 1;
+            },
+            async close() {},
+            async abort() {},
+          };
+        },
+      };
+    },
+  };
+
+  const indexedDB = {
+    open() {
+      idbOpenCalls += 1;
+      const req = {};
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          transaction() {
+            idbTxCalls += 1;
+            const tx = {
+              objectStore(storeName) {
+                return {
+                  delete(id) {
+                    if (storeName === 'items_meta') {
+                      stored.delete(id);
+                      deletedIds.push(id);
+                    }
+                  },
+                };
+              },
+            };
+            queueMicrotask(() => tx.oncomplete?.());
+            return tx;
+          },
+          close() {},
+        };
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+
+  const store = createMockStore({
+    queue: Array.from({ length: N }, (_, i) => ({
+      id: i + 1,
+      name: `img_${i + 1}.png`,
+      status: 'done',
+      result: { blob: new Blob([`data-${i + 1}`]), filename: `img_${i + 1}.png` },
+    })),
+    models: [],
+    settings: { fileConflictPolicy: 'rename' },
+    folderExport: null,
+  });
+
+  await withPatchedGlobals({
+    window: { showDirectoryPicker: async () => dirHandle },
+    indexedDB,
+  }, async () => {
+    const actions = createActions({ runtime: {}, store, toast: () => {} });
+    const ok = await actions.saveToFolder();
+    await flushMicrotasks();
+
+    assert.equal(ok, true);
+    assert.ok(maxInFlight > 1, `expected parallel writes (maxInFlight=${maxInFlight})`);
+    assert.ok(
+      maxInFlight <= DEFAULT_FOLDER_EXPORT_CONCURRENCY,
+      `expected bounded concurrency <= ${DEFAULT_FOLDER_EXPORT_CONCURRENCY}, got ${maxInFlight}`,
+    );
+    assert.equal(idbOpenCalls, 1, 'IndexedDB should be opened once');
+    assert.equal(idbTxCalls, 1, 'deleteWorkspaceItems should run a single transaction');
+    assert.equal(deletedIds.length, N);
+    assert.equal(stored.size, 0);
+
+    // Progress must be strictly monotonic from 1..N and end with null.
+    assert.equal(store.history[store.history.length - 1], null);
+    const activeTicks = store.history.slice(0, -1);
+    assert.equal(activeTicks.length, N);
+    for (let i = 0; i < activeTicks.length; i += 1) {
+      assert.deepEqual(activeTicks[i], { active: true, current: i + 1, total: N });
+    }
+  });
+});
+
+test('saveToFolder stops scheduling new writes on fatal errors, aborts failed streams, and retains unwritten IDs', async () => {
+  for (const errorName of ['QuotaExceededError', 'NotAllowedError', 'SecurityError', 'AbortError']) {
+    const toasts = [];
+    const startedFiles = [];
+    const abortedFiles = [];
+    const { indexedDB, stored, deletedIds } = createMockIndexedDB([1, 2, 3, 4, 5, 6]);
+
+    const dirHandle = {
+      async *keys() {},
+      async getFileHandle(name) {
+        startedFiles.push(name);
+        return {
+          async createWritable() {
+            return {
+              async write() {
+                if (name === 'img_2.png') {
+                  await new Promise(resolve => globalThis.setTimeout(resolve, 10));
+                  throw new DOMException(`Fatal ${errorName}`, errorName);
+                }
+                if (name === 'img_1.png') {
+                  await new Promise(resolve => globalThis.setTimeout(resolve, 2));
+                  return;
+                }
+                await new Promise(resolve => globalThis.setTimeout(resolve, 25));
+              },
+              async close() {},
+              async abort() {
+                abortedFiles.push(name);
+              },
+            };
+          },
+        };
+      },
+    };
+
+    const store = createMockStore({
+      queue: Array.from({ length: 6 }, (_, i) => ({
+        id: i + 1,
+        name: `img_${i + 1}.png`,
+        status: 'done',
+        result: { blob: new Blob([`${i + 1}`]), filename: `img_${i + 1}.png` },
+      })),
+      models: [],
+      settings: { fileConflictPolicy: 'rename' },
+      folderExport: null,
+    });
+
+    await withPatchedGlobals({
+      window: { showDirectoryPicker: async () => dirHandle },
+      indexedDB,
+    }, async () => {
+      const actions = createActions({
+        runtime: {},
+        store,
+        toast: (msg, kind) => toasts.push({ msg, kind }),
+        folderExportConcurrency: 2,
+      });
+      const ok = await actions.saveToFolder();
+      await flushMicrotasks();
+
+      assert.equal(ok, false, `errorName=${errorName}`);
+      assert.equal(abortedFiles.includes('img_2.png'), true, `failed stream must abort (${errorName})`);
+      // Items 4, 5, 6 must never have started once item 2 threw a fatal error.
+      assert.equal(startedFiles.includes('img_4.png'), false, `img_4 should not start (${errorName})`);
+      assert.equal(startedFiles.includes('img_5.png'), false, `img_5 should not start (${errorName})`);
+      assert.equal(startedFiles.includes('img_6.png'), false, `img_6 should not start (${errorName})`);
+      // img_1 succeeded and was forgotten; all unwritten IDs remain persisted.
+      assert.deepEqual(deletedIds, [1], `only written id should be deleted (${errorName})`);
+      assert.deepEqual([...stored].sort((a, b) => a - b), [2, 3, 4, 5, 6]);
+      assert.equal(toasts.length, 1);
+      assert.equal(toasts[0].kind, 'warn');
+      assert.match(toasts[0].msg, /Saved 1 image, 5 failed/);
+    });
+  }
+});
+
+test('inspector updates folderExport progress in O(1) without scanning queue while folderExport.active stays true', async () => {
+  class FakeNode {}
+  class FakeTextNode extends FakeNode {
+    constructor(value) {
+      super();
+      this.textContent = value;
+    }
+  }
+  class FakeClassList {
+    constructor() { this.set = new Set(); }
+    add(...cls) { for (const c of cls) this.set.add(c); }
+    remove(...cls) { for (const c of cls) this.set.delete(c); }
+    toggle(c, force) {
+      const next = force === undefined ? !this.set.has(c) : Boolean(force);
+      if (next) this.set.add(c);
+      else this.set.delete(c);
+      return next;
+    }
+    contains(c) { return this.set.has(c); }
+  }
+  class FakeElement extends FakeNode {
+    constructor(tag = 'div') {
+      super();
+      this.tagName = tag.toUpperCase();
+      this.children = [];
+      this.attributes = new Map();
+      this.dataset = {};
+      this.style = { setProperty() {} };
+      this.classList = new FakeClassList();
+      this.hidden = false;
+      this.disabled = false;
+      this.title = '';
+      this.className = '';
+      this.value = '';
+      this.textContent = '';
+    }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = [...nodes]; }
+    addEventListener() {}
+    removeEventListener() {}
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    cloneNode() { return new FakeElement(this.tagName); }
+    querySelector(sel) {
+      if (sel.startsWith('.')) return findByClass(this, sel.slice(1));
+      return null;
+    }
+    querySelectorAll() { return []; }
+    focus() {}
+    remove() {}
+  }
+
+  function findByClass(root, cls) {
+    if (root.className && root.className.split(/\s+/).includes(cls)) return root;
+    for (const child of root.children ?? []) {
+      const found = findByClass(child, cls);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  const fakeDoc = {
+    activeElement: null,
+    body: new FakeElement('body'),
+    createElement(tag) {
+      if (tag === 'template') {
+        return { innerHTML: '', content: { firstChild: new FakeElement('svg') } };
+      }
+      return new FakeElement(tag);
+    },
+    createTextNode(value) { return new FakeTextNode(value); },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  await withPatchedGlobals({
+    Node: FakeNode,
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => {},
+    document: fakeDoc,
+    window: {
+      showDirectoryPicker: async () => ({}),
+      addEventListener() {},
+      removeEventListener() {},
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    },
+  }, async () => {
+    const { mountInspector } = await import('../src/ui/inspector.js');
+
+    let queueScanCount = 0;
+    const rawQueue = Array.from({ length: 5 }, (_, i) => ({
+      id: i + 1,
+      name: `img_${i + 1}.png`,
+      status: 'done',
+      probe: { width: 512, height: 512, format: 'png' },
+      result: { blob: new Blob(['ok']), filename: `img_${i + 1}_x2.png` },
+    }));
+    const trackedQueue = new Proxy(rawQueue, {
+      get(target, prop, receiver) {
+        if (prop === 'filter' || prop === 'find') {
+          queueScanCount += 1;
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+
+    const store = createStore({
+      ...createInitialState(),
+      locale: 'en',
+      capsLoading: false,
+      caps: { webgpu: { available: true, features: {} }, wasm: { available: true, features: { threads: 4 } } },
+      models: [{ name: 'Real-ESRGAN', scale: 2, installed: true }],
+      modelsLoading: false,
+      queue: trackedQueue,
+      activeId: 1,
+      running: false,
+      folderExport: null,
+    });
+
+    const host = new FakeElement('aside');
+    mountInspector({
+      host,
+      store,
+      actions: {
+        setSettings: () => {},
+        saveToFolder: () => {},
+        downloadZip: () => {},
+        downloadItem: () => {},
+        copyItem: () => {},
+        run: () => {},
+        cancel: () => {},
+        selectModel: () => {},
+        downloadModel: () => {},
+        cancelDownload: () => {},
+        dismissDownloadError: () => {},
+        setMirror: () => {},
+      },
+    });
+
+    const folderBtn = findByClass(host, 'btn-folder');
+    const folderLabel = findByClass(folderBtn, 'truncate');
+    assert.ok(folderBtn, 'folderBtn should be rendered');
+    assert.ok(folderLabel, 'folderLabel should be rendered');
+
+    // Initial transition into active folder export runs full render.
+    store.set({ folderExport: { active: true, current: 1, total: 5 } });
+    assert.equal(folderBtn.disabled, true);
+    assert.equal(folderLabel.textContent, 'Saving 1/5…');
+    assert.equal(folderBtn.title, 'Saving 1/5…');
+
+    // Subsequent progress ticks while active stays true must take the O(1) fast path.
+    queueScanCount = 0;
+    for (let current = 2; current <= 5; current += 1) {
+      store.set({ folderExport: { active: true, current, total: 5 } });
+      assert.equal(folderLabel.textContent, `Saving ${current}/5…`);
+      assert.equal(folderBtn.title, `Saving ${current}/5…`);
+    }
+    assert.equal(queueScanCount, 0, 'progress ticks must not run queue.filter or queue.find');
+
+    // Ending folder export re-enables the button and restores the idle label.
+    store.set({ folderExport: null });
+    assert.equal(folderBtn.disabled, false);
+    assert.equal(folderLabel.textContent, 'Save to Folder (5)');
+  });
 });

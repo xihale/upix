@@ -500,6 +500,147 @@ private:
     bool has_alpha_ = false;
 };
 
+} // namespace
+
+// ── Spatial palette index (3D k-d tree over weighted RGB) ──────────────────
+
+void GifPaletteKdTree::build(const uint8_t* palette_rgb, int palette_size) noexcept {
+    node_count_ = 0;
+    root_ = -1;
+    if (palette_rgb == nullptr || palette_size <= 0) {
+        return;
+    }
+    const int count = std::min(palette_size, 256);
+    std::array<uint8_t, 256> order{};
+    for (int i = 0; i < count; ++i) {
+        order[static_cast<size_t>(i)] = static_cast<uint8_t>(i);
+    }
+    root_ = build_range(order, 0, count, palette_rgb);
+}
+
+auto GifPaletteKdTree::build_range(std::array<uint8_t, 256>& order, int begin, int end,
+                                   const uint8_t* palette_rgb) noexcept -> int16_t {
+    if (begin >= end) {
+        return -1;
+    }
+    uint8_t r_min = 255u, r_max = 0u;
+    uint8_t g_min = 255u, g_max = 0u;
+    uint8_t b_min = 255u, b_max = 0u;
+    for (int i = begin; i < end; ++i) {
+        const size_t base = static_cast<size_t>(order[static_cast<size_t>(i)]) * 3u;
+        const uint8_t r = palette_rgb[base + 0u];
+        const uint8_t g = palette_rgb[base + 1u];
+        const uint8_t b = palette_rgb[base + 2u];
+        r_min = std::min(r_min, r);
+        r_max = std::max(r_max, r);
+        g_min = std::min(g_min, g);
+        g_max = std::max(g_max, g);
+        b_min = std::min(b_min, b);
+        b_max = std::max(b_max, b);
+    }
+    const int r_span = static_cast<int>(r_max) - static_cast<int>(r_min);
+    const int g_span = static_cast<int>(g_max) - static_cast<int>(g_min);
+    const int b_span = static_cast<int>(b_max) - static_cast<int>(b_min);
+    const int r_wspan = r_span * r_span * 2;
+    const int g_wspan = g_span * g_span * 4;
+    const int b_wspan = b_span * b_span;
+
+    uint8_t axis = 0u;
+    if (g_wspan >= r_wspan && g_wspan >= b_wspan) {
+        axis = 1u;
+    } else if (r_wspan >= b_wspan) {
+        axis = 0u;
+    } else {
+        axis = 2u;
+    }
+
+    const int mid = begin + (end - begin) / 2;
+    std::nth_element(
+        order.begin() + begin,
+        order.begin() + mid,
+        order.begin() + end,
+        [palette_rgb, axis](uint8_t a, uint8_t b) {
+            const uint8_t va = palette_rgb[static_cast<size_t>(a) * 3u + axis];
+            const uint8_t vb = palette_rgb[static_cast<size_t>(b) * 3u + axis];
+            return va < vb || (va == vb && a < b);
+        });
+
+    const int16_t node_idx = node_count_++;
+    const uint8_t pal_idx = order[static_cast<size_t>(mid)];
+    const size_t base = static_cast<size_t>(pal_idx) * 3u;
+    auto& node = nodes_[static_cast<size_t>(node_idx)];
+    node.r = palette_rgb[base + 0u];
+    node.g = palette_rgb[base + 1u];
+    node.b = palette_rgb[base + 2u];
+    node.pal_idx = pal_idx;
+    node.axis = axis;
+    node.left = build_range(order, begin, mid, palette_rgb);
+    node.right = build_range(order, mid + 1, end, palette_rgb);
+    return node_idx;
+}
+
+auto GifPaletteKdTree::nearest(uint8_t r, uint8_t g, uint8_t b) const noexcept -> uint8_t {
+    if (root_ < 0) {
+        return 0u;
+    }
+    const int qr = static_cast<int>(r);
+    const int qg = static_cast<int>(g);
+    const int qb = static_cast<int>(b);
+
+    int best_dist = std::numeric_limits<int>::max();
+    uint8_t best_idx = 0u;
+
+    struct StackEntry {
+        int16_t node;
+        int min_dist;
+    };
+    std::array<StackEntry, 32> stack{};
+    int sp = 0;
+    stack[sp++] = StackEntry{root_, 0};
+
+    while (sp > 0) {
+        const StackEntry top = stack[--sp];
+        if (top.min_dist > best_dist) {
+            continue;
+        }
+        const auto& n = nodes_[static_cast<size_t>(top.node)];
+        const int dr = qr - static_cast<int>(n.r);
+        const int dg = qg - static_cast<int>(n.g);
+        const int db = qb - static_cast<int>(n.b);
+        const int dist = dr * dr * 2 + dg * dg * 4 + db * db;
+        if (dist < best_dist || (dist == best_dist && n.pal_idx < best_idx)) {
+            best_dist = dist;
+            best_idx = n.pal_idx;
+        }
+
+        int diff = 0;
+        int weight = 1;
+        if (n.axis == 0u) {
+            diff = dr;
+            weight = 2;
+        } else if (n.axis == 1u) {
+            diff = dg;
+            weight = 4;
+        } else {
+            diff = db;
+            weight = 1;
+        }
+        const int16_t near_child = (diff < 0) ? n.left : n.right;
+        const int16_t far_child = (diff < 0) ? n.right : n.left;
+        const int plane_dist = diff * diff * weight;
+
+        if (far_child >= 0 && plane_dist <= best_dist) {
+            stack[sp++] = StackEntry{far_child, plane_dist};
+        }
+        if (near_child >= 0) {
+            stack[sp++] = StackEntry{near_child, 0};
+        }
+    }
+    return best_idx;
+}
+
+namespace {
+
 // ── Median-cut palette quantizer + Floyd-Steinberg dithering + LZW encoder ───
 
 struct HistEntry {
@@ -540,120 +681,225 @@ struct ColorBox {
     }
 };
 
+struct PixelView {
+    const uint8_t* data = nullptr;
+    int stride_pixels = 0;
+    int channels = 0;
+    int left = 0;
+    int top = 0;
+    int width = 0;
+    int height = 0;
+};
+
+struct GifRect {
+    int left = 0;
+    int top = 0;
+    int width = 0;
+    int height = 0;
+};
+
+struct GifEncodeWorkspace {
+    static constexpr size_t kRgb555Buckets = 32768u;
+    static constexpr size_t kLzwHashSize = 8192u;  // Power of two, load factor <= 0.5
+
+    // Median-cut histogram buffers
+    std::vector<uint32_t> counts;
+    std::vector<uint64_t> sum_r;
+    std::vector<uint64_t> sum_g;
+    std::vector<uint64_t> sum_b;
+    std::vector<uint16_t> touched_buckets;
+    std::vector<HistEntry> entries;
+    std::vector<ColorBox> boxes;
+
+    // Spatial palette index + generation-counted RGB555 LUT + Floyd-Steinberg rows
+    GifPaletteKdTree kd_tree;
+    std::vector<uint8_t> lut_val;
+    std::vector<uint32_t> lut_gen;
+    uint32_t lut_cur_gen = 0u;
+    std::vector<int> err_cur;
+    std::vector<int> err_nxt;
+
+    // LZW hash table buffers
+    std::vector<uint32_t> table_keys;
+    std::vector<uint16_t> table_vals;
+    std::vector<uint32_t> table_gen;
+    uint32_t lzw_gen = 0u;
+
+    bool warmed_up = false;
+
+    void warmup(int canvas_width) {
+        const size_t err_len = static_cast<size_t>(canvas_width + 2) * 3u;
+        if (!warmed_up) {
+            counts.assign(kRgb555Buckets, 0u);
+            sum_r.resize(kRgb555Buckets, 0u);
+            sum_g.resize(kRgb555Buckets, 0u);
+            sum_b.resize(kRgb555Buckets, 0u);
+            touched_buckets.reserve(kRgb555Buckets);
+            entries.reserve(kRgb555Buckets);
+            boxes.reserve(256u);
+
+            lut_val.resize(kRgb555Buckets, 0u);
+            lut_gen.assign(kRgb555Buckets, 0u);
+            lut_cur_gen = 0u;
+
+            err_cur.reserve(err_len);
+            err_nxt.reserve(err_len);
+
+            table_keys.resize(kLzwHashSize, 0u);
+            table_vals.resize(kLzwHashSize, 0u);
+            table_gen.assign(kLzwHashSize, 0u);
+            lzw_gen = 0u;
+
+            warmed_up = true;
+        } else if (err_cur.capacity() < err_len) {
+            err_cur.reserve(err_len);
+            err_nxt.reserve(err_len);
+        }
+    }
+};
+
+inline void read_pixel_rgba(const uint8_t* p, int ch,
+                            uint8_t& r, uint8_t& g, uint8_t& b, uint8_t& a) noexcept {
+    if (ch == 4) {
+        r = p[0]; g = p[1]; b = p[2]; a = p[3];
+    } else if (ch == 3) {
+        r = p[0]; g = p[1]; b = p[2]; a = 255u;
+    } else if (ch == 2) {
+        r = g = b = p[0]; a = p[1];
+    } else {
+        r = g = b = p[0]; a = 255u;
+    }
+}
+
 inline auto rgb555_key(uint8_t r, uint8_t g, uint8_t b) -> size_t {
     return (static_cast<size_t>(r >> 3) << 10) |
            (static_cast<size_t>(g >> 3) << 5) |
            static_cast<size_t>(b >> 3);
 }
 
-void build_median_cut_palette(const Image& frame,
+void build_median_cut_palette(const PixelView& view,
+                              GifEncodeWorkspace& ws,
+                              bool force_transparency,
                               std::array<uint8_t, 256 * 3>& palette,
                               int& palette_size,
                               bool& has_transparency) {
     palette.fill(0);
-    has_transparency = false;
+    has_transparency = force_transparency;
 
-    const int w = frame.width();
-    const int h = frame.height();
-    const int ch = frame.channels();
-    const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
-    const uint8_t* src = frame.data();
+    const int ch = view.channels;
+    const size_t stride_bytes =
+        static_cast<size_t>(view.stride_pixels) * static_cast<size_t>(ch);
 
-    // 5-5-5 histogram accumulating exact RGB sums per bucket for accurate centroids.
-    std::vector<uint32_t> counts(32768u, 0u);
-    std::vector<uint64_t> sum_r(32768u, 0u);
-    std::vector<uint64_t> sum_g(32768u, 0u);
-    std::vector<uint64_t> sum_b(32768u, 0u);
-
-    for (size_t i = 0; i < n; ++i) {
-        uint8_t r = 0, g = 0, b = 0, a = 255;
-        const uint8_t* p = src + i * static_cast<size_t>(ch);
-        if (ch == 4) {
-            r = p[0]; g = p[1]; b = p[2]; a = p[3];
-        } else if (ch == 3) {
-            r = p[0]; g = p[1]; b = p[2];
-        } else if (ch == 2) {
-            r = g = b = p[0]; a = p[1];
-        } else {
-            r = g = b = p[0];
+    ws.touched_buckets.clear();
+    for (int y = 0; y < view.height; ++y) {
+        const uint8_t* row =
+            view.data +
+            static_cast<size_t>(view.top + y) * stride_bytes +
+            static_cast<size_t>(view.left) * static_cast<size_t>(ch);
+        for (int x = 0; x < view.width; ++x) {
+            uint8_t r = 0, g = 0, b = 0, a = 255;
+            read_pixel_rgba(row + static_cast<size_t>(x) * static_cast<size_t>(ch), ch, r, g, b, a);
+            if (a < 128u) {
+                has_transparency = true;
+                continue;
+            }
+            const size_t k = rgb555_key(r, g, b);
+            if (ws.counts[k] == 0u) {
+                ws.touched_buckets.push_back(static_cast<uint16_t>(k));
+                ws.counts[k] = 1u;
+                ws.sum_r[k] = r;
+                ws.sum_g[k] = g;
+                ws.sum_b[k] = b;
+            } else {
+                ws.counts[k] += 1u;
+                ws.sum_r[k] += r;
+                ws.sum_g[k] += g;
+                ws.sum_b[k] += b;
+            }
         }
-        if (a < 128u) {
-            has_transparency = true;
-            continue;
-        }
-        const size_t k = rgb555_key(r, g, b);
-        counts[k] += 1u;
-        sum_r[k] += r;
-        sum_g[k] += g;
-        sum_b[k] += b;
     }
 
-    std::vector<HistEntry> entries;
-    entries.reserve(4096);
-    for (size_t k = 0; k < 32768u; ++k) {
-        if (counts[k] > 0) {
-            const uint32_t c = counts[k];
-            entries.push_back(HistEntry{
-                static_cast<uint8_t>((sum_r[k] + c / 2u) / c),
-                static_cast<uint8_t>((sum_g[k] + c / 2u) / c),
-                static_cast<uint8_t>((sum_b[k] + c / 2u) / c),
+    ws.entries.clear();
+    if (ws.touched_buckets.size() <= 4096u) {
+        std::sort(ws.touched_buckets.begin(), ws.touched_buckets.end());
+        for (uint16_t k16 : ws.touched_buckets) {
+            const size_t k = static_cast<size_t>(k16);
+            const uint32_t c = ws.counts[k];
+            ws.counts[k] = 0u;
+            ws.entries.push_back(HistEntry{
+                static_cast<uint8_t>((ws.sum_r[k] + c / 2u) / c),
+                static_cast<uint8_t>((ws.sum_g[k] + c / 2u) / c),
+                static_cast<uint8_t>((ws.sum_b[k] + c / 2u) / c),
                 c,
             });
         }
+    } else {
+        for (size_t k = 0; k < GifEncodeWorkspace::kRgb555Buckets; ++k) {
+            const uint32_t c = ws.counts[k];
+            if (c > 0u) {
+                ws.counts[k] = 0u;
+                ws.entries.push_back(HistEntry{
+                    static_cast<uint8_t>((ws.sum_r[k] + c / 2u) / c),
+                    static_cast<uint8_t>((ws.sum_g[k] + c / 2u) / c),
+                    static_cast<uint8_t>((ws.sum_b[k] + c / 2u) / c),
+                    c,
+                });
+            }
+        }
     }
+    ws.touched_buckets.clear();
 
     const int max_colors = has_transparency ? 255 : 256;
-    if (entries.empty()) {
+    if (ws.entries.empty()) {
         palette_size = 1;
         return;
     }
 
-    if (entries.size() <= static_cast<size_t>(max_colors)) {
-        palette_size = static_cast<int>(entries.size());
-        for (size_t i = 0; i < entries.size(); ++i) {
-            palette[i * 3u + 0u] = entries[i].r;
-            palette[i * 3u + 1u] = entries[i].g;
-            palette[i * 3u + 2u] = entries[i].b;
+    if (ws.entries.size() <= static_cast<size_t>(max_colors)) {
+        palette_size = static_cast<int>(ws.entries.size());
+        for (size_t i = 0; i < ws.entries.size(); ++i) {
+            palette[i * 3u + 0u] = ws.entries[i].r;
+            palette[i * 3u + 1u] = ws.entries[i].g;
+            palette[i * 3u + 2u] = ws.entries[i].b;
         }
         return;
     }
 
-    std::vector<ColorBox> boxes;
-    boxes.reserve(static_cast<size_t>(max_colors));
+    ws.boxes.clear();
     ColorBox root;
     root.begin = 0;
-    root.end = entries.size();
-    root.recompute(entries);
-    boxes.push_back(root);
+    root.end = ws.entries.size();
+    root.recompute(ws.entries);
+    ws.boxes.push_back(root);
 
-    while (boxes.size() < static_cast<size_t>(max_colors)) {
-        size_t best_idx = boxes.size();
+    while (ws.boxes.size() < static_cast<size_t>(max_colors)) {
+        size_t best_idx = ws.boxes.size();
         uint64_t best_score = 0;
-        for (size_t i = 0; i < boxes.size(); ++i) {
-            if (boxes[i].end - boxes[i].begin < 2u) {
+        for (size_t i = 0; i < ws.boxes.size(); ++i) {
+            if (ws.boxes[i].end - ws.boxes[i].begin < 2u) {
                 continue;
             }
-            const int range = boxes[i].max_range();
+            const int range = ws.boxes[i].max_range();
             if (range <= 0) {
                 continue;
             }
-            const uint64_t score = static_cast<uint64_t>(range) * boxes[i].total_count;
+            const uint64_t score = static_cast<uint64_t>(range) * ws.boxes[i].total_count;
             if (score > best_score) {
                 best_score = score;
                 best_idx = i;
             }
         }
-        if (best_idx == boxes.size()) {
+        if (best_idx == ws.boxes.size()) {
             break;
         }
 
-        ColorBox box = boxes[best_idx];
+        ColorBox box = ws.boxes[best_idx];
         const int r_span = static_cast<int>(box.r_max) - static_cast<int>(box.r_min);
         const int g_span = static_cast<int>(box.g_max) - static_cast<int>(box.g_min);
         const int b_span = static_cast<int>(box.b_max) - static_cast<int>(box.b_min);
 
-        auto begin_it = entries.begin() + static_cast<std::ptrdiff_t>(box.begin);
-        auto end_it = entries.begin() + static_cast<std::ptrdiff_t>(box.end);
+        auto begin_it = ws.entries.begin() + static_cast<std::ptrdiff_t>(box.begin);
+        auto end_it = ws.entries.begin() + static_cast<std::ptrdiff_t>(box.end);
         if (g_span >= r_span && g_span >= b_span) {
             std::sort(begin_it, end_it, [](const HistEntry& a, const HistEntry& b) {
                 return a.g < b.g;
@@ -672,7 +918,7 @@ void build_median_cut_palette(const Image& frame,
         uint64_t acc = 0;
         size_t mid = box.begin + 1u;
         for (size_t i = box.begin; i + 1u < box.end; ++i) {
-            acc += entries[i].count;
+            acc += ws.entries[i].count;
             if (acc >= half) {
                 mid = i + 1u;
                 break;
@@ -682,25 +928,25 @@ void build_median_cut_palette(const Image& frame,
         ColorBox left;
         left.begin = box.begin;
         left.end = mid;
-        left.recompute(entries);
+        left.recompute(ws.entries);
 
         ColorBox right;
         right.begin = mid;
         right.end = box.end;
-        right.recompute(entries);
+        right.recompute(ws.entries);
 
-        boxes[best_idx] = left;
-        boxes.push_back(right);
+        ws.boxes[best_idx] = left;
+        ws.boxes.push_back(right);
     }
 
-    palette_size = static_cast<int>(boxes.size());
-    for (size_t i = 0; i < boxes.size(); ++i) {
+    palette_size = static_cast<int>(ws.boxes.size());
+    for (size_t i = 0; i < ws.boxes.size(); ++i) {
         uint64_t wr = 0, wg = 0, wb = 0, wsum = 0;
-        for (size_t j = boxes[i].begin; j < boxes[i].end; ++j) {
-            wr += static_cast<uint64_t>(entries[j].r) * entries[j].count;
-            wg += static_cast<uint64_t>(entries[j].g) * entries[j].count;
-            wb += static_cast<uint64_t>(entries[j].b) * entries[j].count;
-            wsum += entries[j].count;
+        for (size_t j = ws.boxes[i].begin; j < ws.boxes[i].end; ++j) {
+            wr += static_cast<uint64_t>(ws.entries[j].r) * ws.entries[j].count;
+            wg += static_cast<uint64_t>(ws.entries[j].g) * ws.entries[j].count;
+            wb += static_cast<uint64_t>(ws.entries[j].b) * ws.entries[j].count;
+            wsum += ws.entries[j].count;
         }
         if (wsum > 0) {
             palette[i * 3u + 0u] = static_cast<uint8_t>((wr + wsum / 2u) / wsum);
@@ -710,66 +956,62 @@ void build_median_cut_palette(const Image& frame,
     }
 }
 
-void map_pixels_dithered(const Image& frame,
+void map_pixels_dithered(const PixelView& view,
                          const std::array<uint8_t, 256 * 3>& palette,
                          int palette_size,
                          bool has_transparency,
+                         uint8_t transparent_index,
+                         GifEncodeWorkspace& ws,
                          std::vector<uint8_t>& indices) {
-    const int w = frame.width();
-    const int h = frame.height();
-    const int ch = frame.channels();
-    const uint8_t* src = frame.data();
+    const int w = view.width;
+    const int h = view.height;
+    const int ch = view.channels;
+    const size_t stride_bytes =
+        static_cast<size_t>(view.stride_pixels) * static_cast<size_t>(ch);
     indices.resize(static_cast<size_t>(w) * static_cast<size_t>(h));
 
-    // Lazy RGB555 -> palette index cache.
-    std::vector<int16_t> lut(32768u, -1);
+    // Build spatial palette index and advance generation-counted RGB555 LUT.
+    ws.kd_tree.build(palette.data(), palette_size);
+    ++ws.lut_cur_gen;
+    if (ws.lut_cur_gen == 0u) {
+        std::fill(ws.lut_gen.begin(), ws.lut_gen.end(), 0u);
+        ws.lut_cur_gen = 1u;
+    }
+    const uint32_t cur_gen = ws.lut_cur_gen;
+
     auto nearest_index = [&](uint8_t r, uint8_t g, uint8_t b) -> uint8_t {
         const size_t key = rgb555_key(r, g, b);
-        if (lut[key] >= 0) {
-            return static_cast<uint8_t>(lut[key]);
+        if (ws.lut_gen[key] == cur_gen) {
+            return ws.lut_val[key];
         }
-        int best = 0;
-        int best_dist = std::numeric_limits<int>::max();
-        for (int i = 0; i < palette_size; ++i) {
-            const int dr = static_cast<int>(r) - static_cast<int>(palette[static_cast<size_t>(i) * 3u + 0u]);
-            const int dg = static_cast<int>(g) - static_cast<int>(palette[static_cast<size_t>(i) * 3u + 1u]);
-            const int db = static_cast<int>(b) - static_cast<int>(palette[static_cast<size_t>(i) * 3u + 2u]);
-            const int dist = dr * dr * 2 + dg * dg * 4 + db * db;
-            if (dist < best_dist) {
-                best_dist = dist;
-                best = i;
-                if (dist == 0) {
-                    break;
-                }
-            }
-        }
-        lut[key] = static_cast<int16_t>(best);
-        return static_cast<uint8_t>(best);
+        const uint8_t best = ws.kd_tree.nearest(r, g, b);
+        ws.lut_gen[key] = cur_gen;
+        ws.lut_val[key] = best;
+        return best;
     };
 
     // Two-row signed error buffers (scaled by 16 for exact Floyd-Steinberg integer math).
-    std::vector<int> err_cur(static_cast<size_t>(w + 2) * 3u, 0);
-    std::vector<int> err_nxt(static_cast<size_t>(w + 2) * 3u, 0);
+    const size_t err_len = static_cast<size_t>(w + 2) * 3u;
+    ws.err_cur.resize(err_len);
+    ws.err_nxt.resize(err_len);
+    std::fill_n(ws.err_cur.data(), err_len, 0);
 
     for (int y = 0; y < h; ++y) {
-        std::fill(err_nxt.begin(), err_nxt.end(), 0);
+        std::fill_n(ws.err_nxt.data(), err_len, 0);
+        const uint8_t* src_row =
+            view.data +
+            static_cast<size_t>(view.top + y) * stride_bytes +
+            static_cast<size_t>(view.left) * static_cast<size_t>(ch);
+        uint8_t* dst_row = indices.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+        int* err_cur = ws.err_cur.data();
+        int* err_nxt = ws.err_nxt.data();
+
         for (int x = 0; x < w; ++x) {
-            const size_t px_idx = static_cast<size_t>(y) * static_cast<size_t>(w) +
-                                  static_cast<size_t>(x);
-            const uint8_t* p = src + px_idx * static_cast<size_t>(ch);
             uint8_t r = 0, g = 0, b = 0, a = 255;
-            if (ch == 4) {
-                r = p[0]; g = p[1]; b = p[2]; a = p[3];
-            } else if (ch == 3) {
-                r = p[0]; g = p[1]; b = p[2];
-            } else if (ch == 2) {
-                r = g = b = p[0]; a = p[1];
-            } else {
-                r = g = b = p[0];
-            }
+            read_pixel_rgba(src_row + static_cast<size_t>(x) * static_cast<size_t>(ch), ch, r, g, b, a);
 
             if (has_transparency && a < 128u) {
-                indices[px_idx] = 255u;
+                dst_row[x] = transparent_index;
                 continue;
             }
 
@@ -781,7 +1023,7 @@ void map_pixels_dithered(const Image& frame,
             const uint8_t pal_idx = nearest_index(static_cast<uint8_t>(tr),
                                                   static_cast<uint8_t>(tg),
                                                   static_cast<uint8_t>(tb));
-            indices[px_idx] = pal_idx;
+            dst_row[x] = pal_idx;
 
             const int er = tr - static_cast<int>(palette[static_cast<size_t>(pal_idx) * 3u + 0u]);
             const int eg = tg - static_cast<int>(palette[static_cast<size_t>(pal_idx) * 3u + 1u]);
@@ -804,20 +1046,22 @@ void map_pixels_dithered(const Image& frame,
             err_nxt[ex + 4u] += eg;
             err_nxt[ex + 5u] += eb;
         }
-        std::swap(err_cur, err_nxt);
+        std::swap(ws.err_cur, ws.err_nxt);
     }
 }
 
 void write_lzw_image_data(std::vector<uint8_t>& out,
-                          const std::vector<uint8_t>& indices) {
-    constexpr uint8_t kMinCodeSize = 8u;
-    constexpr uint16_t kClearCode = 256u;
-    constexpr uint16_t kEoiCode = 257u;
+                          const std::vector<uint8_t>& indices,
+                          uint8_t min_code_size,
+                          GifEncodeWorkspace& ws) {
+    const uint8_t mcs = std::clamp<uint8_t>(min_code_size, 2u, 8u);
+    const uint16_t clear_code = static_cast<uint16_t>(1u << mcs);
+    const uint16_t eoi_code = static_cast<uint16_t>(clear_code + 1u);
     constexpr uint16_t kMaxCode = 4096u;
-    constexpr size_t kHashSize = 8192u;  // Power of two, load factor <= 0.5
+    constexpr size_t kHashSize = GifEncodeWorkspace::kLzwHashSize;
     constexpr size_t kHashMask = kHashSize - 1u;
 
-    out.push_back(kMinCodeSize);
+    out.push_back(mcs);
 
     std::array<uint8_t, 255> sub_block{};
     size_t sub_len = 0;
@@ -846,22 +1090,23 @@ void write_lzw_image_data(std::vector<uint8_t>& out,
         }
     };
 
-    std::vector<uint32_t> table_keys(kHashSize, 0u);
-    std::vector<uint16_t> table_vals(kHashSize, 0u);
-    std::vector<uint32_t> table_gen(kHashSize, 0u);
-    uint32_t gen = 1u;
-
     auto reset_table = [&]() {
-        ++gen;
-        if (gen == 0u) {
-            std::fill(table_gen.begin(), table_gen.end(), 0u);
-            gen = 1u;
+        ++ws.lzw_gen;
+        if (ws.lzw_gen == 0u) {
+            std::fill(ws.table_gen.begin(), ws.table_gen.end(), 0u);
+            ws.lzw_gen = 1u;
         }
     };
+    reset_table();
 
-    int code_size = 9;
-    uint16_t next_code = kEoiCode + 1u;
-    emit_code(kClearCode, code_size);
+    uint32_t* table_keys = ws.table_keys.data();
+    uint16_t* table_vals = ws.table_vals.data();
+    uint32_t* table_gen = ws.table_gen.data();
+
+    const int init_code_size = static_cast<int>(mcs) + 1;
+    int code_size = init_code_size;
+    uint16_t next_code = static_cast<uint16_t>(eoi_code + 1u);
+    emit_code(clear_code, code_size);
 
     if (!indices.empty()) {
         uint16_t prefix = indices[0];
@@ -870,6 +1115,7 @@ void write_lzw_image_data(std::vector<uint8_t>& out,
             const uint32_t key = (static_cast<uint32_t>(prefix) << 8) | static_cast<uint32_t>(k);
             size_t slot = ((key * 2654435761u) >> 19) & kHashMask;
             bool found = false;
+            const uint32_t gen = ws.lzw_gen;
             while (table_gen[slot] == gen) {
                 if (table_keys[slot] == key) {
                     prefix = table_vals[slot];
@@ -893,17 +1139,17 @@ void write_lzw_image_data(std::vector<uint8_t>& out,
                 }
                 ++next_code;
             } else {
-                emit_code(kClearCode, code_size);
+                emit_code(clear_code, code_size);
                 reset_table();
-                code_size = 9;
-                next_code = kEoiCode + 1u;
+                code_size = init_code_size;
+                next_code = static_cast<uint16_t>(eoi_code + 1u);
             }
             prefix = k;
         }
         emit_code(prefix, code_size);
     }
 
-    emit_code(kEoiCode, code_size);
+    emit_code(eoi_code, code_size);
     if (bit_count > 0) {
         sub_block[sub_len++] = static_cast<uint8_t>(bit_buf & 0xFFu);
     }
@@ -914,7 +1160,8 @@ void write_lzw_image_data(std::vector<uint8_t>& out,
 class GifAnimatedEncoder final : public AnimatedEncoder {
 public:
     static auto create(int width, int height, int loop_count, const std::string& xmp,
-                       bool write_netscape_loop) -> std::expected<std::unique_ptr<AnimatedEncoder>, ImageError> {
+                       bool write_netscape_loop,
+                       bool single_frame = false) -> std::expected<std::unique_ptr<AnimatedEncoder>, ImageError> {
         if (width <= 0 || height <= 0 || width > 65535 || height > 65535) {
             return std::unexpected(ImageError{
                 18, "GIF dimensions must be within 1..65535"});
@@ -922,6 +1169,7 @@ public:
         auto enc = std::unique_ptr<GifAnimatedEncoder>(new GifAnimatedEncoder());
         enc->width_ = width;
         enc->height_ = height;
+        enc->single_frame_ = single_frame;
 
         // GIF89a header + Logical Screen Descriptor (no GCT; per-frame LCT used).
         const char sig[] = "GIF89a";
@@ -975,40 +1223,139 @@ public:
             return std::unexpected(ImageError{18, "GIF frame unsupported channel count"});
         }
 
-        std::array<uint8_t, 256 * 3> palette{};
-        int palette_size = 0;
-        bool has_transparency = false;
-        build_median_cut_palette(frame, palette, palette_size, has_transparency);
+        // Warm up reusable workspace buffers once on frame 0 so subsequent
+        // frames perform zero temporary vector heap allocations.
+        workspace_.warmup(width_);
+        if (frame_count_ == 0) {
+            indices_buf_.reserve(static_cast<size_t>(width_) * static_cast<size_t>(height_));
+            if (!single_frame_) {
+                prev_frame_.resize(static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4u, 0u);
+            }
+        }
 
-        map_pixels_dithered(frame, palette, palette_size, has_transparency, indices_buf_);
+        if (frame_count_ == 0 || single_frame_) {
+            const PixelView full_view{
+                frame.data(), width_, frame.channels(), 0, 0, width_, height_};
+            emit_subframe(full_view, delay_ms, /*disposal=*/1u, /*force_transparency=*/false);
+            if (!single_frame_) {
+                store_rect_into_prev(frame, GifRect{0, 0, width_, height_});
+            }
+            ++frame_count_;
+            return {};
+        }
 
-        // Graphic Control Extension
-        const uint8_t disposal = has_transparency ? 2u : 1u;
-        const uint8_t gce_packed = static_cast<uint8_t>(
-            (static_cast<unsigned>(disposal) << 2u) | (has_transparency ? 1u : 0u));
-        const uint16_t delay_cs = static_cast<uint16_t>(
-            std::clamp((delay_ms + 5) / 10, 0, 65535));
-        out_.push_back(0x21u);
-        out_.push_back(0xF9u);
-        out_.push_back(0x04u);
-        out_.push_back(gce_packed);
-        write_le16(out_, delay_cs);
-        out_.push_back(255u);  // Transparent color index (ignored if flag == 0)
-        out_.push_back(0x00u);
+        // Multi-frame delta analysis against previous composited frame.
+        int min_x = width_;
+        int min_y = height_;
+        int max_x = -1;
+        int max_y = -1;
+        bool has_opaque_to_transparent = false;
+        bool opaque_to_transparent_outside_prev = false;
+        bool frame_has_any_transparent = false;
 
-        // Image Descriptor (full canvas, 256-entry LCT)
-        out_.push_back(0x2Cu);
-        write_le16(out_, 0u);
-        write_le16(out_, 0u);
-        write_le16(out_, static_cast<uint16_t>(width_));
-        write_le16(out_, static_cast<uint16_t>(height_));
-        out_.push_back(0x87u);  // LCT flag=1, interlace=0, size=7 (256 entries)
+        const int ch = frame.channels();
+        const uint8_t* src = frame.data();
+        const uint8_t* prev = prev_frame_.data();
+        const int pr_x0 = prev_rect_.left;
+        const int pr_y0 = prev_rect_.top;
+        const int pr_x1 = prev_rect_.left + prev_rect_.width;
+        const int pr_y1 = prev_rect_.top + prev_rect_.height;
 
-        // Local Color Table (256 * 3 bytes)
-        out_.insert(out_.end(), palette.begin(), palette.end());
+        for (int y = 0; y < height_; ++y) {
+            const size_t row_px = static_cast<size_t>(y) * static_cast<size_t>(width_);
+            const uint8_t* src_row = src + row_px * static_cast<size_t>(ch);
+            const uint8_t* prev_row = prev + row_px * 4u;
+            for (int x = 0; x < width_; ++x) {
+                uint8_t r = 0, g = 0, b = 0, a = 255;
+                read_pixel_rgba(src_row + static_cast<size_t>(x) * static_cast<size_t>(ch), ch, r, g, b, a);
+                const uint8_t cur_a = (a < 128u) ? 0u : 255u;
+                if (cur_a == 0u) {
+                    frame_has_any_transparent = true;
+                }
+                const uint8_t* pp = prev_row + static_cast<size_t>(x) * 4u;
+                const uint8_t prev_a = pp[3];
+                bool changed = false;
+                if (cur_a == 0u) {
+                    if (prev_a != 0u) {
+                        has_opaque_to_transparent = true;
+                        if (x < pr_x0 || x >= pr_x1 || y < pr_y0 || y >= pr_y1) {
+                            opaque_to_transparent_outside_prev = true;
+                        }
+                        changed = true;
+                    }
+                } else {
+                    if (prev_a == 0u || pp[0] != r || pp[1] != g || pp[2] != b) {
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    min_x = std::min(min_x, x);
+                    min_y = std::min(min_y, y);
+                    max_x = std::max(max_x, x);
+                    max_y = std::max(max_y, y);
+                }
+            }
+        }
 
-        // LZW compressed image data
-        write_lzw_image_data(out_, indices_buf_);
+        if (has_opaque_to_transparent) {
+            if (!opaque_to_transparent_outside_prev) {
+                // Patch previous frame GCE disposal byte from 1 to 2 in place.
+                out_[prev_gce_packed_offset_] = static_cast<uint8_t>(
+                    (out_[prev_gce_packed_offset_] & ~0x1Cu) | (2u << 2u));
+            } else {
+                // An opaque pixel outside the previous sub-frame became transparent:
+                // re-emit the previous frame as full-canvas with disposal = 2 so the
+                // decoder clears the entire canvas before compositing this frame.
+                out_.resize(prev_frame_start_offset_);
+                const PixelView prev_full{
+                    prev_frame_.data(), width_, 4, 0, 0, width_, height_};
+                emit_subframe(prev_full, prev_delay_ms_, /*disposal=*/2u, /*force_transparency=*/false);
+            }
+
+            // Simulate decoder disposal=2 clearing prev_rect_ to transparent, then
+            // compute the minimal dirty bounding box against the cleared canvas.
+            clear_rect_in_prev(prev_rect_);
+            min_x = width_;
+            min_y = height_;
+            max_x = -1;
+            max_y = -1;
+            for (int y = 0; y < height_; ++y) {
+                const size_t row_px = static_cast<size_t>(y) * static_cast<size_t>(width_);
+                const uint8_t* src_row = src + row_px * static_cast<size_t>(ch);
+                const uint8_t* prev_row = prev_frame_.data() + row_px * 4u;
+                for (int x = 0; x < width_; ++x) {
+                    uint8_t r = 0, g = 0, b = 0, a = 255;
+                    read_pixel_rgba(src_row + static_cast<size_t>(x) * static_cast<size_t>(ch), ch, r, g, b, a);
+                    const uint8_t cur_a = (a < 128u) ? 0u : 255u;
+                    const uint8_t* pp = prev_row + static_cast<size_t>(x) * 4u;
+                    const bool changed = (cur_a == 0u)
+                        ? (pp[3] != 0u)
+                        : (pp[3] == 0u || pp[0] != r || pp[1] != g || pp[2] != b);
+                    if (changed) {
+                        min_x = std::min(min_x, x);
+                        min_y = std::min(min_y, y);
+                        max_x = std::max(max_x, x);
+                        max_y = std::max(max_y, y);
+                    }
+                }
+            }
+        }
+
+        const bool need_alpha_flag = frame_has_any_transparent && !emitted_transparency_flag_;
+        if (max_x < min_x || max_y < min_y) {
+            // Identical frame (or all-transparent after disposal=2): emit a minimal
+            // 1x1 delta frame to preserve exact frame count and delay timing.
+            emit_minimal_1x1_frame(frame, delay_ms, need_alpha_flag);
+            ++frame_count_;
+            return {};
+        }
+
+        const GifRect dirty{min_x, min_y, max_x - min_x + 1, max_y - min_y + 1};
+        const PixelView dirty_view{
+            frame.data(), width_, frame.channels(),
+            dirty.left, dirty.top, dirty.width, dirty.height};
+        emit_subframe(dirty_view, delay_ms, /*disposal=*/1u, need_alpha_flag);
+        store_rect_into_prev(frame, dirty);
         ++frame_count_;
         return {};
     }
@@ -1028,11 +1375,162 @@ public:
 private:
     GifAnimatedEncoder() = default;
 
+    void store_rect_into_prev(const Image& frame, const GifRect& rect) noexcept {
+        const int ch = frame.channels();
+        const uint8_t* src = frame.data();
+        uint8_t* dst = prev_frame_.data();
+        for (int y = rect.top; y < rect.top + rect.height; ++y) {
+            const size_t row_px = static_cast<size_t>(y) * static_cast<size_t>(width_);
+            const uint8_t* src_row = src + row_px * static_cast<size_t>(ch);
+            uint8_t* dst_row = dst + row_px * 4u;
+            for (int x = rect.left; x < rect.left + rect.width; ++x) {
+                uint8_t r = 0, g = 0, b = 0, a = 255;
+                read_pixel_rgba(src_row + static_cast<size_t>(x) * static_cast<size_t>(ch), ch, r, g, b, a);
+                uint8_t* dp = dst_row + static_cast<size_t>(x) * 4u;
+                if (a < 128u) {
+                    dp[0] = 0u; dp[1] = 0u; dp[2] = 0u; dp[3] = 0u;
+                } else {
+                    dp[0] = r; dp[1] = g; dp[2] = b; dp[3] = 255u;
+                }
+            }
+        }
+    }
+
+    void clear_rect_in_prev(const GifRect& rect) noexcept {
+        uint8_t* dst = prev_frame_.data();
+        for (int y = rect.top; y < rect.top + rect.height; ++y) {
+            uint8_t* row =
+                dst +
+                (static_cast<size_t>(y) * static_cast<size_t>(width_) +
+                 static_cast<size_t>(rect.left)) * 4u;
+            std::memset(row, 0, static_cast<size_t>(rect.width) * 4u);
+        }
+    }
+
+    void emit_subframe(const PixelView& view,
+                       int delay_ms,
+                       uint8_t disposal,
+                       bool force_transparency) {
+        std::array<uint8_t, 256 * 3> palette{};
+        int palette_size = 0;
+        bool has_transparency = false;
+        build_median_cut_palette(view, workspace_, force_transparency,
+                                 palette, palette_size, has_transparency);
+
+        const int needed_entries = std::max(2, palette_size + (has_transparency ? 1 : 0));
+        uint8_t lct_bits = 1u;  // 2^1 = 2 entries minimum
+        while ((1 << lct_bits) < needed_entries && lct_bits < 8u) {
+            ++lct_bits;
+        }
+        const size_t lct_entries = size_t{1} << lct_bits;
+        const uint8_t transparent_index = has_transparency
+            ? static_cast<uint8_t>(palette_size)
+            : 0u;
+
+        map_pixels_dithered(view, palette, palette_size, has_transparency,
+                            transparent_index, workspace_, indices_buf_);
+
+        prev_frame_start_offset_ = out_.size();
+
+        // Graphic Control Extension
+        const uint8_t gce_packed = static_cast<uint8_t>(
+            (static_cast<unsigned>(disposal) << 2u) | (has_transparency ? 1u : 0u));
+        const uint16_t delay_cs = static_cast<uint16_t>(
+            std::clamp((delay_ms + 5) / 10, 0, 65535));
+        out_.push_back(0x21u);
+        out_.push_back(0xF9u);
+        out_.push_back(0x04u);
+        prev_gce_packed_offset_ = out_.size();
+        out_.push_back(gce_packed);
+        write_le16(out_, delay_cs);
+        out_.push_back(transparent_index);
+        out_.push_back(0x00u);
+
+        // Image Descriptor (sub-frame rect, smallest power-of-two LCT)
+        out_.push_back(0x2Cu);
+        write_le16(out_, static_cast<uint16_t>(view.left));
+        write_le16(out_, static_cast<uint16_t>(view.top));
+        write_le16(out_, static_cast<uint16_t>(view.width));
+        write_le16(out_, static_cast<uint16_t>(view.height));
+        const uint8_t img_packed = static_cast<uint8_t>(0x80u | (lct_bits - 1u));
+        out_.push_back(img_packed);
+
+        // Local Color Table (lct_entries * 3 bytes)
+        out_.insert(out_.end(), palette.begin(),
+                    palette.begin() + static_cast<std::ptrdiff_t>(lct_entries * 3u));
+
+        // LZW compressed image data
+        const uint8_t min_code_size = std::max<uint8_t>(2u, lct_bits);
+        write_lzw_image_data(out_, indices_buf_, min_code_size, workspace_);
+
+        prev_rect_ = GifRect{view.left, view.top, view.width, view.height};
+        prev_delay_ms_ = delay_ms;
+        if (has_transparency) {
+            emitted_transparency_flag_ = true;
+        }
+    }
+
+    void emit_minimal_1x1_frame(const Image& frame,
+                                int delay_ms,
+                                bool force_transparency) {
+        uint8_t r = 0, g = 0, b = 0, a = 255;
+        read_pixel_rgba(frame.data(), frame.channels(), r, g, b, a);
+        const bool is_trans = (a < 128u);
+        const bool has_transparency = is_trans || force_transparency;
+
+        prev_frame_start_offset_ = out_.size();
+
+        const uint8_t gce_packed = static_cast<uint8_t>(
+            (1u << 2u) | (has_transparency ? 1u : 0u));
+        const uint16_t delay_cs = static_cast<uint16_t>(
+            std::clamp((delay_ms + 5) / 10, 0, 65535));
+        out_.push_back(0x21u);
+        out_.push_back(0xF9u);
+        out_.push_back(0x04u);
+        prev_gce_packed_offset_ = out_.size();
+        out_.push_back(gce_packed);
+        write_le16(out_, delay_cs);
+        out_.push_back(1u);  // Transparent color index = 1 (in 2-entry LCT)
+        out_.push_back(0x00u);
+
+        out_.push_back(0x2Cu);
+        write_le16(out_, 0u);
+        write_le16(out_, 0u);
+        write_le16(out_, 1u);
+        write_le16(out_, 1u);
+        out_.push_back(0x80u);  // LCT flag=1, interlace=0, size=0 (2 entries)
+
+        // 2-entry Local Color Table (6 bytes)
+        if (is_trans) {
+            out_.insert(out_.end(), {0u, 0u, 0u, 0u, 0u, 0u});
+        } else {
+            out_.insert(out_.end(), {r, g, b, 0u, 0u, 0u});
+        }
+
+        indices_buf_.resize(1u);
+        indices_buf_[0] = is_trans ? 1u : 0u;
+        write_lzw_image_data(out_, indices_buf_, /*min_code_size=*/2u, workspace_);
+
+        prev_rect_ = GifRect{0, 0, 1, 1};
+        prev_delay_ms_ = delay_ms;
+        if (has_transparency) {
+            emitted_transparency_flag_ = true;
+        }
+    }
+
     std::vector<uint8_t> out_;
     std::vector<uint8_t> indices_buf_;
+    std::vector<uint8_t> prev_frame_;
+    GifEncodeWorkspace workspace_;
+    GifRect prev_rect_{};
+    size_t prev_frame_start_offset_ = 0u;
+    size_t prev_gce_packed_offset_ = 0u;
+    int prev_delay_ms_ = 0;
     int width_ = 0;
     int height_ = 0;
     int frame_count_ = 0;
+    bool single_frame_ = false;
+    bool emitted_transparency_flag_ = false;
     bool finished_ = false;
 };
 
@@ -1176,7 +1674,8 @@ auto load_gif(std::span<const uint8_t> buffer) -> std::expected<Image, ImageErro
 
 auto save_gif_to_memory(const Image& image, const std::string& xmp) -> std::expected<std::vector<uint8_t>, ImageError> {
     auto enc = GifAnimatedEncoder::create(image.width(), image.height(), 0, xmp,
-                                          /*write_netscape_loop=*/false);
+                                          /*write_netscape_loop=*/false,
+                                          /*single_frame=*/true);
     if (!enc.has_value()) {
         return std::unexpected(enc.error());
     }

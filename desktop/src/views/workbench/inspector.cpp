@@ -19,7 +19,7 @@ ActiveModelInfo inspectActiveModel(const upix::gui::Snapshot& snap) {
     info.displayShort = snap.model.empty()
         ? upix::i18n::tr(upix::i18n::Key::WbErrSelectModel)
         : snap.model.c_str();
-    auto scan = [&](const std::vector<upix::gui::ModelItem>& list, bool installedFlag) {
+    auto scan = [&](const auto& list, bool installedFlag) {
         for (const auto& m : list) {
             if (m.name == snap.model) {
                 if (!m.short_name.empty()) info.displayShort = m.short_name.c_str();
@@ -154,15 +154,14 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         snap.filename_template,
         static_cast<int>(snap.overwrite_policy));
     if (trackParams) {
-        if (state.prevJobPhase != snap.job.phase ||
-            state.prevDoneOutputs != snap.job.outputs ||
+        if (state.prevJobPhase != snap.job.phase || state.prevDoneOutputsSeq != snap.job.outputs_seq ||
             state.doneParamSig.empty()) {
             state.doneParamSig = curParamSig;
-            state.prevDoneOutputs = snap.job.outputs;
+            state.prevDoneOutputsSeq = snap.job.outputs_seq;
         }
     } else {
         state.doneParamSig.clear();
-        state.prevDoneOutputs.clear();
+        state.prevDoneOutputsSeq = 0;
     }
     state.prevJobPhase = snap.job.phase;
     const bool doneParamsChanged = trackParams && (curParamSig != state.doneParamSig);
@@ -564,7 +563,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
     case CtaMode::CompareChanged:
         if (priClicked) {
             state.doneParamSig.clear();
-            state.prevDoneOutputs.clear();
+            state.prevDoneOutputsSeq = 0;
             app.startJob(skipNeedsForce, skipPolicyOverride);
         }
         if (hasOut && ctl::secondaryButton(dl, ImGui::GetID("##cta_open_img"), tr(Key::CommonOpenImage), sansFont,
@@ -585,14 +584,14 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         if (ctl::iconAction(dl, ImGui::GetID("##cta_rerun_icon"), icoR.p0(), icoR.w,
                             "refresh", rerunLabel, sansFont, dp(17.0f), rMd, !sizeResInvalid, true)) {
             state.doneParamSig.clear();
-            state.prevDoneOutputs.clear();
+            state.prevDoneOutputsSeq = 0;
             app.startJob(skipNeedsForce, skipPolicyOverride);
         }
         break;
     case CtaMode::RetryFailed:
         if (priClicked) {
             state.doneParamSig.clear();
-            state.prevDoneOutputs.clear();
+            state.prevDoneOutputsSeq = 0;
             app.retryFailedItems();
         }
         if (hasOut && ctl::secondaryButton(dl, ImGui::GetID("##cta_retry_open_img"), tr(Key::CommonOpenImage), sansFont,
@@ -602,7 +601,7 @@ void renderInspectorPane(ImDrawList* dl, const upix::ui::flex::Rect& inspRect,
         if (ctl::iconAction(dl, ImGui::GetID("##cta_retry_rerun_icon"), icoR.p0(), icoR.w,
                             "refresh", rerunLabel, sansFont, dp(17.0f), rMd, !sizeResInvalid, true)) {
             state.doneParamSig.clear();
-            state.prevDoneOutputs.clear();
+            state.prevDoneOutputsSeq = 0;
             app.startJob(skipNeedsForce, skipPolicyOverride);
         }
         break;

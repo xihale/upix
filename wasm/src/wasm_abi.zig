@@ -9,6 +9,7 @@ const catalog = @import("catalog.zig");
 const codec = @import("codec.zig");
 const cpu_engine = @import("cpu_engine.zig");
 const ncnn = @import("ncnn.zig");
+const resize = @import("resize.zig");
 const tile = @import("tile.zig");
 
 pub const allocator: std.mem.Allocator = if (builtin.target.cpu.arch == .wasm32 and builtin.single_threaded)
@@ -520,6 +521,41 @@ pub export fn upix_bicubic_scale_u8(
     bicubic.bicubicScaleU8(allocator, sp[0..src_len], src_w, src_h, dp[0..dst_len], dst_w, dst_h) catch return;
 }
 
+pub export fn upix_resize_image_u8(
+    src_ptr: ?[*]const u8,
+    src_len: usize,
+    src_w: u32,
+    src_h: u32,
+    dst_ptr: ?[*]u8,
+    dst_len: usize,
+    dst_w: u32,
+    dst_h: u32,
+    channels: u32,
+    filter: u32,
+) i32 {
+    const sp = src_ptr orelse return setError("invalid source pointer in upix_resize_image_u8");
+    const dp = dst_ptr orelse return setError("invalid destination pointer in upix_resize_image_u8");
+    const filter_enum: resize.Filter = switch (filter) {
+        0 => .lanczos3,
+        1 => .bicubic,
+        else => return setErrorFmt("invalid filter {d} in upix_resize_image_u8", .{filter}),
+    };
+    resize.resizeImageU8(
+        allocator,
+        sp[0..src_len],
+        src_w,
+        src_h,
+        dp[0..dst_len],
+        dst_w,
+        dst_h,
+        channels,
+        filter_enum,
+    ) catch |err| {
+        return setErrorFmt("resize error: {s}", .{@errorName(err)});
+    };
+    return 0;
+}
+
 // ============================================================================
 // Image Codecs & Metadata
 // ============================================================================
@@ -733,4 +769,25 @@ test "scratch alloc/dealloc roundtrip is symmetric" {
     const p3 = upix_alloc(512) orelse return error.OutOfMemory;
     @memset(p3[0..512], 0xEF);
     upix_dealloc(p3, 512);
+}
+
+test "upix_resize_image_u8 ABI smoke and error reporting" {
+    const src_len: usize = 8 * 8 * 4;
+    const dst_len: usize = 4 * 4 * 4;
+    const src = upix_alloc(src_len) orelse return error.OutOfMemory;
+    defer upix_dealloc(src, src_len);
+    const dst = upix_alloc(dst_len) orelse return error.OutOfMemory;
+    defer upix_dealloc(dst, dst_len);
+
+    @memset(src[0..src_len], 128);
+    @memset(dst[0..dst_len], 0);
+
+    try std.testing.expectEqual(@as(i32, 0), upix_resize_image_u8(src, src_len, 8, 8, dst, dst_len, 4, 4, 4, 0));
+    for (dst[0..dst_len]) |v| {
+        try std.testing.expectEqual(@as(u8, 128), v);
+    }
+
+    // Invalid filter returns -1 and populates last error.
+    try std.testing.expectEqual(@as(i32, -1), upix_resize_image_u8(src, src_len, 8, 8, dst, dst_len, 4, 4, 4, 99));
+    try std.testing.expect(upix_last_error_len() > 0);
 }

@@ -23,16 +23,33 @@ self.onmessage = async (event) => {
     }
 
     if (msg.type === 'resize') {
+      if (!bridge) {
+        try {
+          bridge = await UpixWasmBridge.create();
+        } catch {
+          bridge = null;
+        }
+      }
       const srcU8 = new Uint8Array(msg.pixelsBuffer);
-      const out = resizeImageU8(
-        srcU8,
-        msg.srcW,
-        msg.srcH,
-        msg.dstW,
-        msg.dstH,
-        msg.channels,
-        msg.filter,
-      );
+      const out = typeof bridge?.resizeImageU8 === 'function'
+        ? bridge.resizeImageU8(
+          srcU8,
+          msg.srcW,
+          msg.srcH,
+          msg.dstW,
+          msg.dstH,
+          msg.channels,
+          msg.filter,
+        )
+        : resizeImageU8(
+          srcU8,
+          msg.srcW,
+          msg.srcH,
+          msg.dstW,
+          msg.dstH,
+          msg.channels,
+          msg.filter,
+        );
       self.postMessage(
         {
           type: 'resized',
@@ -61,6 +78,7 @@ self.onmessage = async (event) => {
         msg.pngLevel,
         msg.xmp,
         metadata,
+        msg.resize || null,
       );
       const outBytes = bridge.readResultBytesCopy();
       self.postMessage(
@@ -91,6 +109,7 @@ self.onmessage = async (event) => {
         msg.jpegSubsampling,
         msg.xmp,
         metadata,
+        msg.resize || null,
       );
       const outBytes = bridge.readResultBytesCopy();
       self.postMessage(
@@ -115,6 +134,7 @@ self.onmessage = async (event) => {
         msg.height,
         msg.channels,
         msg.xmp,
+        msg.resize || null,
       );
       const outBytes = bridge.readResultBytesCopy();
       self.postMessage(

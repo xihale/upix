@@ -101,6 +101,14 @@ namespace detail {
 // parallel engine instances don't race the ncnn global Vulkan state.
 extern std::mutex g_vulkan_init_mutex;
 
+// Per-VulkanDevice model-load mutex registry: distinct Vulkan devices load
+// models concurrently while workers targeting the same VulkanDevice remain
+// serialized across load_param, weight upload, and GPU pipeline init.
+// Null vkdev returns a standalone mutex; clear_vulkan_device_model_load_mutexes()
+// drops map entries on GPU stack teardown without invalidating live shared_ptrs.
+std::shared_ptr<std::mutex> acquire_vulkan_device_model_load_mutex(const ncnn::VulkanDevice* vkdev);
+void clear_vulkan_device_model_load_mutexes();
+
 // Blob-cache budget in bytes. UPIX_GPU_BLOB_BUDGET_MB wins (0 disables the
 // cap, malformed/negative falls back); default = 50% of heap_budget_mb clamped
 // to [256, 4096] MB and bounded by heap_budget_mb, with a 1024 MB fallback

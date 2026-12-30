@@ -688,7 +688,7 @@ auto ServeDaemon::handle_client_inner(std::unique_ptr<LocalSocket>& sock,
         const bool can_stream_format =
             use_u16_pipeline
                 ? (out_format == "png")
-                : (out_format == "png" || out_format == "jpg" || out_format == "jpeg");
+                : StreamingImageEncoder::supports_format(out_format);
         if (!skip_stream_for_bit_depth && can_stream_format) {
             stream_encoder = StreamingImageEncoder::open(
                 final_path, out_format, out_w, out_h, in_ch,

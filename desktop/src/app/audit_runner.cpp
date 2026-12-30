@@ -94,9 +94,9 @@ bool runAuditMotion(ImGui_ImplVulkanH_Window* wd, OffscreenTarget* ot, SDL_Windo
                          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                          ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground);
             ImDrawList* dl = ImGui::GetWindowDrawList();
-            auto snap = app.snapshot();
-            geist::mode() = snap.dark_mode ? geist::Mode::Dark : geist::Mode::Light;
-            renderTopBar(dl, winSize, ui, snap);
+            const auto snap = app.snapshotPtr();
+            geist::mode() = snap->dark_mode ? geist::Mode::Dark : geist::Mode::Light;
+            renderTopBar(dl, winSize, ui, *snap);
             if (ui.requestDarkMode >= 0) {
                 const bool wantDark = (ui.requestDarkMode != 0);
                 app.setDarkMode(wantDark, false);
@@ -148,9 +148,9 @@ bool runAuditMotion(ImGui_ImplVulkanH_Window* wd, OffscreenTarget* ot, SDL_Windo
                              ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                              ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground);
                 ImDrawList* dl = ImGui::GetWindowDrawList();
-                auto snap = app.snapshot();
-                geist::mode() = snap.dark_mode ? geist::Mode::Dark : geist::Mode::Light;
-                renderTopBar(dl, winSize, ui, snap);
+                const auto snap = app.snapshotPtr();
+                geist::mode() = snap->dark_mode ? geist::Mode::Dark : geist::Mode::Light;
+                renderTopBar(dl, winSize, ui, *snap);
                 ImGui::End();
                 ImGui::Render();
                 if (ot) {

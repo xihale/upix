@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   MAX_OUTPUT_SCALE,
   MAX_WEB_EDGE,
@@ -8,6 +11,10 @@ import {
   resolveOutputDimensions,
   resizeImageU8,
 } from '../src/runtime/resize.js';
+import { EncodeWorkerManager } from '../src/runtime/encode-worker.js';
+import { decodeInputImage, encodeOutputImage } from '../src/runtime/image-io.js';
+import { UpixWasmBridge } from '../src/runtime/wasm-bridge.js';
+import { createUpixRuntime } from '../src/runtime/index.js';
 import {
   createActions,
   findOutputSizingError,
@@ -15,6 +22,39 @@ import {
 } from '../src/actions.js';
 import { createStore } from '../src/store.js';
 import { loadLocale, setActiveLocale, t } from '../src/i18n/index.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SIMD_WASM_PATH = path.resolve(__dirname, '../public/wasm/upix_wasm.wasm');
+const SCALAR_WASM_PATH = path.resolve(__dirname, '../public/wasm/upix_wasm_scalar.wasm');
+
+async function loadWasmBridge(wasmPath) {
+  const bytes = fs.readFileSync(wasmPath);
+  const mod = await globalThis.WebAssembly.compile(bytes);
+  return UpixWasmBridge.create(mod);
+}
+
+async function withPatchedGlobals(overrides, fn) {
+  const saved = new Map();
+  for (const [key, value] of Object.entries(overrides)) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, {
+      value,
+      configurable: true,
+      writable: true,
+    });
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [key, desc] of saved.entries()) {
+      if (desc) {
+        Object.defineProperty(globalThis, key, desc);
+      } else {
+        delete globalThis[key];
+      }
+    }
+  }
+}
 
 test('resolveOutputDimensions handles native, scale, width, height, and exact dimensions', () => {
   const nativeRes = resolveOutputDimensions({ inW: 1000, inH: 500, nativeScale: 4 });
@@ -508,4 +548,329 @@ test('streaming resizeImageU8 matches reference two-pass math across 1, 2, 3, an
       }
     }
   }
+});
+
+test('UpixWasmBridge.resizeImageU8 matches JS resizeImageU8 within 1 LSB across 1, 2, 3, and 4 channels (SIMD128 & scalar)', async (ctx) => {
+  if (!fs.existsSync(SIMD_WASM_PATH) || !fs.existsSync(SCALAR_WASM_PATH)) {
+    ctx.skip('upix_wasm.wasm / upix_wasm_scalar.wasm not built yet');
+    return;
+  }
+
+  const bridges = [
+    ['simd128', await loadWasmBridge(SIMD_WASM_PATH)],
+    ['scalar', await loadWasmBridge(SCALAR_WASM_PATH)],
+  ];
+  const shapes = [
+    [37, 29, 17, 13], // downscale
+    [13, 11, 29, 23], // upscale
+    [64, 64, 5, 5],   // high downscale ratio
+    [31, 19, 11, 27], // mixed aspect ratio
+    [12, 10, 12, 10], // identity
+  ];
+
+  for (const [label, bridge] of bridges) {
+    for (const filter of ['lanczos3', 'bicubic']) {
+      for (const channels of [1, 2, 3, 4]) {
+        for (const [srcW, srcH, dstW, dstH] of shapes) {
+          const src = makePatternImage(srcW, srcH, channels);
+          const expected = resizeImageU8(src, srcW, srcH, dstW, dstH, channels, filter);
+          const actual = bridge.resizeImageU8(src, srcW, srcH, dstW, dstH, channels, filter);
+          assert.equal(actual.length, expected.length);
+          let maxDiff = 0;
+          for (let i = 0; i < expected.length; i += 1) {
+            const diff = Math.abs(actual[i] - expected[i]);
+            if (diff > maxDiff) maxDiff = diff;
+          }
+          assert.ok(
+            maxDiff <= 1,
+            `${label} ${filter} ch=${channels} ${srcW}x${srcH}->${dstW}x${dstH}: maxDiff=${maxDiff} > 1`,
+          );
+        }
+      }
+    }
+    bridge.dispose();
+  }
+});
+
+test('UpixWasmBridge.resizeImageU8 falls back to JS resizeImageU8 when upix_resize_image_u8 is absent', () => {
+  const memory = new globalThis.WebAssembly.Memory({ initial: 1 });
+  const legacyBridge = new UpixWasmBridge({ exports: { memory } }, null);
+  const src = makePatternImage(16, 12, 4);
+  const expected = resizeImageU8(src, 16, 12, 8, 6, 4, 'bicubic');
+  const actual = legacyBridge.resizeImageU8(src, 16, 12, 8, 6, 4, 'bicubic');
+  assert.deepEqual(actual, expected);
+});
+
+test('fused resize + encode executes a single worker round-trip for PNG, JPEG, and lossless WebP with matching dimensions and metadata', async (ctx) => {
+  if (!fs.existsSync(SIMD_WASM_PATH)) {
+    ctx.skip('upix_wasm.wasm not built yet');
+    return;
+  }
+  const wasmBridge = await loadWasmBridge(SIMD_WASM_PATH);
+
+  const srcW = 24;
+  const srcH = 16;
+  const dstW = 12;
+  const dstH = 8;
+  const channels = 4;
+  const srcPixels = makePatternImage(srcW, srcH, channels);
+  const xmp = wasmBridge.buildSrXmp('NomosUni-SPAN-x2', 2, 1730000123);
+  const fakeIcc = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const metadata = { exif: null, icc: fakeIcc };
+
+  const postedMessages = [];
+  class MockFusedEncodeWorker {
+    constructor() {
+      this.onmessage = null;
+      this.onerror = null;
+      this.onmessageerror = null;
+      this.terminated = false;
+    }
+    postMessage(msg) {
+      postedMessages.push(msg);
+      if (msg.type === 'init') {
+        globalThis.queueMicrotask(() => {
+          if (!this.terminated && this.onmessage) {
+            this.onmessage({ data: { type: 'ready', reqId: msg.reqId } });
+          }
+        });
+        return;
+      }
+      if (msg.type === 'encode_png' || msg.type === 'encode_jpeg' || msg.type === 'encode_webp_lossless') {
+        const px = new Uint8Array(msg.pixelsBuffer);
+        const meta = (msg.exifBytes || msg.iccBytes)
+          ? { exif: msg.exifBytes || null, icc: msg.iccBytes || null }
+          : null;
+        if (msg.type === 'encode_png') {
+          wasmBridge.encodePng(px, msg.width, msg.height, msg.channels, msg.quality, msg.pngLevel, msg.xmp, meta, msg.resize || null);
+        } else if (msg.type === 'encode_jpeg') {
+          wasmBridge.encodeJpeg(px, msg.width, msg.height, msg.channels, msg.quality, msg.jpegSubsampling, msg.xmp, meta, msg.resize || null);
+        } else {
+          wasmBridge.encodeWebpLossless(px, msg.width, msg.height, msg.channels, msg.xmp, msg.resize || null);
+        }
+        const outBytes = wasmBridge.readResultBytesCopy();
+        globalThis.queueMicrotask(() => {
+          if (!this.terminated && this.onmessage) {
+            this.onmessage({ data: { type: 'encoded', reqId: msg.reqId, outBuffer: outBytes.buffer } });
+          }
+        });
+      }
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  await withPatchedGlobals({ Worker: MockFusedEncodeWorker }, async () => {
+    const encodeWorker = new EncodeWorkerManager(() => wasmBridge);
+    try {
+      const resizeDesc = { srcW, srcH, dstW, dstH, filter: 'lanczos3' };
+      const resizedRef = wasmBridge.resizeImageU8(srcPixels, srcW, srcH, dstW, dstH, channels, 'lanczos3');
+
+      for (const cfg of [
+        { outputFormat: 'png', webpLossless: false, expectedType: 'encode_png', probeFmt: 'png', checkIcc: true },
+        { outputFormat: 'jpeg', webpLossless: false, expectedType: 'encode_jpeg', probeFmt: 'jpeg', checkIcc: true },
+        { outputFormat: 'webp', webpLossless: true, expectedType: 'encode_webp_lossless', probeFmt: 'webp', checkIcc: false },
+      ]) {
+        const beforeCount = postedMessages.length;
+        const fused = await encodeOutputImage(
+          wasmBridge,
+          srcPixels.slice(),
+          dstW,
+          dstH,
+          channels,
+          {
+            outputFormat: cfg.outputFormat,
+            webpLossless: cfg.webpLossless,
+            encodeWorker,
+            metadata,
+            resize: resizeDesc,
+          },
+          xmp,
+        );
+        const separate = await encodeOutputImage(
+          wasmBridge,
+          resizedRef,
+          dstW,
+          dstH,
+          channels,
+          {
+            outputFormat: cfg.outputFormat,
+            webpLossless: cfg.webpLossless,
+            metadata,
+          },
+          xmp,
+        );
+
+        const jobMessages = postedMessages.slice(beforeCount).filter(m => m.type !== 'init');
+        assert.equal(jobMessages.length, 1, `expected 1 worker round-trip for ${cfg.outputFormat}`);
+        assert.equal(jobMessages[0].type, cfg.expectedType);
+        assert.deepEqual(jobMessages[0].resize, resizeDesc);
+
+        const fusedBytes = new Uint8Array(await fused.blob.arrayBuffer());
+        const separateBytes = new Uint8Array(await separate.blob.arrayBuffer());
+        assert.deepEqual(fusedBytes, separateBytes, `fused output must match separate resize+encode for ${cfg.outputFormat}`);
+
+        const header = await decodeInputImage(fused.blob, wasmBridge, { metadataOnly: true });
+        assert.equal(header?.width, dstW);
+        assert.equal(header?.height, dstH);
+
+        const marker = wasmBridge.probeSrMarker(fusedBytes);
+        assert.equal(marker?.model, 'NomosUni-SPAN-x2');
+        if (cfg.checkIcc) {
+          const extractedMeta = wasmBridge.extractMetadata(fusedBytes);
+          assert.deepEqual(extractedMeta.icc, fakeIcc);
+        }
+      }
+    } finally {
+      encodeWorker.dispose();
+    }
+  });
+
+  wasmBridge.dispose();
+});
+
+test('UpixRuntime._processImageImpl fuses resize+encode in one worker message for PNG/JPEG/lossless WebP and uses standalone resize for lossy WebP', async (ctx) => {
+  if (!fs.existsSync(SIMD_WASM_PATH)) {
+    ctx.skip('upix_wasm.wasm not built yet');
+    return;
+  }
+  const wasmBridge = await loadWasmBridge(SIMD_WASM_PATH);
+
+  const inW = 8;
+  const inH = 6;
+  const rgba = makePatternImage(inW, inH, 4);
+  for (let i = 0; i < inW * inH; i += 1) rgba[i * 4 + 3] = 255;
+
+  class FakeCanvas {
+    constructor(w, h) {
+      this.width = w;
+      this.height = h;
+    }
+    getContext() {
+      return {
+        drawImage() {},
+        putImageData() {},
+        getImageData: () => ({ data: new Uint8ClampedArray(rgba) }),
+      };
+    }
+    async convertToBlob() {
+      return new globalThis.Blob([new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50])], {
+        type: 'image/webp',
+      });
+    }
+  }
+
+  const fakeInputPng = new globalThis.Blob(
+    [new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])],
+    { type: 'image/png' },
+  );
+  fakeInputPng.name = 'sample.png';
+
+  const workerEvents = [];
+  const runtime = createUpixRuntime();
+  runtime.wasm = wasmBridge;
+  runtime.init = async () => {};
+  runtime.getCapabilities = async () => ({
+    wasm: { available: true },
+    webgpu: { available: false },
+    webnn: { available: false },
+  });
+  runtime.resolveModelPayload = async () => ({
+    name: 'mock-x2',
+    paramText: '',
+    binBytes: new Uint8Array(0),
+  });
+  runtime.getModelBriefMeta = () => ({ scale: 2, modelChannels: 3 });
+  runtime.getCpuBackend = async () => ({
+    async runTiles({ regions, onTileDone }) {
+      for (let i = 0; i < regions.length; i += 1) {
+        const r = regions[i];
+        const tileOut = new Float32Array((r.width * 2) * (r.height * 2) * 3).fill(0.5);
+        onTileDone(i, r, tileOut, 1);
+      }
+      return { deviceName: 'Mock CPU' };
+    },
+    dispose() {},
+  });
+  runtime.encodeWorker = {
+    async resizeImage(px, sW, sH, dW, dH, ch, filter) {
+      workerEvents.push({ type: 'resize', sW, sH, dW, dH, ch, filter });
+      return wasmBridge.resizeImageU8(px, sW, sH, dW, dH, ch, filter);
+    },
+    async encodePng(px, w, h, ch, q, lvl, xmp, _sig, meta, resize) {
+      workerEvents.push({ type: 'encode_png', w, h, resize });
+      return wasmBridge.encodePng(px, w, h, ch, q, lvl, xmp, meta, resize).slice();
+    },
+    async encodeJpeg(px, w, h, ch, q, sub, xmp, _sig, meta, resize) {
+      workerEvents.push({ type: 'encode_jpeg', w, h, resize });
+      return wasmBridge.encodeJpeg(px, w, h, ch, q, sub, xmp, meta, resize).slice();
+    },
+    async encodeWebpLossless(px, w, h, ch, xmp, _sig, resize) {
+      workerEvents.push({ type: 'encode_webp_lossless', w, h, resize });
+      return wasmBridge.encodeWebpLossless(px, w, h, ch, xmp, resize).slice();
+    },
+    dispose() {},
+  };
+
+  await withPatchedGlobals(
+    {
+      OffscreenCanvas: FakeCanvas,
+      createImageBitmap: async () => ({ width: inW, height: inH, close() {} }),
+      ImageData: class FakeImageData {
+        constructor(data, w, h) {
+          this.data = data;
+          this.width = w;
+          this.height = h;
+        }
+      },
+    },
+    async () => {
+      // 1) PNG, JPEG, lossless WebP with custom outputScale=1.5 (needsResize=true): 1 worker call each.
+      for (const cfg of [
+        { outputFormat: 'png', webpLossless: false, expected: 'encode_png' },
+        { outputFormat: 'jpg', webpLossless: false, expected: 'encode_jpeg' },
+        { outputFormat: 'webp', webpLossless: true, expected: 'encode_webp_lossless' },
+      ]) {
+        workerEvents.length = 0;
+        const res = await runtime.processImage(fakeInputPng, {
+          backend: 'wasm',
+          modelName: 'mock-x2',
+          outputFormat: cfg.outputFormat,
+          webpLossless: cfg.webpLossless,
+          outputScale: 1.5,
+          resizeFilter: 'lanczos3',
+        });
+        assert.equal(res.outputWidth, 12);
+        assert.equal(res.outputHeight, 9);
+        assert.equal(workerEvents.length, 1);
+        assert.equal(workerEvents[0].type, cfg.expected);
+        assert.deepEqual(workerEvents[0].resize, {
+          srcW: 16,
+          srcH: 12,
+          dstW: 12,
+          dstH: 9,
+          filter: 'lanczos3',
+        });
+      }
+
+      // 2) Lossy WebP uses standalone resize message before canvas encoding.
+      workerEvents.length = 0;
+      const lossyRes = await runtime.processImage(fakeInputPng, {
+        backend: 'wasm',
+        modelName: 'mock-x2',
+        outputFormat: 'webp',
+        webpLossless: false,
+        outputScale: 1.5,
+        resizeFilter: 'bicubic',
+      });
+      assert.equal(lossyRes.outputWidth, 12);
+      assert.equal(lossyRes.outputHeight, 9);
+      assert.equal(workerEvents.length, 1);
+      assert.equal(workerEvents[0].type, 'resize');
+      assert.equal(workerEvents[0].filter, 'bicubic');
+    },
+  );
+
+  wasmBridge.dispose();
 });

@@ -30,13 +30,14 @@ std::string formatHostLog(const char* tag, const std::string& msg) {
 }
 
 void appendHostLog(HostState& host, std::string line) {
-    if (host.logs.size() >= kMaxHostLogLines) {
+    auto& logs = cowMutate(host.logs);
+    if (logs.size() >= kMaxHostLogLines) {
         // Drop the oldest quarter in one erase so this stays amortized O(1)
         // instead of shifting the vector on every line past the cap.
         const std::size_t drop = std::max<std::size_t>(1, kMaxHostLogLines / 4);
-        host.logs.erase(host.logs.begin(), host.logs.begin() + static_cast<std::ptrdiff_t>(drop));
+        logs.erase(logs.begin(), logs.begin() + static_cast<std::ptrdiff_t>(drop));
     }
-    host.logs.push_back(std::move(line));
+    logs.push_back(std::move(line));
     host.logs_seq++;
 }
 
@@ -235,12 +236,12 @@ void AppState::hostStart() {
                 if (!hostAlive->load(std::memory_order_acquire)) return;
                 snap_.host.running = true;
                 snap_.host.fingerprint = card.fingerprint;
-                snap_.host.ips = card.addresses;
+                detail::cowAssign(snap_.host.ips, card.addresses);
                 if (snap_.host.selected_ip_idx >= static_cast<int>(snap_.host.ips.size())) {
                     snap_.host.selected_ip_idx = 0;
                 }
                 snap_.host.qr_payload = card.qr_payload;
-                snap_.host.trusted_devices = std::move(trusted);
+                detail::cowAssign(snap_.host.trusted_devices, std::move(trusted));
                 detail::appendHostLog(snap_.host, detail::formatHostLog("HOST", upix::i18n::fmt(upix::i18n::Key::HostLogListeningFmt, port)));
             });
 
@@ -395,7 +396,8 @@ void AppState::hostDecide(bool allow) {
                 if (td.fingerprint == resolvedFp) { exists = true; break; }
             }
             if (!exists) {
-                snap_.host.trusted_devices.push_back(TrustedDeviceItem{resolvedDev, resolvedFp, true});
+                detail::cowMutate(snap_.host.trusted_devices)
+                    .push_back(TrustedDeviceItem{resolvedDev, resolvedFp, true});
             }
         }
     }
@@ -418,10 +420,13 @@ void AppState::removeTrustedDevice(const std::string& fingerprint) {
         });
     }
     std::lock_guard<std::mutex> lk(mtx_);
-    snap_.host.trusted_devices.erase(
-        std::remove_if(snap_.host.trusted_devices.begin(), snap_.host.trusted_devices.end(),
-                       [&](const TrustedDeviceItem& td) { return td.fingerprint == fingerprint; }),
-        snap_.host.trusted_devices.end());
+    if (std::any_of(snap_.host.trusted_devices.begin(), snap_.host.trusted_devices.end(),
+                    [&](const TrustedDeviceItem& td) { return td.fingerprint == fingerprint; })) {
+        auto& devices = detail::cowMutate(snap_.host.trusted_devices);
+        devices.erase(std::remove_if(devices.begin(), devices.end(),
+                                     [&](const TrustedDeviceItem& td) { return td.fingerprint == fingerprint; }),
+                      devices.end());
+    }
     publishLocked();
 }
 
@@ -438,7 +443,7 @@ void AppState::clearTrustedDevices() {
         });
     }
     std::lock_guard<std::mutex> lk(mtx_);
-    snap_.host.trusted_devices.clear();
+    detail::cowClear(snap_.host.trusted_devices);
     publishLocked();
 }
 

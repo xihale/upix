@@ -42,6 +42,86 @@ inline constexpr std::size_t kMaxHostLogLines = 512;
 
 namespace detail {
 
+template <typename T> std::vector<T>& cowMutate(SharedSlice<T>& slice) {
+    if (slice.ptr_.use_count() == 1) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return const_cast<std::vector<T>&>(*slice.ptr_);
+    }
+    auto copy = std::make_shared<std::vector<T>>(*slice.ptr_);
+    std::vector<T>& ref = *copy;
+    slice.ptr_ = std::move(copy);
+    return ref;
+}
+
+template <typename T> void cowAssign(SharedSlice<T>& slice, std::vector<T> value) {
+    if (value.empty()) {
+        slice = SharedSlice<T>{};
+        return;
+    }
+    slice.ptr_ = std::make_shared<std::vector<T>>(std::move(value));
+}
+
+template <typename T> void cowClear(SharedSlice<T>& slice) {
+    if (slice.empty()) return;
+    if (slice.ptr_.use_count() == 1) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const_cast<std::vector<T>&>(*slice.ptr_).clear();
+        return;
+    }
+    slice = SharedSlice<T>{};
+}
+
+inline std::shared_ptr<const InputItem> makeInputItem(InputItem item) {
+    return std::make_shared<InputItem>(std::move(item));
+}
+
+inline std::vector<std::shared_ptr<const InputItem>>& cowMutateInputsVec(InputSlice& slice) {
+    if (slice.ptr_.use_count() == 1) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return const_cast<std::vector<std::shared_ptr<const InputItem>>&>(*slice.ptr_);
+    }
+    auto copy = std::make_shared<std::vector<std::shared_ptr<const InputItem>>>(*slice.ptr_);
+    auto& ref = *copy;
+    slice.ptr_ = std::move(copy);
+    return ref;
+}
+
+inline InputItem& cowMutateInputItem(InputSlice& slice, std::size_t idx) {
+    auto& vec = cowMutateInputsVec(slice);
+    auto& itemPtr = vec[idx];
+    if (itemPtr.use_count() == 1) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return const_cast<InputItem&>(*itemPtr);
+    }
+    auto copy = std::make_shared<InputItem>(*itemPtr);
+    InputItem& ref = *copy;
+    itemPtr = std::move(copy);
+    return ref;
+}
+
+inline void cowAssignInputs(InputSlice& slice, std::vector<InputItem> items) {
+    if (items.empty()) {
+        slice = InputSlice{};
+        return;
+    }
+    auto vec = std::make_shared<std::vector<std::shared_ptr<const InputItem>>>();
+    vec->reserve(items.size());
+    for (auto& item : items) {
+        vec->push_back(makeInputItem(std::move(item)));
+    }
+    slice.ptr_ = std::move(vec);
+}
+
+inline void cowClearInputs(InputSlice& slice) {
+    if (slice.empty()) return;
+    if (slice.ptr_.use_count() == 1) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const_cast<std::vector<std::shared_ptr<const InputItem>>&>(*slice.ptr_).clear();
+        return;
+    }
+    slice = InputSlice{};
+}
+
 struct MachinePrefs {
     bool gpu = true;
     int gpu_id = -1;
@@ -223,4 +303,39 @@ std::vector<TrustedDeviceItem> trustedItemsFromInfos(
 std::vector<TrustedDeviceItem> loadTrustedDevicesFromDisk();
 
 } // namespace detail
+
+template <typename Fn> void AppState::mutateInputItem(std::size_t idx, Fn&& fn) {
+    const InputItem& before = snap_.inputs[idx];
+    const bool wasDone = (before.status_kind == 2 && !before.skipped);
+    const bool wasFailed = (before.status_kind == 3);
+    const bool hadBatch = !before.batch_root.empty();
+
+    InputItem& item = detail::cowMutateInputItem(snap_.inputs, idx);
+    fn(item);
+
+    const bool isDone = (item.status_kind == 2 && !item.skipped);
+    const bool isFailed = (item.status_kind == 3);
+    const bool hasBatch = !item.batch_root.empty();
+
+    if (wasDone != isDone) {
+        if (isDone)
+            ++snap_.done_count;
+        else if (snap_.done_count > 0)
+            --snap_.done_count;
+    }
+    if (wasFailed != isFailed) {
+        if (isFailed)
+            ++snap_.failed_count;
+        else if (snap_.failed_count > 0)
+            --snap_.failed_count;
+    }
+    if (hadBatch != hasBatch) {
+        if (hasBatch)
+            ++batch_root_count_;
+        else if (batch_root_count_ > 0)
+            --batch_root_count_;
+        snap_.has_batch_root = (batch_root_count_ > 0);
+    }
+}
+
 } // namespace upix::gui

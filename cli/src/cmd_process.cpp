@@ -731,12 +731,12 @@ int cmd_process(const args::Process& a) {
          upix::format_supports_16bit(resolved_out_format));
 
     // Line-encodable formats stream when output stays at native model scale:
-    // 8-bit fast path streams PNG/JPEG; 16-bit pipeline streams PNG (bit_depth=16)
+    // the 8-bit fast path streams every StreamingImageEncoder-supported format
+    // (PNG/JPEG/TIFF/BMP); the 16-bit pipeline streams PNG (bit_depth=16)
     // unless explicit 8-bit downconversion was requested. Finalized bands go
     // straight from the tile pipeline into the encoder, so no whole-frame output
-    // buffer is allocated. When post-upscale resizing or non-streaming formats
-    // (such as TIFF/WebP/AVIF) are active, inference writes to a whole-frame
-    // buffer before encoding.
+    // buffer is allocated. When post-upscale resizing or unsupported formats
+    // are active, inference writes to a whole-frame buffer before encoding.
     auto open_stream_encoder = [&]() -> std::unique_ptr<upix::StreamingImageEncoder> {
         if (resolved_size.needs_resize) {
             return nullptr;
@@ -754,8 +754,7 @@ int cmd_process(const args::Process& a) {
                 image.channels(), config.output_quality, sr_xmp, config.encoder,
                 image.metadata(), /*bit_depth=*/16);
         }
-        if (resolved_out_format != "png" && resolved_out_format != "jpg" &&
-            resolved_out_format != "jpeg") {
+        if (!upix::StreamingImageEncoder::supports_format(resolved_out_format)) {
             return nullptr;
         }
         return upix::StreamingImageEncoder::open(

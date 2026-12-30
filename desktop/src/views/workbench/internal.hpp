@@ -105,7 +105,7 @@ struct InspectorState {
     float scrollTarget = 0.0f;
     std::string doneParamSig;
     upix::gui::JobPhase prevJobPhase = upix::gui::JobPhase::Idle;
-    std::vector<std::string> prevDoneOutputs;
+    std::uint64_t prevDoneOutputsSeq = 0;
     std::string prevCtaLabel;
     std::string curCtaLabel;
     double ctaSwapStartSec = -1.0;
