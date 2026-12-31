@@ -23,6 +23,7 @@ struct DiagnosticInfo {
     bool auto_multi_gpu = false;
     std::vector<int> gpu_ids;
     std::vector<DiagnosticDeviceInfo> gpu_devices;
+    bool gpu_devices_probed = true;
     int tile_size = 0;
     upix::BitDepth bit_depth = upix::BitDepth::Auto;
     std::string models_dir;
@@ -118,7 +119,11 @@ inline std::string formatDiagnosticReport(const DiagnosticInfo& info,
 
     out += "GPU Devices:\n";
     if (info.gpu_devices.empty()) {
-        out += "  - None detected\n";
+        if (info.gpu && !info.gpu_devices_probed) {
+            out += "  - Not probed yet\n";
+        } else {
+            out += "  - None detected\n";
+        }
     } else {
         for (const auto& d : info.gpu_devices) {
             if (d.memory_mb > 0) {

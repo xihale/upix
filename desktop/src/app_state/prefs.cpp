@@ -943,15 +943,10 @@ void AppState::setTileSize(int ts) {
 }
 
 void AppState::setGpu(bool g) {
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        snap_.gpu = g;
-        scheduleSavePrefs();
-        publishLocked();
-    }
-    if (g) {
-        ensureGpuDevicesLoaded();
-    }
+    std::lock_guard<std::mutex> lk(mtx_);
+    snap_.gpu = g;
+    scheduleSavePrefs();
+    publishLocked();
 }
 
 void AppState::setGpuId(int id) {

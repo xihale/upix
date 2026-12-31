@@ -2077,6 +2077,128 @@ int main() {
             CHECK(probeCalls.load(std::memory_order_acquire) == 0);
         }
 
+        // 20d. setGpu(true) and buildDiagnosticReport() do not trigger GPU probing;
+        //      diagnostics reports "Not probed yet" until explicit ensureGpuDevicesLoaded().
+        {
+            const fs::path deferredPrefs = tmpRoot / "lazy_gpu_deferred_prefs.json";
+            {
+                std::ofstream out(deferredPrefs, std::ios::binary | std::ios::trunc);
+                out << R"({"schema_version":2,"gpu":false,"gpu_id":1})";
+            }
+
+            upix::gui::AppState app(deferredPrefs.string());
+            std::atomic<int> probeCalls{0};
+            app.setGpuDeviceProberForTesting([&]() {
+                probeCalls.fetch_add(1, std::memory_order_acq_rel);
+                upix::DeviceCapability gpu0{};
+                gpu0.type = upix::DeviceType::GPU_VULKAN;
+                gpu0.name = "Mock Deferred iGPU";
+                gpu0.device_index = 0;
+                upix::DeviceCapability gpu1{};
+                gpu1.type = upix::DeviceType::GPU_VULKAN;
+                gpu1.name = "Mock Deferred dGPU";
+                gpu1.device_index = 1;
+                return std::vector<upix::DeviceCapability>{gpu0, gpu1};
+            });
+
+            app.setGpu(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            app.pollEvents();
+            CHECK(app.snapshot().gpu);
+            CHECK(!app.snapshot().gpu_devices_probed);
+            CHECK(!app.snapshot().gpu_devices_loading);
+            CHECK(app.snapshot().gpu_devices.empty());
+            CHECK(probeCalls.load(std::memory_order_acquire) == 0);
+
+            const std::string preProbeReport = app.buildDiagnosticReport();
+            CHECK(preProbeReport.find("Not probed yet") != std::string::npos);
+            CHECK(probeCalls.load(std::memory_order_acquire) == 0);
+
+            app.ensureGpuDevicesLoaded();
+            waitUntil(app, [&]() { return app.snapshot().gpu_devices_probed; });
+            CHECK(probeCalls.load(std::memory_order_acquire) == 1);
+            CHECK(!app.snapshot().gpu_devices_loading);
+            CHECK(app.snapshot().gpu_devices.size() == 2);
+            CHECK(app.snapshot().gpu_id == 1);
+
+            const std::string postProbeReport = app.buildDiagnosticReport();
+            CHECK(postProbeReport.find("[1] Mock Deferred dGPU") != std::string::npos);
+        }
+
+        // 20e. Empty probe result sets gpu_devices_probed and reports "None detected".
+        {
+            const fs::path emptyGpuPrefs = tmpRoot / "lazy_gpu_empty_probe_prefs.json";
+            {
+                std::ofstream out(emptyGpuPrefs, std::ios::binary | std::ios::trunc);
+                out << R"({"schema_version":2,"gpu":true,"gpu_id":-1})";
+            }
+
+            upix::gui::AppState app(emptyGpuPrefs.string());
+            app.setGpuDeviceProberForTesting([]() {
+                upix::DeviceCapability cpu{};
+                cpu.type = upix::DeviceType::CPU;
+                cpu.name = "CPU";
+                cpu.device_index = -1;
+                return std::vector<upix::DeviceCapability>{cpu};
+            });
+            CHECK(!app.snapshot().gpu_devices_probed);
+            app.ensureGpuDevicesLoaded();
+            waitUntil(app, [&]() { return app.snapshot().gpu_devices_probed; });
+            CHECK(app.snapshot().gpu_devices.empty());
+            const std::string report = app.buildDiagnosticReport();
+            CHECK(report.find("None detected") != std::string::npos);
+            CHECK(report.find("Not probed yet") == std::string::npos);
+        }
+
+        // 20f. Probe-only Vulkan stack is released immediately when absent before probe,
+        //      and preserved when already present before probe.
+        {
+            const char* forceCpu = std::getenv("UPIX_FORCE_CPU");
+            const bool skipVulkanProbe = forceCpu != nullptr && std::string(forceCpu) == "1";
+            if (!skipVulkanProbe && upix::live_engine_count() == 0) {
+                if (upix::is_gpu_stack_present()) {
+                    (void)upix::deep_idle_release_probe_gpu_stack();
+                }
+                CHECK(!upix::is_gpu_stack_present());
+
+                // Case 1: stack absent before probe -> released right after probe.
+                const fs::path probeReleasePrefs = tmpRoot / "lazy_gpu_probe_release_prefs.json";
+                {
+                    upix::gui::AppState app(probeReleasePrefs.string());
+                    app.setGpuDeviceProberForTesting([]() {
+                        upix::note_gpu_stack_present();
+                        upix::DeviceCapability gpu0{};
+                        gpu0.type = upix::DeviceType::GPU_VULKAN;
+                        gpu0.name = "Mock Probe GPU";
+                        gpu0.device_index = 0;
+                        return std::vector<upix::DeviceCapability>{gpu0};
+                    });
+                    app.ensureGpuDevicesLoaded();
+                    waitUntil(app, [&]() { return app.snapshot().gpu_devices_probed; });
+                    CHECK(!upix::is_gpu_stack_present());
+                }
+
+                // Case 2: stack already present before probe -> stays present after probe.
+                upix::note_gpu_stack_present();
+                CHECK(upix::is_gpu_stack_present());
+                const fs::path probeKeepPrefs = tmpRoot / "lazy_gpu_probe_keep_prefs.json";
+                {
+                    upix::gui::AppState app(probeKeepPrefs.string());
+                    app.setGpuDeviceProberForTesting([]() {
+                        upix::DeviceCapability gpu0{};
+                        gpu0.type = upix::DeviceType::GPU_VULKAN;
+                        gpu0.name = "Mock Warm GPU";
+                        gpu0.device_index = 0;
+                        return std::vector<upix::DeviceCapability>{gpu0};
+                    });
+                    app.ensureGpuDevicesLoaded();
+                    waitUntil(app, [&]() { return app.snapshot().gpu_devices_probed; });
+                    CHECK(upix::is_gpu_stack_present());
+                }
+                (void)upix::deep_idle_release_probe_gpu_stack();
+            }
+        }
+
         // 21. Multi-GPU (auto_multi_gpu / gpu_ids) and bit_depth prefs round-trip,
         //     mutual exclusion, legacy gui-prefs.json compatibility, and stale gpu_ids pruning.
         {

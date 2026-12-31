@@ -503,6 +503,59 @@ void test_stack_present_arms_policy_unit() {
     reload_gpu_deep_idle_policy_from_env();
 }
 
+// ── Part A4: immediate probe-only release & live-engine guard ───────────────
+void test_probe_only_release_unit() {
+    const char* force_cpu = std::getenv("UPIX_FORCE_CPU");
+    const bool skip_vulkan_probe = force_cpu != nullptr && std::string(force_cpu) == "1";
+
+    // Ensure clean starting state when Vulkan probing is allowed.
+    if (!skip_vulkan_probe && is_gpu_stack_present() && live_engine_count() == 0) {
+        (void)deep_idle_release_probe_gpu_stack();
+    }
+    if (!skip_vulkan_probe) {
+        EXPECT(!is_gpu_stack_present());
+        // No-op when no Vulkan stack was created.
+        EXPECT(!deep_idle_release_probe_gpu_stack());
+    }
+
+    // Even when UPIX_GPU_DEEP_IDLE_SECS=0 and UPIX_COORDINATOR_ENGINE_IDLE_SECS=0,
+    // probe-only release must honor the live-engine hard guard and then clear the
+    // stack immediately once live engines drop to zero.
+    set_env("UPIX_GPU_DEEP_IDLE_SECS", "0");
+    set_env("UPIX_COORDINATOR_ENGINE_IDLE_SECS", "0");
+    reload_gpu_deep_idle_policy_from_env();
+
+    {
+        auto live_engine = std::make_unique<FakeLifecycleEngine>();
+        EXPECT(live_engine_count() == 1);
+        note_gpu_stack_present();
+        EXPECT(is_gpu_stack_present());
+        EXPECT(!is_gpu_stack_torn_down());
+
+        // Must refuse while any engine is alive.
+        EXPECT(!deep_idle_release_probe_gpu_stack());
+        EXPECT(is_gpu_stack_present());
+        EXPECT(!is_gpu_stack_torn_down());
+    }
+    EXPECT(live_engine_count() == 0);
+
+    if (!skip_vulkan_probe) {
+        const uint64_t trim_before = trim_process_memory_count();
+        const bool released = deep_idle_release_probe_gpu_stack();
+        EXPECT(!is_gpu_stack_present());
+        if (released) {
+            EXPECT(is_gpu_stack_torn_down());
+            EXPECT(trim_process_memory_count() > trim_before);
+        }
+        // Second call is an idempotent no-op.
+        EXPECT(!deep_idle_release_probe_gpu_stack());
+    }
+
+    unset_env("UPIX_GPU_DEEP_IDLE_SECS");
+    unset_env("UPIX_COORDINATOR_ENGINE_IDLE_SECS");
+    reload_gpu_deep_idle_policy_from_env();
+}
+
 // ── Part B: process-global lifecycle (real GPU + models) ────────────────────
 int test_gpu_lifecycle() {
     const std::string models_dir = env_or("UPIX_TEST_MODELS_DIR", "./models");
@@ -667,7 +720,9 @@ int test_gpu_lifecycle() {
         fs::remove(tmp_key, ec);
     }
 
-    // UPIX_GPU_DEEP_IDLE_SECS=0 keeps the Vulkan stack alive even when idle.
+    // UPIX_GPU_DEEP_IDLE_SECS=0 keeps the Vulkan stack alive when idle,
+    // while probe-only teardown still releases a probe-created stack immediately
+    // and never disrupts an active inference engine.
     {
         set_env("UPIX_GPU_DEEP_IDLE_SECS", "0");
         reload_gpu_deep_idle_policy_from_env();
@@ -679,6 +734,38 @@ int test_gpu_lifecycle() {
         std::this_thread::sleep_for(std::chrono::milliseconds{1300});
         EXPECT(!deep_idle_release_gpu_if_expired());
         EXPECT(!is_gpu_stack_torn_down());
+
+        // Tear down so stack starts absent, then run a device probe and verify
+        // immediate probe-only release + trim_process_memory() despite timeout=0.
+        EXPECT(deep_idle_release_probe_gpu_stack());
+        EXPECT(!is_gpu_stack_present());
+        EXPECT(is_gpu_stack_torn_down());
+
+        {
+            auto probe_engine = create_ncnn_engine();
+            auto devs = probe_engine->list_devices();
+            EXPECT(!devs.empty());
+        }
+        EXPECT(live_engine_count() == 0);
+        EXPECT(is_gpu_stack_present());
+        const uint64_t trim_before = trim_process_memory_count();
+        EXPECT(deep_idle_release_probe_gpu_stack());
+        EXPECT(!is_gpu_stack_present());
+        EXPECT(is_gpu_stack_torn_down());
+        EXPECT(trim_process_memory_count() > trim_before);
+
+        // Active engine guard: probe-only release refuses while an engine is live,
+        // and inference continues producing byte-identical output.
+        auto active_engine = initialize_engine(SetupDevice::GPU);
+        EXPECT(active_engine.has_value());
+        if (active_engine) {
+            EXPECT((*active_engine)->load_model(param, bin).has_value());
+            EXPECT(!deep_idle_release_probe_gpu_stack());
+            EXPECT(is_gpu_stack_present());
+            const auto out = infer_once(**active_engine, input);
+            EXPECT(out == baseline);
+            active_engine->reset();
+        }
     }
 
     unset_env("UPIX_GPU_DEEP_IDLE_SECS");
@@ -692,6 +779,7 @@ int main() {
     test_policy_unit();
     test_reaper_service_unit();
     test_stack_present_arms_policy_unit();
+    test_probe_only_release_unit();
 
     if (failures > 0) {
         std::println(stderr, "FAIL: {} assertion(s) failed (policy/reaper unit part)", failures);
