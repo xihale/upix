@@ -1320,6 +1320,69 @@ test('WebGpuBackend builds shared WGSL headers for f32/f16 and dispatches all co
   );
 });
 
+test('WebGpuBackend conv_large_halo bounds staging loops dynamically to active kernel dimensions', async () => {
+  const compiledShaders = [];
+  const fakeDevice = {
+    features: new Set(['shader-f16']),
+    limits: { maxBufferSize: 64 * 1024 * 1024, maxStorageBufferBindingSize: 64 * 1024 * 1024 },
+    createBindGroupLayout(desc) {
+      return desc;
+    },
+    createPipelineLayout(desc) {
+      return desc;
+    },
+    createShaderModule({ code }) {
+      const idx = compiledShaders.length;
+      compiledShaders.push(code);
+      return { idx, code };
+    },
+    createComputePipeline({ compute }) {
+      return { shaderIndex: compute.module.idx };
+    },
+  };
+
+  await withPatchedGlobals(
+    {
+      GPUShaderStage: { COMPUTE: 4 },
+      GPUBufferUsage: { STORAGE: 1, COPY_DST: 2, COPY_SRC: 4, UNIFORM: 8, MAP_READ: 16 },
+    },
+    async () => {
+      const backend = new WebGpuBackend();
+      backend.device = fakeDevice;
+      backend.features = {
+        maxBufferSize: fakeDevice.limits.maxBufferSize,
+        maxStorageBufferBindingSize: fakeDevice.limits.maxStorageBufferBindingSize,
+        shaderF16: true,
+      };
+
+      for (const useFp16 of [false, true]) {
+        const prevLen = compiledShaders.length;
+        backend.getPipeline('conv_large_halo', 3, useFp16);
+        const code = compiledShaders[prevLen];
+
+        // Compile-time workgroup arrays keep their fixed worst-case capacities.
+        assert.ok(code.includes('var<workgroup> inHalo: array<f32, 1156>;'));
+        assert.ok(code.includes('var<workgroup> wCache: array<f32, 1444>;'));
+
+        // Active halo and weight counts are derived from kw/kh and used as loop bounds.
+        assert.ok(code.includes('let halo_w = 15u + kw;'));
+        assert.ok(code.includes('let halo_h = 15u + kh;'));
+        assert.ok(code.includes('let halo_elems = halo_w * halo_h;'));
+        assert.ok(code.includes('let w_elems = 4u * maxk;'));
+        assert.ok(code.includes('for (var i = tid; i < halo_elems; i = i + 256u)'));
+        assert.ok(code.includes('let hy = i / halo_w;'));
+        assert.ok(code.includes('let hx = i - hy * halo_w;'));
+        assert.ok(code.includes('inHalo[hy * 34u + hx] = v;'));
+        assert.ok(code.includes('for (var i = tid; i < w_elems; i = i + 256u)'));
+
+        // Hardcoded worst-case 19x19 loop bounds must not remain.
+        assert.ok(!code.includes('i < 1156u'));
+        assert.ok(!code.includes('i < 1444u'));
+      }
+    },
+  );
+});
+
 test('WasmCpuBackend disposes and lazily re-initializes fallback session', async () => {
   let loadCount = 0;
   let disposeCount = 0;
