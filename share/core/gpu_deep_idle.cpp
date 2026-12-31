@@ -215,6 +215,28 @@ bool deep_idle_force_release_gpu() {
     return released;
 }
 
+bool deep_idle_release_probe_gpu_stack() {
+    // Preserve init -> deep_idle lock order and the live-engine hard guard so
+    // an active upscaling job or warm coordinator engine is never disrupted.
+    // Ignores UPIX_GPU_DEEP_IDLE_SECS=0 and always-warm idle coupling because
+    // this only tears down a stack created solely for device enumeration.
+    std::lock_guard<std::mutex> init_lock(detail::g_vulkan_init_mutex);
+    {
+        std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+        if (g_engines_alive.load(std::memory_order_acquire) != 0) {
+            return false;
+        }
+        if (!g_stack_present || g_stack_torn_down) {
+            return false;
+        }
+    }
+    const bool released = teardown_vulkan_stack_locked("probe-only enumeration completed");
+    if (released) {
+        note_gpu_activity();
+    }
+    return released;
+}
+
 void trim_process_memory() {
     detail::release_png_worker_pool_idle_resources();
 #if defined(__GLIBC__)
@@ -237,6 +259,11 @@ uint64_t trim_process_memory_count() { return g_trim_count.load(std::memory_orde
 
 int live_engine_count() {
     return g_engines_alive.load(std::memory_order_acquire);
+}
+
+bool is_gpu_stack_present() {
+    std::lock_guard<std::mutex> lock(g_deep_idle_mutex);
+    return g_stack_present;
 }
 
 bool is_gpu_stack_torn_down() {

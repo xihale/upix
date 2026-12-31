@@ -93,6 +93,14 @@ bool deep_idle_release_gpu_if_expired();
 // fresh.
 bool deep_idle_force_release_gpu();
 
+// Immediately release a probe-only process-global Vulkan stack (e.g. after
+// Settings device enumeration), ignoring UPIX_GPU_DEEP_IDLE_SECS=0 and
+// UPIX_COORDINATOR_ENGINE_IDLE_SECS=0. Preserves g_vulkan_init_mutex lock
+// ordering and the g_engines_alive == 0 hard guard so an active inference job
+// or warm coordinator engine is never disrupted. Calls trim_process_memory()
+// when teardown occurs. Returns true if the stack was released.
+bool deep_idle_release_probe_gpu_stack();
+
 // Return free heap to the OS where the allocator supports it (glibc
 // malloc_trim, Android Bionic mallopt(M_PURGE_ALL/M_PURGE); no-op elsewhere),
 // after releasing idle PNG worker inline scratch buffers.
@@ -105,6 +113,10 @@ uint64_t trim_process_memory_count();
 
 // Current live Engine count (maintained by Engine base ctor/dtor).
 int live_engine_count();
+
+// True when the global Vulkan stack has been initialized through the engine
+// init/probing path and has not been torn down.
+bool is_gpu_stack_present();
 
 // True when teardown_vulkan_stack_locked() has torn down the global Vulkan
 // stack and no subsequent initialize has re-armed it.

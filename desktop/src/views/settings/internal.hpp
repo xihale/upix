@@ -95,6 +95,8 @@ struct EngineSection {
     ControlRowSlots gpu;
     ControlRowSlots gpu_mode;
     ControlRowSlots gpu_device;
+    upix::ui::flex::Slot gpu_detect_btn;
+    bool showGpuDetectBtn = false;
     upix::ui::flex::Container gpu_multi_panel;
     upix::ui::flex::Container gpu_multi_head;
     upix::ui::flex::Slot gpu_multi_title;

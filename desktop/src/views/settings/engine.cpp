@@ -104,9 +104,35 @@ EngineSection buildEngineSection(upix::ui::flex::Container& page, const UiViewSt
                                  tr(snap.gpu ? Key::SettingsGpuModeSub : Key::SettingsGpuDeviceDisabledSub),
                                  flex::Fixed(dp(220.0f)), flex::Fixed(segH),
                                  out.multiGpuHost, gpuCtrlEnabled);
-    out.gpu_device = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsGpuDevice),
-                                   gpuDeviceSubtitle(snap), flex::Fixed(ctrlW), flex::Fixed(selectH),
-                                   !out.multiGpuHost || out.gpuMode == 2, gpuCtrlEnabled);
+    const bool showGpuDeviceRow = !out.multiGpuHost || out.gpuMode == 2;
+    out.showGpuDetectBtn = showGpuDeviceRow && !snap.gpu_devices_probed && snap.gpu_devices.empty();
+    if (out.showGpuDetectBtn) {
+        const char* detectLbl = tr(snap.gpu_devices_loading ? Key::SettingsGpuDetecting : Key::SettingsGpuDetect);
+        const ImVec2 detectSz = calcText(subFont, smallFs, detectLbl);
+        const float detectBtnW = std::max(dp(64.0f), std::ceil(detectSz.x) + dp(20.0f));
+        auto r = out.sec.list.row({
+            .padding = flex::Edges::xy(0.0f, dp(kRowPadY)),
+            .gap = dp(ctl::geom::ROW_GAP),
+            .align = flex::Align::Center,
+            .width = flex::Grow(1.0f),
+            .height = flex::Auto().min(dp(kRowMinH)),
+            .visible = showGpuDeviceRow,
+        });
+        auto text = addTitleSubCol(r, sansMed, subFont, tr(Key::SettingsGpuDevice), gpuDeviceSubtitle(snap));
+        auto ctrlGroup = r.row({
+            .gap = dp(8.0f),
+            .align = flex::Align::Center,
+            .width = flex::Auto(),
+            .height = flex::Fixed(selectH),
+        });
+        out.gpu_detect_btn = ctrlGroup.slot(flex::Fixed(detectBtnW), flex::Fixed(selectH), flex::AlignSelf::Center);
+        auto selSlot = ctrlGroup.slot(flex::Fixed(ctrlW), flex::Fixed(selectH), flex::AlignSelf::Center);
+        out.gpu_device = {r, text, selSlot, gpuCtrlEnabled};
+    } else {
+        out.gpu_device = addControlRow(out.sec.list, sansMed, subFont, tr(Key::SettingsGpuDevice),
+                                       gpuDeviceSubtitle(snap), flex::Fixed(ctrlW), flex::Fixed(selectH),
+                                       showGpuDeviceRow, gpuCtrlEnabled);
+    }
 
     const bool showMultiPanel = out.multiGpuHost && out.gpuMode == 1;
     out.gpu_multi_panel = out.sec.list.col({
@@ -230,36 +256,75 @@ void drawEngineSection(ImDrawList* dl, const upix::ui::flex::Layout& fx, const E
     if (fx.isVisible(s.gpu_device.row)) {
         std::vector<std::string> gpuLabels;
         std::vector<int> gpuVals;
-        gpuLabels.reserve(1 + snap.gpu_devices.size());
-        gpuVals.reserve(1 + snap.gpu_devices.size());
+        gpuLabels.reserve(2 + snap.gpu_devices.size());
+        gpuVals.reserve(2 + snap.gpu_devices.size());
         gpuLabels.emplace_back(tr(Key::CommonAuto));
         gpuVals.push_back(-1);
         for (const auto& d : snap.gpu_devices) {
             gpuLabels.push_back(formatGpuDeviceLabel(d));
             gpuVals.push_back(d.device_index);
         }
+        int gpuIdx = 0;
+        if (snap.gpu_id >= 0) {
+            bool found = false;
+            for (size_t i = 1; i < gpuVals.size(); ++i) {
+                if (gpuVals[i] == snap.gpu_id) {
+                    gpuIdx = static_cast<int>(i);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                gpuLabels.push_back(upix::i18n::fmt(Key::SettingsGpuSavedSingleFmt, snap.gpu_id));
+                gpuVals.push_back(snap.gpu_id);
+                gpuIdx = static_cast<int>(gpuLabels.size() - 1);
+            }
+        } else if (!s.multiGpuHost && snap.auto_multi_gpu) {
+            gpuLabels.emplace_back(tr(Key::SettingsGpuSavedAutoMulti));
+            gpuVals.push_back(-2);
+            gpuIdx = static_cast<int>(gpuLabels.size() - 1);
+        } else if (!s.multiGpuHost && !snap.gpu_ids.empty()) {
+            std::string idList;
+            for (size_t i = 0; i < snap.gpu_ids.size(); ++i) {
+                if (i > 0) idList += ", ";
+                idList += std::format("#{}", snap.gpu_ids[i]);
+            }
+            gpuLabels.push_back(upix::i18n::fmt(Key::SettingsGpuSavedMultiListFmt, idList));
+            gpuVals.push_back(-2);
+            gpuIdx = static_cast<int>(gpuLabels.size() - 1);
+        }
         std::vector<const char*> gpuLabelPtrs;
         gpuLabelPtrs.reserve(gpuLabels.size());
         for (const auto& lbl : gpuLabels) {
             gpuLabelPtrs.push_back(lbl.c_str());
         }
-        int gpuIdx = 0;
-        if (snap.gpu_id >= 0) {
-            for (size_t i = 1; i < gpuVals.size(); ++i) {
-                if (gpuVals[i] == snap.gpu_id) {
-                    gpuIdx = static_cast<int>(i);
-                    break;
-                }
-            }
-        }
         drawRowHover(dl, fx, s.gpu_device.row, "row-gpu-device", sc, s.gpu_device.enabled);
         drawTitleSub(dl, sansMed, subFont, fx, s.gpu_device.text, tr(Key::SettingsGpuDevice),
                      gpuDeviceSubtitle(snap), s.gpu_device.enabled);
+        if (s.showGpuDetectBtn && s.gpu_detect_btn.valid()) {
+            const float smallFs = dp(geist::type::BODY_SMALL);
+            const char* detectLbl = tr(snap.gpu_devices_loading ? Key::SettingsGpuDetecting : Key::SettingsGpuDetect);
+            const bool detectEnabled = s.gpu_device.enabled && !snap.gpu_devices_loading;
+            if (ctl::secondaryButton(dl, ImGui::GetID("btn-gpu-detect"), detectLbl, subFont,
+                                     fx.p0(s.gpu_detect_btn), fx.p1(s.gpu_detect_btn), nullptr,
+                                     detectEnabled, false, smallFs)) {
+                app.ensureGpuDevicesLoaded();
+            }
+            keepNavFocusInView(fx.rect(s.gpu_detect_btn), sc);
+        }
+        bool gpuSelectOpened = false;
         if (ctl::selectField(dl, ImGui::GetID("sel-gpu-device"), fx.p0(s.gpu_device.control),
                              fx.size(s.gpu_device.control), gpuLabelPtrs.data(),
                              static_cast<int>(gpuLabelPtrs.size()), gpuIdx, ctlFont,
-                             s.gpu_device.enabled)) {
-            app.setGpuId(gpuVals[static_cast<size_t>(gpuIdx)]);
+                             s.gpu_device.enabled, dp(geist::type::BODY_SMALL), &gpuSelectOpened)) {
+            const int chosen = gpuVals[static_cast<size_t>(gpuIdx)];
+            if (chosen >= -1) {
+                app.setGpuId(chosen);
+            }
+        }
+        keepNavFocusInView(fx.rect(s.gpu_device.control), sc);
+        if (gpuSelectOpened && snap.gpu && !snap.gpu_devices_probed && snap.gpu_devices.empty()) {
+            app.ensureGpuDevicesLoaded();
         }
     }
 

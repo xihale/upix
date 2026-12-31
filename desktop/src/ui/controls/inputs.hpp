@@ -177,7 +177,9 @@ inline bool segmented(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
 // ---------------------------------------------------------------------------
 inline bool selectField(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
                         const char* const* labels, int count, int& current, ImFont* font,
-                        bool enabled = true, float fontPx = dp(geist::type::BODY_SMALL)) {
+                        bool enabled = true, float fontPx = dp(geist::type::BODY_SMALL),
+                        bool* outOpened = nullptr) {
+    if (outOpened) *outOpened = false;
     if (!labels || count <= 0 || size.x <= 1.0f) return false;
     if (current < 0) current = 0;
     if (current >= count) current = count - 1;
@@ -194,7 +196,10 @@ inline bool selectField(ImDrawList* dl, ImGuiID id, ImVec2 pos, ImVec2 size,
     bool changed = false;
     const bool activate = enabled && (hHit.clicked ||
         (hHit.focused && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_Space))));
-    if (activate) ImGui::OpenPopup("##select");
+    if (activate) {
+        ImGui::OpenPopup("##select");
+        if (outOpened) *outOpened = true;
+    }
     // Open state drives the field's active styling (host IP-trigger recipe) and
     // flips the chevron. menuLayerActive() is the app-wide gate: while a menu
     // layer is up every window underneath goes inert (detail::hit), so the
