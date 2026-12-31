@@ -187,8 +187,11 @@ inline constexpr const char* kHwcU8ToChwComp = R"(
 #version 450
 
 // HWC u8-as-u32-words -> CHW fp16-as-u32-words.
-// For RGB (channels == 3): each invocation reads 3 contiguous uint32 words
-// (4 RGB pixels) and writes up to 2 fp16 words per channel plane.
+// For RGB (channels == 3): each workgroup (256 threads) stages 768 uint32 words
+// (1024 RGB pixels) coalesced through shared memory and writes 512 fp16-pair
+// words per plane coalesced without stride-3 loads or stride-2 stores.
+// For RGBA (channels == 4): stages 512 RGBA uint32 words coalesced through
+// shared memory and writes 256 fp16-pair words per plane directly.
 // Dispatch: 1D over ((w * h + 3) / 4, 1, 1) for channels == 3;
 //           1D over ((w * h + 1) / 2, 1, 1) otherwise.
 layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -204,6 +207,9 @@ layout (push_constant) uniform parameter
     int cstep;
 } p;
 
+shared uint s_in[768];
+shared uint s_out[3][528];
+
 void main()
 {
     const int plane = p.w * p.h;
@@ -215,48 +221,108 @@ void main()
     const float inv255 = 1.0 / 255.0;
 
     if (p.channels == 3) {
-        const int g = int(gl_GlobalInvocationID.x);
-        const int px0 = g * 4;
-        if (px0 >= plane) {
-            return;
+        const int lid = int(gl_LocalInvocationID.x);
+        const int wg_id = int(gl_WorkGroupID.x);
+        const int total_words = (plane * 3 + 3) >> 2;
+        const int wg_word_base = wg_id * 768;
+
+        for (int i = 0; i < 3; ++i) {
+            const int w_local = i * 256 + lid;
+            const int w_global = wg_word_base + w_local;
+            s_in[w_local] = (w_global < total_words) ? src_data[w_global] : 0u;
+        }
+        barrier();
+
+        const int px0 = wg_id * 1024 + lid * 4;
+        uint r01 = 0u, g01 = 0u, b01 = 0u;
+        uint r23 = 0u, g23 = 0u, b23 = 0u;
+        if (px0 < plane) {
+            const int wb = lid * 3;
+            const uint w0 = s_in[wb + 0];
+            const uint w1 = s_in[wb + 1];
+            const uint w2 = s_in[wb + 2];
+
+            const bool has1 = (px0 + 1 < plane);
+            const bool has2 = (px0 + 2 < plane);
+            const bool has3 = (px0 + 3 < plane);
+
+            const float r0 = float(w0 & 0xFFu) * inv255;
+            const float g0 = float((w0 >> 8) & 0xFFu) * inv255;
+            const float b0 = float((w0 >> 16) & 0xFFu) * inv255;
+
+            const float r1 = has1 ? float((w0 >> 24) & 0xFFu) * inv255 : 0.0;
+            const float g1 = has1 ? float(w1 & 0xFFu) * inv255 : 0.0;
+            const float b1 = has1 ? float((w1 >> 8) & 0xFFu) * inv255 : 0.0;
+
+            r01 = packHalf2x16(vec2(r0, r1));
+            g01 = packHalf2x16(vec2(g0, g1));
+            b01 = packHalf2x16(vec2(b0, b1));
+
+            if (has2) {
+                const float r2 = float((w1 >> 16) & 0xFFu) * inv255;
+                const float g2 = float((w1 >> 24) & 0xFFu) * inv255;
+                const float b2 = float(w2 & 0xFFu) * inv255;
+
+                const float r3 = has3 ? float((w2 >> 8) & 0xFFu) * inv255 : 0.0;
+                const float g3 = has3 ? float((w2 >> 16) & 0xFFu) * inv255 : 0.0;
+                const float b3 = has3 ? float((w2 >> 24) & 0xFFu) * inv255 : 0.0;
+
+                r23 = packHalf2x16(vec2(r2, r3));
+                g23 = packHalf2x16(vec2(g2, g3));
+                b23 = packHalf2x16(vec2(b2, b3));
+            }
         }
 
-        const int total_words = (plane * 3 + 3) >> 2;
-        const int wbase = g * 3;
-        const uint w0 = src_data[wbase + 0];
-        const uint w1 = (wbase + 1 < total_words) ? src_data[wbase + 1] : 0u;
-        const uint w2 = (wbase + 2 < total_words) ? src_data[wbase + 2] : 0u;
+        const int s0 = lid * 2 + (lid >> 4);
+        s_out[0][s0] = r01;
+        s_out[0][s0 + 1] = r23;
+        s_out[1][s0] = g01;
+        s_out[1][s0 + 1] = g23;
+        s_out[2][s0] = b01;
+        s_out[2][s0 + 1] = b23;
+        barrier();
 
-        const bool has1 = (px0 + 1 < plane);
-        const bool has2 = (px0 + 2 < plane);
-        const bool has3 = (px0 + 3 < plane);
+        const int plane_words = (plane + 1) >> 1;
+        const int wg_q_base = wg_id * 512;
+        for (int i = 0; i < 2; ++i) {
+            const int q_local = i * 256 + lid;
+            const int q_global = wg_q_base + q_local;
+            if (q_global < plane_words) {
+                const int s_idx = q_local + (q_local >> 5);
+                dst_data[q_global] = s_out[0][s_idx];
+                dst_data[cstep_words + q_global] = s_out[1][s_idx];
+                dst_data[2 * cstep_words + q_global] = s_out[2][s_idx];
+            }
+        }
+        return;
+    }
 
-        const float r0 = float(w0 & 0xFFu) * inv255;
-        const float g0 = float((w0 >> 8) & 0xFFu) * inv255;
-        const float b0 = float((w0 >> 16) & 0xFFu) * inv255;
+    if (p.channels == 4) {
+        const int lid = int(gl_LocalInvocationID.x);
+        const int wg_id = int(gl_WorkGroupID.x);
+        const int wg_px_base = wg_id * 512;
 
-        const float r1 = has1 ? float((w0 >> 24) & 0xFFu) * inv255 : 0.0;
-        const float g1 = has1 ? float(w1 & 0xFFu) * inv255 : 0.0;
-        const float b1 = has1 ? float((w1 >> 8) & 0xFFu) * inv255 : 0.0;
+        for (int i = 0; i < 2; ++i) {
+            const int px_local = i * 256 + lid;
+            const int px_global = wg_px_base + px_local;
+            s_in[px_local + (px_local >> 5)] = (px_global < plane) ? src_data[px_global] : 0u;
+        }
+        barrier();
 
-        const int q0 = g * 2;
-        dst_data[q0] = packHalf2x16(vec2(r0, r1));
-        dst_data[cstep_words + q0] = packHalf2x16(vec2(g0, g1));
-        dst_data[2 * cstep_words + q0] = packHalf2x16(vec2(b0, b1));
+        const int q = int(gl_GlobalInvocationID.x);
+        const int e0 = q * 2;
+        if (e0 < plane) {
+            const int s0 = lid * 2 + (lid >> 4);
+            const uint w0 = s_in[s0];
+            const uint w1 = s_in[s0 + 1];
 
-        if (has2) {
-            const float r2 = float((w1 >> 16) & 0xFFu) * inv255;
-            const float g2 = float((w1 >> 24) & 0xFFu) * inv255;
-            const float b2 = float(w2 & 0xFFu) * inv255;
-
-            const float r3 = has3 ? float((w2 >> 8) & 0xFFu) * inv255 : 0.0;
-            const float g3 = has3 ? float((w2 >> 16) & 0xFFu) * inv255 : 0.0;
-            const float b3 = has3 ? float((w2 >> 24) & 0xFFu) * inv255 : 0.0;
-
-            const int q1 = q0 + 1;
-            dst_data[q1] = packHalf2x16(vec2(r2, r3));
-            dst_data[cstep_words + q1] = packHalf2x16(vec2(g2, g3));
-            dst_data[2 * cstep_words + q1] = packHalf2x16(vec2(b2, b3));
+            dst_data[q] = packHalf2x16(vec2(float(w0 & 0xFFu) * inv255, float(w1 & 0xFFu) * inv255));
+            dst_data[cstep_words + q] =
+                packHalf2x16(vec2(float((w0 >> 8) & 0xFFu) * inv255, float((w1 >> 8) & 0xFFu) * inv255));
+            dst_data[2 * cstep_words + q] =
+                packHalf2x16(vec2(float((w0 >> 16) & 0xFFu) * inv255, float((w1 >> 16) & 0xFFu) * inv255));
+            dst_data[3 * cstep_words + q] =
+                packHalf2x16(vec2(float((w0 >> 24) & 0xFFu) * inv255, float((w1 >> 24) & 0xFFu) * inv255));
         }
         return;
     }
@@ -448,6 +514,7 @@ layout (binding = 0) readonly buffer src_blob { float src_data[]; };
 layout (binding = 1) writeonly buffer dst_blob { uint dst_data[]; };
 )" UPIX_GLSL_CROP_PUSH_CONSTANTS UPIX_GLSL_MAP_COORD UPIX_GLSL_INV_DIHEDRAL UPIX_GLSL_CROP_INDEX_HELPERS R"(
 shared float crop_tile[32][33];
+shared float s_row[8][264];
 
 void main()
 {
@@ -488,6 +555,70 @@ void main()
         return;
     }
 
+    if (!swap_wh && (p.src_channels == 3 || p.src_channels == 4) && p.channels >= 1 && p.channels <= p.src_channels &&
+        (dst_w & 1) == 0) {
+        const int wg_x0 = int(gl_WorkGroupID.x) * 64;
+        const int wg_px_count = min(64, dst_w - wg_x0);
+        const bool flip_x = (p.transform_id == 2 || p.transform_id == 4);
+        const int sx_min = flip_x ? (p.tile_x + dst_w - wg_x0 - wg_px_count) : (p.tile_x + wg_x0);
+        const int sx_max = sx_min + wg_px_count - 1;
+
+        if (wg_px_count > 0 && sx_min >= 0 && sx_max < p.src_w) {
+            const int lx = int(gl_LocalInvocationID.x);
+            const int ly = int(gl_LocalInvocationID.y);
+            const int dy = int(gl_GlobalInvocationID.y);
+            const bool flip_y = (p.transform_id == 2 || p.transform_id == 6);
+
+            if (dy < dst_h) {
+                const int ty = flip_y ? (dst_h - 1 - dy) : dy;
+                const int sy = map_coord(ty, p.tile_y, p.src_h);
+                const int row_float_start = (sy * p.src_w + sx_min) * p.src_channels;
+                const int row_floats = wg_px_count * p.src_channels;
+                if (p.src_channels == 3) {
+                    for (int h_idx = 0; h_idx < 2; ++h_idx) {
+                        for (int chunk = 0; chunk < 3; ++chunk) {
+                            const int col = chunk * 32 + lx;
+                            const int f = h_idx * 96 + col;
+                            s_row[ly][h_idx * 97 + col] = (f < row_floats) ? src_data[row_float_start + f] : 0.0;
+                        }
+                    }
+                } else {
+                    for (int chunk = 0; chunk < 8; ++chunk) {
+                        const int f = chunk * 32 + lx;
+                        s_row[ly][chunk * 33 + lx] = (f < row_floats) ? src_data[row_float_start + f] : 0.0;
+                    }
+                }
+            }
+            barrier();
+
+            const int x0 = wg_x0 + lx * 2;
+            if (dy < dst_h && x0 < dst_w) {
+                const int rel_px = flip_x ? (wg_px_count - lx * 2 - 2) : (lx * 2);
+                const int word_base = (dy * dst_w + x0) >> 1;
+                if (p.src_channels == 3) {
+                    const int hw = rel_px >> 5;
+                    const int s_base = hw * 97 + (rel_px & 31) * 3;
+                    for (int c = 0; c < p.channels; ++c) {
+                        const float vA = s_row[ly][s_base + c];
+                        const float vB = s_row[ly][s_base + 3 + c];
+                        dst_data[c * cstep_words + word_base] =
+                            flip_x ? packHalf2x16(vec2(vB, vA)) : packHalf2x16(vec2(vA, vB));
+                    }
+                } else {
+                    const int f0 = rel_px * 4;
+                    const int s_base = f0 + (f0 >> 5);
+                    for (int c = 0; c < p.channels; ++c) {
+                        const float vA = s_row[ly][s_base + c];
+                        const float vB = s_row[ly][s_base + 4 + c];
+                        dst_data[c * cstep_words + word_base] =
+                            flip_x ? packHalf2x16(vec2(vB, vA)) : packHalf2x16(vec2(vA, vB));
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     int base0;
     bool has1;
     int base1;
@@ -514,7 +645,7 @@ layout (binding = 0) readonly buffer src_blob { uint src_data[]; };
 layout (binding = 1) writeonly buffer dst_blob { uint dst_data[]; };
 )" UPIX_GLSL_CROP_PUSH_CONSTANTS UPIX_GLSL_MAP_COORD UPIX_GLSL_INV_DIHEDRAL UPIX_GLSL_CROP_INDEX_HELPERS R"(
 shared uint crop_u8_tile[32][33];
-shared uint s_row[8][50];
+shared uint s_row[8][65];
 
 void main()
 {
@@ -628,6 +759,58 @@ void main()
                     dst_data[word_base] = packHalf2x16(vec2(rA, rB));
                     dst_data[cstep_words + word_base] = packHalf2x16(vec2(gA, gB));
                     dst_data[2 * cstep_words + word_base] = packHalf2x16(vec2(bA, bB));
+                }
+            }
+            return;
+        }
+    }
+
+    if (!swap_wh && (p.channels == 3 || p.channels == 4) && p.src_channels == 4 && (dst_w & 1) == 0) {
+        const int wg_x0 = int(gl_WorkGroupID.x) * 64;
+        const int wg_px_count = min(64, dst_w - wg_x0);
+        const bool flip_x = (p.transform_id == 2 || p.transform_id == 4);
+        const int sx_min = flip_x ? (p.tile_x + dst_w - wg_x0 - wg_px_count) : (p.tile_x + wg_x0);
+        const int sx_max = sx_min + wg_px_count - 1;
+
+        if (wg_px_count > 0 && sx_min >= 0 && sx_max < p.src_w) {
+            const int lx = int(gl_LocalInvocationID.x);
+            const int ly = int(gl_LocalInvocationID.y);
+            const int dy = int(gl_GlobalInvocationID.y);
+            const bool flip_y = (p.transform_id == 2 || p.transform_id == 6);
+
+            if (dy < dst_h) {
+                const int ty = flip_y ? (dst_h - 1 - dy) : dy;
+                const int sy = map_coord(ty, p.tile_y, p.src_h);
+                const int w_start = sy * p.src_w + sx_min;
+                s_row[ly][lx] = (lx < wg_px_count) ? src_data[w_start + lx] : 0u;
+                s_row[ly][lx + 33] = (lx + 32 < wg_px_count) ? src_data[w_start + lx + 32] : 0u;
+            }
+            barrier();
+
+            const int x0 = wg_x0 + lx * 2;
+            if (dy < dst_h && x0 < dst_w) {
+                const int rel_px = flip_x ? (wg_px_count - lx * 2 - 2) : (lx * 2);
+                const int s0 = rel_px + (rel_px >> 5);
+                const uint wA = s_row[ly][s0];
+                const uint wB = s_row[ly][s0 + 1];
+                const uint p0 = flip_x ? wB : wA;
+                const uint p1 = flip_x ? wA : wB;
+
+                const float r0 = float(p0 & 0xFFu) * inv255;
+                const float g0 = float((p0 >> 8) & 0xFFu) * inv255;
+                const float b0 = float((p0 >> 16) & 0xFFu) * inv255;
+                const float r1 = float(p1 & 0xFFu) * inv255;
+                const float g1 = float((p1 >> 8) & 0xFFu) * inv255;
+                const float b1 = float((p1 >> 16) & 0xFFu) * inv255;
+
+                const int word_base = (dy * dst_w + x0) >> 1;
+                dst_data[word_base] = packHalf2x16(vec2(r0, r1));
+                dst_data[cstep_words + word_base] = packHalf2x16(vec2(g0, g1));
+                dst_data[2 * cstep_words + word_base] = packHalf2x16(vec2(b0, b1));
+                if (p.channels == 4) {
+                    const float a0 = float((p0 >> 24) & 0xFFu) * inv255;
+                    const float a1 = float((p1 >> 24) & 0xFFu) * inv255;
+                    dst_data[3 * cstep_words + word_base] = packHalf2x16(vec2(a0, a1));
                 }
             }
             return;
@@ -805,9 +988,11 @@ inline constexpr const char* kChwToHwcU8Comp = R"(
 #version 450
 
 // CHW fp16-as-u32-words -> HWC u8-as-u32-words.
-// For RGB (channels == 3): each invocation reads up to 2 fp16 words per channel
-// plane (4 RGB pixels) and packs 3 contiguous uint32 output words without
-// integer division.
+// For RGB (channels == 3) with even cstep: stages 512 fp16-pair words per plane
+// coalesced through shared memory, quantizes 4 pixels per lane into 3 packed
+// uint32 words in shared memory, and issues coalesced uint32 stores.
+// For RGBA (channels == 4): stages 128 fp16-pair words per plane coalesced and
+// writes one packed RGBA uint32 word per lane without integer division or byte loops.
 // Dispatch: 1D over ((w * h + 3) / 4, 1, 1) for channels == 3;
 //           1D over ((w * h * channels + 3) / 4, 1, 1) otherwise.
 layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -823,6 +1008,9 @@ layout (push_constant) uniform parameter
     int cstep;
 } p;
 
+shared uint s_in[3][528];
+shared uint s_out[768];
+
 uint qbyte(float val)
 {
     const float v = clamp(val * 255.0, 0.0, 255.0);
@@ -833,6 +1021,82 @@ void main()
 {
     const int plane = p.w * p.h;
     if (plane <= 0) {
+        return;
+    }
+
+    if (p.channels == 3 && ((p.cstep & 1) == 0)) {
+        const int lid = int(gl_LocalInvocationID.x);
+        const int wg_id = int(gl_WorkGroupID.x);
+        const int plane_words = (plane + 1) >> 1;
+        const int cstep_words = p.cstep >> 1;
+        const int wg_q_base = wg_id * 512;
+
+        for (int i = 0; i < 2; ++i) {
+            const int q_local = i * 256 + lid;
+            const int q_global = wg_q_base + q_local;
+            const int s_idx = q_local + (q_local >> 5);
+            const bool valid_q = (q_global < plane_words);
+            s_in[0][s_idx] = valid_q ? src_data[q_global] : 0u;
+            s_in[1][s_idx] = valid_q ? src_data[cstep_words + q_global] : 0u;
+            s_in[2][s_idx] = valid_q ? src_data[2 * cstep_words + q_global] : 0u;
+        }
+        barrier();
+
+        const int px0 = wg_id * 1024 + lid * 4;
+        uint w0 = 0u, w1 = 0u, w2 = 0u;
+        if (px0 < plane) {
+            const int s0 = lid * 2 + (lid >> 4);
+            const vec2 r01 = unpackHalf2x16(s_in[0][s0]);
+            const vec2 g01 = unpackHalf2x16(s_in[1][s0]);
+            const vec2 b01 = unpackHalf2x16(s_in[2][s0]);
+
+            const bool has1 = (px0 + 1 < plane);
+            const bool has2 = (px0 + 2 < plane);
+            const bool has3 = (px0 + 3 < plane);
+
+            const uint r0 = qbyte(r01.x);
+            const uint g0 = qbyte(g01.x);
+            const uint b0 = qbyte(b01.x);
+            const uint r1 = has1 ? qbyte(r01.y) : 0u;
+            const uint g1 = has1 ? qbyte(g01.y) : 0u;
+            const uint b1 = has1 ? qbyte(b01.y) : 0u;
+
+            uint r2 = 0u, g2 = 0u, b2 = 0u;
+            uint r3 = 0u, g3 = 0u, b3 = 0u;
+            if (has2) {
+                const vec2 r23 = unpackHalf2x16(s_in[0][s0 + 1]);
+                const vec2 g23 = unpackHalf2x16(s_in[1][s0 + 1]);
+                const vec2 b23 = unpackHalf2x16(s_in[2][s0 + 1]);
+                r2 = qbyte(r23.x);
+                g2 = qbyte(g23.x);
+                b2 = qbyte(b23.x);
+                if (has3) {
+                    r3 = qbyte(r23.y);
+                    g3 = qbyte(g23.y);
+                    b3 = qbyte(b23.y);
+                }
+            }
+
+            w0 = r0 | (g0 << 8) | (b0 << 16) | (r1 << 24);
+            w1 = g1 | (b1 << 8) | (r2 << 16) | (g2 << 24);
+            w2 = b2 | (r3 << 8) | (g3 << 16) | (b3 << 24);
+        }
+
+        const int ob = lid * 3;
+        s_out[ob + 0] = w0;
+        s_out[ob + 1] = w1;
+        s_out[ob + 2] = w2;
+        barrier();
+
+        const int total_words = (plane * 3 + 3) >> 2;
+        const int wg_word_base = wg_id * 768;
+        for (int i = 0; i < 3; ++i) {
+            const int w_local = i * 256 + lid;
+            const int w_global = wg_word_base + w_local;
+            if (w_global < total_words) {
+                dst_data[w_global] = s_out[w_local];
+            }
+        }
         return;
     }
 
@@ -849,58 +1113,26 @@ void main()
         const bool has2 = (px0 + 2 < plane);
         const bool has3 = (px0 + 3 < plane);
 
-        uint r0 = 0u, g0 = 0u, b0 = 0u;
+        const uint r0 = qbyte(load_half(px0));
+        const uint g0 = qbyte(load_half(p.cstep + px0));
+        const uint b0 = qbyte(load_half(2 * p.cstep + px0));
         uint r1 = 0u, g1 = 0u, b1 = 0u;
         uint r2 = 0u, g2 = 0u, b2 = 0u;
         uint r3 = 0u, g3 = 0u, b3 = 0u;
-
-        if ((p.cstep & 1) == 0) {
-            const int cstep_words = p.cstep >> 1;
-            const int q0 = g * 2;
-            const vec2 r01 = unpackHalf2x16(src_data[q0]);
-            const vec2 g01 = unpackHalf2x16(src_data[cstep_words + q0]);
-            const vec2 b01 = unpackHalf2x16(src_data[2 * cstep_words + q0]);
-            r0 = qbyte(r01.x);
-            g0 = qbyte(g01.x);
-            b0 = qbyte(b01.x);
-            if (has1) {
-                r1 = qbyte(r01.y);
-                g1 = qbyte(g01.y);
-                b1 = qbyte(b01.y);
-            }
-            if (has2) {
-                const int q1 = q0 + 1;
-                const vec2 r23 = unpackHalf2x16(src_data[q1]);
-                const vec2 g23 = unpackHalf2x16(src_data[cstep_words + q1]);
-                const vec2 b23 = unpackHalf2x16(src_data[2 * cstep_words + q1]);
-                r2 = qbyte(r23.x);
-                g2 = qbyte(g23.x);
-                b2 = qbyte(b23.x);
-                if (has3) {
-                    r3 = qbyte(r23.y);
-                    g3 = qbyte(g23.y);
-                    b3 = qbyte(b23.y);
-                }
-            }
-        } else {
-            r0 = qbyte(load_half(px0));
-            g0 = qbyte(load_half(p.cstep + px0));
-            b0 = qbyte(load_half(2 * p.cstep + px0));
-            if (has1) {
-                r1 = qbyte(load_half(px0 + 1));
-                g1 = qbyte(load_half(p.cstep + px0 + 1));
-                b1 = qbyte(load_half(2 * p.cstep + px0 + 1));
-            }
-            if (has2) {
-                r2 = qbyte(load_half(px0 + 2));
-                g2 = qbyte(load_half(p.cstep + px0 + 2));
-                b2 = qbyte(load_half(2 * p.cstep + px0 + 2));
-            }
-            if (has3) {
-                r3 = qbyte(load_half(px0 + 3));
-                g3 = qbyte(load_half(p.cstep + px0 + 3));
-                b3 = qbyte(load_half(2 * p.cstep + px0 + 3));
-            }
+        if (has1) {
+            r1 = qbyte(load_half(px0 + 1));
+            g1 = qbyte(load_half(p.cstep + px0 + 1));
+            b1 = qbyte(load_half(2 * p.cstep + px0 + 1));
+        }
+        if (has2) {
+            r2 = qbyte(load_half(px0 + 2));
+            g2 = qbyte(load_half(p.cstep + px0 + 2));
+            b2 = qbyte(load_half(2 * p.cstep + px0 + 2));
+        }
+        if (has3) {
+            r3 = qbyte(load_half(px0 + 3));
+            g3 = qbyte(load_half(p.cstep + px0 + 3));
+            b3 = qbyte(load_half(2 * p.cstep + px0 + 3));
         }
 
         dst_data[wbase + 0] = r0 | (g0 << 8) | (b0 << 16) | (r1 << 24);
@@ -910,6 +1142,52 @@ void main()
         if (wbase + 2 < total_words) {
             dst_data[wbase + 2] = b2 | (r3 << 8) | (g3 << 16) | (b3 << 24);
         }
+        return;
+    }
+
+    if (p.channels == 4 && ((p.cstep & 1) == 0)) {
+        const int lid = int(gl_LocalInvocationID.x);
+        const int wg_id = int(gl_WorkGroupID.x);
+        const int plane_words = (plane + 1) >> 1;
+        const int cstep_words = p.cstep >> 1;
+
+        if (lid < 128) {
+            const int q_global = wg_id * 128 + lid;
+            const bool valid_q = (q_global < plane_words);
+            s_out[0 * 128 + lid] = valid_q ? src_data[q_global] : 0u;
+            s_out[1 * 128 + lid] = valid_q ? src_data[cstep_words + q_global] : 0u;
+            s_out[2 * 128 + lid] = valid_q ? src_data[2 * cstep_words + q_global] : 0u;
+            s_out[3 * 128 + lid] = valid_q ? src_data[3 * cstep_words + q_global] : 0u;
+        }
+        barrier();
+
+        const int px = wg_id * 256 + lid;
+        if (px < plane) {
+            const int hw_idx = lid >> 1;
+            const vec2 vr = unpackHalf2x16(s_out[0 * 128 + hw_idx]);
+            const vec2 vg = unpackHalf2x16(s_out[1 * 128 + hw_idx]);
+            const vec2 vb = unpackHalf2x16(s_out[2 * 128 + hw_idx]);
+            const vec2 va = unpackHalf2x16(s_out[3 * 128 + hw_idx]);
+            const bool hi = (lid & 1) != 0;
+            const uint r = qbyte(hi ? vr.y : vr.x);
+            const uint g = qbyte(hi ? vg.y : vg.x);
+            const uint b = qbyte(hi ? vb.y : vb.x);
+            const uint a = qbyte(hi ? va.y : va.x);
+            dst_data[px] = r | (g << 8) | (b << 16) | (a << 24);
+        }
+        return;
+    }
+
+    if (p.channels == 4) {
+        const int px = int(gl_GlobalInvocationID.x);
+        if (px >= plane) {
+            return;
+        }
+        const uint r = qbyte(load_half(px));
+        const uint g = qbyte(load_half(p.cstep + px));
+        const uint b = qbyte(load_half(2 * p.cstep + px));
+        const uint a = qbyte(load_half(3 * p.cstep + px));
+        dst_data[px] = r | (g << 8) | (b << 16) | (a << 24);
         return;
     }
 
@@ -1043,8 +1321,8 @@ layout (push_constant) uniform parameter
     float weight_scale;
 } p;
 )" UPIX_GLSL_FWD_DIHEDRAL UPIX_GLSL_LOAD_HALF R"(
-shared float s_blend[8][2][97];
-shared float s_w[8][64];
+shared float s_blend[8][264];
+shared float s_w[8][65];
 
 float blend_weight(int pos, int size, int overlap, int tile_start, int full_size)
 {
@@ -1068,7 +1346,7 @@ void main()
     const int out_py = p.out_y + gy;
     const int src_y = p.src_offset_y + gy;
 
-    if (p.channels == 3) {
+    if (p.channels == 3 || p.channels == 4) {
         const int lx = int(gl_LocalInvocationID.x);
         const int l_y = int(gl_LocalInvocationID.y);
         const bool row_valid = (ly < p.clipped_h && out_py >= 0 && out_py < p.out_h && src_y >= 0 && src_y < p.src_h);
@@ -1084,8 +1362,8 @@ void main()
         const bool valid1 =
             row_valid && (gx1 < p.tile_w && out_px1 >= 0 && out_px1 < p.out_w && src_x1 >= 0 && src_x1 < p.src_w);
 
-        float r0 = 0.0, g0 = 0.0, b0 = 0.0;
-        float r1 = 0.0, g1 = 0.0, b1 = 0.0;
+        float r0 = 0.0, g0 = 0.0, b0 = 0.0, a0 = 0.0;
+        float r1 = 0.0, g1 = 0.0, b1 = 0.0, a1 = 0.0;
         float w0 = 0.0, w1 = 0.0;
 
         if (valid0 || valid1) {
@@ -1117,6 +1395,11 @@ void main()
                 r1 = vr.y * w1;
                 g1 = vg.y * w1;
                 b1 = vb.y * w1;
+                if (p.channels == 4) {
+                    const vec2 va = unpackHalf2x16(src_data[3 * cstep_words + word_xy]);
+                    a0 = va.x * w0;
+                    a1 = va.y * w1;
+                }
             } else if (valid0 && valid1 && (src_xy1 == src_xy0 - 1) && ((src_xy1 & 1) == 0) &&
                        ((p.src_cstep & 1) == 0)) {
                 const int word_xy = src_xy1 >> 1;
@@ -1130,30 +1413,54 @@ void main()
                 r1 = vr.x * w1;
                 g1 = vg.x * w1;
                 b1 = vb.x * w1;
+                if (p.channels == 4) {
+                    const vec2 va = unpackHalf2x16(src_data[3 * cstep_words + word_xy]);
+                    a0 = va.y * w0;
+                    a1 = va.x * w1;
+                }
             } else {
                 if (valid0) {
                     r0 = load_half(src_xy0) * w0;
                     g0 = load_half(p.src_cstep + src_xy0) * w0;
                     b0 = load_half(2 * p.src_cstep + src_xy0) * w0;
+                    if (p.channels == 4) {
+                        a0 = load_half(3 * p.src_cstep + src_xy0) * w0;
+                    }
                 }
                 if (valid1) {
                     r1 = load_half(src_xy1) * w1;
                     g1 = load_half(p.src_cstep + src_xy1) * w1;
                     b1 = load_half(2 * p.src_cstep + src_xy1) * w1;
+                    if (p.channels == 4) {
+                        a1 = load_half(3 * p.src_cstep + src_xy1) * w1;
+                    }
                 }
             }
         }
 
-        const int hw = lx >> 4;
-        const int s_base = (lx & 15) * 6;
-        s_blend[l_y][hw][s_base + 0] = r0;
-        s_blend[l_y][hw][s_base + 1] = g0;
-        s_blend[l_y][hw][s_base + 2] = b0;
-        s_blend[l_y][hw][s_base + 3] = r1;
-        s_blend[l_y][hw][s_base + 4] = g1;
-        s_blend[l_y][hw][s_base + 5] = b1;
-        s_w[l_y][lx * 2] = w0;
-        s_w[l_y][lx * 2 + 1] = w1;
+        if (p.channels == 3) {
+            const int hw = lx >> 4;
+            const int s_base = hw * 97 + (lx & 15) * 6;
+            s_blend[l_y][s_base + 0] = r0;
+            s_blend[l_y][s_base + 1] = g0;
+            s_blend[l_y][s_base + 2] = b0;
+            s_blend[l_y][s_base + 3] = r1;
+            s_blend[l_y][s_base + 4] = g1;
+            s_blend[l_y][s_base + 5] = b1;
+        } else {
+            const int s_base = lx * 8 + (lx >> 2);
+            s_blend[l_y][s_base + 0] = r0;
+            s_blend[l_y][s_base + 1] = g0;
+            s_blend[l_y][s_base + 2] = b0;
+            s_blend[l_y][s_base + 3] = a0;
+            s_blend[l_y][s_base + 4] = r1;
+            s_blend[l_y][s_base + 5] = g1;
+            s_blend[l_y][s_base + 6] = b1;
+            s_blend[l_y][s_base + 7] = a1;
+        }
+        const int w_base = lx * 2 + (lx >> 4);
+        s_w[l_y][w_base] = w0;
+        s_w[l_y][w_base + 1] = w1;
 
         barrier();
 
@@ -1162,18 +1469,27 @@ void main()
             const int k_lo = max(0, max(-p.out_x - wg_gx0, -p.src_offset_x - wg_gx0));
             const int k_hi =
                 min(64, min(p.tile_w - wg_gx0, min(p.out_w - p.out_x - wg_gx0, p.src_w - p.src_offset_x - wg_gx0)));
-            const int f_lo = k_lo * 3;
-            const int f_hi = k_hi * 3;
+            const int f_lo = k_lo * p.channels;
+            const int f_hi = k_hi * p.channels;
             const int dst_row_base = (out_py - p.dst_row0) * p.out_w;
             const int dst_wg_px_base = dst_row_base + p.out_x + wg_gx0;
-            const int dst_wg_float_base = dst_wg_px_base * 3;
+            const int dst_wg_float_base = dst_wg_px_base * p.channels;
 
-            for (int h_idx = 0; h_idx < 2; ++h_idx) {
-                for (int chunk = 0; chunk < 3; ++chunk) {
-                    const int col = chunk * 32 + lx;
-                    const int f = h_idx * 96 + col;
+            if (p.channels == 3) {
+                for (int h_idx = 0; h_idx < 2; ++h_idx) {
+                    for (int chunk = 0; chunk < 3; ++chunk) {
+                        const int col = chunk * 32 + lx;
+                        const int f = h_idx * 96 + col;
+                        if (f >= f_lo && f < f_hi) {
+                            dst_data[dst_wg_float_base + f] += s_blend[l_y][h_idx * 97 + col];
+                        }
+                    }
+                }
+            } else {
+                for (int chunk = 0; chunk < 8; ++chunk) {
+                    const int f = chunk * 32 + lx;
                     if (f >= f_lo && f < f_hi) {
-                        dst_data[dst_wg_float_base + f] += s_blend[l_y][h_idx][col];
+                        dst_data[dst_wg_float_base + f] += s_blend[l_y][chunk * 33 + lx];
                     }
                 }
             }
@@ -1183,7 +1499,7 @@ void main()
             }
             const int lx32 = lx + 32;
             if (lx32 >= k_lo && lx32 < k_hi) {
-                weight_data[dst_wg_px_base + lx32] += s_w[l_y][lx32];
+                weight_data[dst_wg_px_base + lx32] += s_w[l_y][lx32 + 1];
             }
         }
         return;
@@ -1578,32 +1894,7 @@ void main()
 {
     const int out_ch = (p.out_channels > 0) ? p.out_channels : p.channels;
 
-    if (p.channels == 3 && out_ch == 4) {
-        const int g = int(gl_GlobalInvocationID.x);
-        const int px0 = g * 4;
-        if (px0 >= p.total_pixels) {
-            return;
-        }
-        for (int i = 0; i < 4; ++i) {
-            const int px = px0 + i;
-            if (px >= p.total_pixels) {
-                break;
-            }
-            uint r = 0u, g_ch = 0u, b = 0u;
-            const float w = weight_data[px];
-            if (w > 1e-6) {
-                const int s = px * 3;
-                const float scale = 255.0 / w;
-                r = qbyte_scaled(src_data[s + 0], scale);
-                g_ch = qbyte_scaled(src_data[s + 1], scale);
-                b = qbyte_scaled(src_data[s + 2], scale);
-            }
-            dst_data[px] = r | (g_ch << 8) | (b << 16);
-        }
-        return;
-    }
-
-    if (p.channels == 3 && out_ch == 3) {
+    if (p.channels == 3 && (out_ch == 3 || out_ch == 4)) {
         const int lid = int(gl_LocalInvocationID.x);
         const int wg_id = int(gl_WorkGroupID.x);
         const int wg_px_base = wg_id * 1024;
@@ -1639,12 +1930,21 @@ void main()
                         qv = qbyte_scaled(src_data[g_idx], scale);
                     }
                 }
-                s_q[f_local + (f_local >> 5)] = qv;
+                const int s_idx = (out_ch == 3) ? (f_local + (f_local >> 5)) : f_local;
+                s_q[s_idx] = qv;
             }
 
             barrier();
 
-            if (lid < 192) {
+            if (out_ch == 4) {
+                if (px < p.total_pixels) {
+                    const int b0 = lid * 3;
+                    const uint r = s_q[b0 + 0];
+                    const uint g_ch = s_q[b0 + 1];
+                    const uint b = s_q[b0 + 2];
+                    dst_data[px] = r | (g_ch << 8) | (b << 16);
+                }
+            } else if (lid < 192) {
                 const int w_idx = wg_id * 768 + qtr * 192 + lid;
                 if (w_idx < total_words) {
                     const int b0 = lid * 4;

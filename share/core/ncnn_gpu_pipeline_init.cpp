@@ -169,7 +169,6 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
             LOG_WARNING("Engine", "SELFTEST pipelines unavailable");
             return;
         }
-        constexpr int C = 3;
         ncnn::VkAllocator* blob = vkdev_->acquire_blob_allocator();
         ncnn::VkAllocator* staging = vkdev_->acquire_staging_allocator();
         detail::VkAllocGuard guard{vkdev_, blob, staging};
@@ -305,216 +304,328 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
             }
         }
 
-        constexpr int W = 5, H = 3;
+        auto decode_fp16 = [](uint16_t bits) -> float {
+            const uint32_t sgn = (bits >> 15) & 1u;
+            const uint32_t exp = (bits >> 10) & 0x1Fu;
+            const uint32_t man = bits & 0x3FFu;
+            float v;
+            if (exp == 0) {
+                v = std::ldexp(static_cast<float>(man), -24);
+            } else {
+                v = std::ldexp(1.0f + static_cast<float>(man) / 1024.0f, static_cast<int>(exp) - 15);
+            }
+            return sgn != 0u ? -v : v;
+        };
 
-        // Part 2: crop-u8 kernel with both mirror and replicate borders
-        // (including out-of-bounds overhang so border handling is exercised).
+        // Part 2: crop-u8 kernel with both mirror and replicate borders across
+        // RGB/RGBA inputs and even (in-bounds) / odd (border-overhang) dims.
         if (preproc_hwc_crop_u8_to_chw_ == nullptr) {
             LOG_WARNING("Engine", "SELFTEST crop-u8 pipeline unavailable");
             return;
         }
-        std::vector<uint8_t> src8(static_cast<size_t>(W) * H * C);
-        for (size_t i = 0; i < src8.size(); ++i) {
-            src8[i] = static_cast<uint8_t>((i * 37) % 256);
-        }
-        size_t selftest_cstep = 0;
-        for (bool border_replicate : {false, true}) {
-            ncnn::VkCompute cmd2(vkdev_);
-            std::vector<ncnn::VkMat> keep2;
-            ncnn::VkMat u8_full;
-            if (!detail::stage_u8_input(cmd2, staging, src8.data(), src8.size(), opt, u8_full, keep2)) {
-                LOG_WARNING("Engine", "SELFTEST aborted: u8 staging allocation failed");
-                return;
+        struct CropTestCase {
+            int src_w;
+            int src_h;
+            int src_ch;
+            int dst_ch;
+            int tile_x;
+            int tile_y;
+            int tile_w;
+            int tile_h;
+        };
+        const CropTestCase crop_cases[] = {
+            {5, 3, 3, 3, -1, -1, 7, 5}, {5, 3, 4, 3, -1, -1, 7, 5}, {5, 3, 4, 4, -1, -1, 7, 5},
+            {72, 6, 3, 3, 2, 1, 68, 4}, {72, 6, 4, 3, 2, 1, 68, 4}, {72, 6, 4, 4, 2, 1, 68, 4},
+        };
+        for (const auto& tc : crop_cases) {
+            std::vector<uint8_t> src8(static_cast<size_t>(tc.src_w) * static_cast<size_t>(tc.src_h) *
+                                      static_cast<size_t>(tc.src_ch));
+            for (size_t i = 0; i < src8.size(); ++i) {
+                src8[i] = static_cast<uint8_t>((i * 37 + 11) % 256);
             }
-            detail::TilePadInfo crop_pad{};
-            crop_pad.net_tile_x = -1;
-            crop_pad.net_tile_y = -1;
-            crop_pad.net_in_w = W + 2;
-            crop_pad.net_in_h = H + 2;
-            ncnn::VkMat chw2;
-            chw2.create(crop_pad.net_in_w, crop_pad.net_in_h, C, 2u, 1, blob);
-            if (auto oom = detail::check_vkmat_allocated(chw2, "selftest u8 chw")) {
-                LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
-                return;
-            }
-            selftest_cstep = chw2.cstep;
-            detail::record_crop_to_chw(cmd2, preproc_hwc_crop_u8_to_chw_.get(), u8_full, chw2, W, H, C,
-                                       crop_pad, border_replicate);
-            ncnn::Mat chw2_dl;
-            cmd2.record_clone(chw2, chw2_dl, opt);
-            const int rc2 = detail::submit_and_wait_locked(cmd2, device_submit_mutex);
-            int bad2 = -2;
-            if (rc2 == 0 && chw2_dl.data != nullptr) {
-                bad2 = 0;
-                const auto* w16 = static_cast<const uint16_t*>(chw2_dl.data);
-                const std::vector<uint8_t> want_hwc =
-                    detail::extract_tile_hwc(src8.data(), W, H, C, crop_pad, border_replicate);
-                const int plane = crop_pad.net_in_w * crop_pad.net_in_h;
-                for (int c = 0; c < C && bad2 < 6; ++c) {
-                    for (int off = 0; off < plane && bad2 < 6; ++off) {
-                        const int e = c * static_cast<int>(chw2.cstep) + off;
-                        const uint32_t bits = w16[e];
-                        const uint32_t sgn = (bits >> 15) & 1u;
-                        const uint32_t exp = (bits >> 10) & 0x1Fu;
-                        const uint32_t man = bits & 0x3FFu;
-                        float v;
-                        if (exp == 0) v = std::ldexp(static_cast<float>(man), -24);
-                        else v = std::ldexp(1.0f + static_cast<float>(man) / 1024.0f,
-                                            static_cast<int>(exp) - 15);
-                        if (sgn) v = -v;
-                        const float want =
-                            static_cast<float>(want_hwc[(static_cast<size_t>(off) * C) + static_cast<size_t>(c)]) /
-                            255.0f;
-                        if (std::fabs(v - want) > 2.0f / 255.0f) {
-                            LOG_INFO("Engine", "SELFTEST crop-u8(rep={}) mismatch e={} got={:.5f} want={:.5f} bits={:04x}",
-                                     border_replicate ? 1 : 0, e, v, want, bits);
-                            ++bad2;
+            for (bool border_replicate : {false, true}) {
+                ncnn::VkCompute cmd2(vkdev_);
+                std::vector<ncnn::VkMat> keep2;
+                ncnn::VkMat u8_full;
+                if (!detail::stage_u8_input(cmd2, staging, src8.data(), src8.size(), opt, u8_full, keep2)) {
+                    LOG_WARNING("Engine", "SELFTEST aborted: u8 staging allocation failed");
+                    return;
+                }
+                detail::TilePadInfo crop_pad{};
+                crop_pad.net_tile_x = tc.tile_x;
+                crop_pad.net_tile_y = tc.tile_y;
+                crop_pad.net_in_w = tc.tile_w;
+                crop_pad.net_in_h = tc.tile_h;
+                ncnn::VkMat chw2;
+                chw2.create(crop_pad.net_in_w, crop_pad.net_in_h, tc.dst_ch, 2u, 1, blob);
+                if (auto oom = detail::check_vkmat_allocated(chw2, "selftest u8 chw")) {
+                    LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
+                    return;
+                }
+                detail::record_crop_to_chw(cmd2, preproc_hwc_crop_u8_to_chw_.get(), u8_full, chw2, tc.src_w, tc.src_h,
+                                           tc.dst_ch, crop_pad, border_replicate, /*transform_id=*/0, tc.src_ch);
+                ncnn::Mat chw2_dl;
+                cmd2.record_clone(chw2, chw2_dl, opt);
+                const int rc2 = detail::submit_and_wait_locked(cmd2, device_submit_mutex);
+                int bad2 = -2;
+                if (rc2 == 0 && chw2_dl.data != nullptr) {
+                    bad2 = 0;
+                    const auto* w16 = static_cast<const uint16_t*>(chw2_dl.data);
+                    const std::vector<uint8_t> want_hwc = detail::extract_tile_hwc(
+                        src8.data(), tc.src_w, tc.src_h, tc.src_ch, crop_pad, border_replicate);
+                    const int plane = crop_pad.net_in_w * crop_pad.net_in_h;
+                    for (int c = 0; c < tc.dst_ch && bad2 < 6; ++c) {
+                        for (int off = 0; off < plane && bad2 < 6; ++off) {
+                            const int e = c * static_cast<int>(chw2.cstep) + off;
+                            const float v = decode_fp16(w16[e]);
+                            const float want =
+                                static_cast<float>(want_hwc[static_cast<size_t>(off) * static_cast<size_t>(tc.src_ch) +
+                                                            static_cast<size_t>(c)]) /
+                                255.0f;
+                            if (std::fabs(v - want) > 2.0f / 255.0f) {
+                                LOG_INFO("Engine",
+                                         "SELFTEST crop-u8(src={}->{}, {}x{}, rep={}) mismatch e={} got={:.5f} "
+                                         "want={:.5f} bits={:04x}",
+                                         tc.src_ch, tc.dst_ch, tc.tile_w, tc.tile_h, border_replicate ? 1 : 0, e, v,
+                                         want, static_cast<uint32_t>(w16[e]));
+                                ++bad2;
+                            }
                         }
                     }
                 }
+                LOG_INFO("Engine", "SELFTEST crop-u8(src={}->{}, {}x{}, rep={}) cstep={} => {}", tc.src_ch, tc.dst_ch,
+                         tc.tile_w, tc.tile_h, border_replicate ? 1 : 0, chw2.cstep, bad2 == 0 ? "PASS" : "FAIL");
             }
-            LOG_INFO("Engine", "SELFTEST crop-u8(rep={}) cstep={} => {}",
-                     border_replicate ? 1 : 0, chw2.cstep, bad2 == 0 ? "PASS" : "FAIL");
         }
 
-        // Part 3: BlendTile lane-read over a synthetic f16 net-output plane.
-        if (blend_tile_pipeline_ != nullptr && normalize_quantize_output_pipeline_ != nullptr &&
-            clear_output_pipeline_ != nullptr) {
-            constexpr int TW = 5, TH = 3;
-            const int cs = static_cast<int>(selftest_cstep);
-            std::vector<float> tile_vals(static_cast<size_t>(C) * static_cast<size_t>(cs));
-            for (int c = 0; c < C; ++c) {
-                for (int off = 0; off < TW * TH; ++off) {
-                    tile_vals[static_cast<size_t>(c) * static_cast<size_t>(cs) +
-                              static_cast<size_t>(off)] =
-                        static_cast<float>((c * 31 + off * 7) % 200) / 200.0f;
+        // Part 2b: float crop-to-chw kernel for RGB/RGBA across even and odd dims.
+        if (preproc_hwc_crop_to_chw_ != nullptr) {
+            for (const auto& tc : crop_cases) {
+                std::vector<float> srcf(static_cast<size_t>(tc.src_w) * static_cast<size_t>(tc.src_h) *
+                                        static_cast<size_t>(tc.src_ch));
+                for (size_t i = 0; i < srcf.size(); ++i) {
+                    srcf[i] = static_cast<float>((i * 41 + 7) % 251) / 251.0f;
+                }
+                for (bool border_replicate : {false, true}) {
+                    ncnn::VkCompute cmdf(vkdev_);
+                    std::vector<ncnn::VkMat> keepf;
+                    ncnn::VkMat f32_full;
+                    if (!detail::stage_raw_input(cmdf, staging, srcf.data(), srcf.size() * sizeof(float), 4u, opt,
+                                                 f32_full, keepf)) {
+                        LOG_WARNING("Engine", "SELFTEST aborted: fp32 crop staging allocation failed");
+                        return;
+                    }
+                    detail::TilePadInfo crop_pad{};
+                    crop_pad.net_tile_x = tc.tile_x;
+                    crop_pad.net_tile_y = tc.tile_y;
+                    crop_pad.net_in_w = tc.tile_w;
+                    crop_pad.net_in_h = tc.tile_h;
+                    ncnn::VkMat chwf;
+                    chwf.create(crop_pad.net_in_w, crop_pad.net_in_h, tc.dst_ch, 2u, 1, blob);
+                    if (auto oom = detail::check_vkmat_allocated(chwf, "selftest fp32 crop chw")) {
+                        LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
+                        return;
+                    }
+                    detail::record_crop_to_chw(cmdf, preproc_hwc_crop_to_chw_.get(), f32_full, chwf, tc.src_w, tc.src_h,
+                                               tc.dst_ch, crop_pad, border_replicate, /*transform_id=*/0, tc.src_ch);
+                    ncnn::Mat chwf_dl;
+                    cmdf.record_clone(chwf, chwf_dl, opt);
+                    const int rcf = detail::submit_and_wait_locked(cmdf, device_submit_mutex);
+                    int badf = -2;
+                    if (rcf == 0 && chwf_dl.data != nullptr) {
+                        badf = 0;
+                        const auto* w16 = static_cast<const uint16_t*>(chwf_dl.data);
+                        const std::vector<float> want_hwc = detail::extract_tile_hwc(
+                            srcf.data(), tc.src_w, tc.src_h, tc.src_ch, crop_pad, border_replicate);
+                        const int plane = crop_pad.net_in_w * crop_pad.net_in_h;
+                        for (int c = 0; c < tc.dst_ch && badf < 6; ++c) {
+                            for (int off = 0; off < plane && badf < 6; ++off) {
+                                const int e = c * static_cast<int>(chwf.cstep) + off;
+                                const float v = decode_fp16(w16[e]);
+                                const float want = want_hwc[static_cast<size_t>(off) * static_cast<size_t>(tc.src_ch) +
+                                                            static_cast<size_t>(c)];
+                                if (std::fabs(v - want) > 1.0f / 512.0f) {
+                                    LOG_INFO("Engine",
+                                             "SELFTEST crop-f32(src={}->{}, {}x{}, rep={}) mismatch e={} got={:.5f} "
+                                             "want={:.5f}",
+                                             tc.src_ch, tc.dst_ch, tc.tile_w, tc.tile_h, border_replicate ? 1 : 0, e, v,
+                                             want);
+                                    ++badf;
+                                }
+                            }
+                        }
+                    }
+                    LOG_INFO("Engine", "SELFTEST crop-f32(src={}->{}, {}x{}, rep={}) cstep={} => {}", tc.src_ch,
+                             tc.dst_ch, tc.tile_w, tc.tile_h, border_replicate ? 1 : 0, chwf.cstep,
+                             badf == 0 ? "PASS" : "FAIL");
                 }
             }
-            ncnn::VkCompute cmd3(vkdev_);
-            std::vector<ncnn::VkMat> keep3;
-            // Stage the f16 tile as raw words (bytes identical to an f16 Mat).
-            const size_t half_bytes = tile_vals.size() * 2;
-            std::vector<uint8_t> f16bytes(half_bytes);
-            for (size_t e = 0; e < tile_vals.size(); ++e) {
-                // Stage positive synthetic values as truncated fp16 words.
-                const float v = tile_vals[e];
-                uint16_t h;
-                // simple conversion via rounding float bits
-                const uint32_t fb = [&] {
-                    uint32_t u;
-                    std::memcpy(&u, &v, 4);
-                    return u;
-                }();
-                const uint32_t sgn = (fb >> 16) & 0x8000u;
-                int32_t ex = static_cast<int32_t>((fb >> 23) & 0xFFu) - 127 + 15;
-                uint32_t ma = (fb >> 13) & 0x3FFu;
-                if (ex <= 0) { h = 0; } else if (ex >= 31) { h = 0x7C00; }
-                else { h = static_cast<uint16_t>(sgn | (static_cast<uint32_t>(ex) << 10) | ma); }
-                f16bytes[e * 2] = static_cast<uint8_t>(h & 0xFF);
-                f16bytes[e * 2 + 1] = static_cast<uint8_t>(h >> 8);
-                // The CPU oracle must quantize the fp16 value actually uploaded,
-                // rather than the original float on the other side of a byte boundary.
-                const auto exponent = (h >> 10) & 0x1Fu;
-                const auto mantissa = h & 0x3FFu;
-                tile_vals[e] = exponent == 0
-                    ? std::ldexp(static_cast<float>(mantissa), -24)
-                    : std::ldexp(1.0f + static_cast<float>(mantissa) / 1024.0f,
-                                 static_cast<int>(exponent) - 15);
-            }
-            ncnn::VkMat tile_f16;
-            if (!detail::stage_raw_input(cmd3, staging, f16bytes.data(), half_bytes, 2u,
-                                 opt, tile_f16, keep3)) {
-                LOG_WARNING("Engine", "SELFTEST aborted: fp16 tile staging allocation failed");
-                return;
-            }
-            ncnn::VkMat acc, wgt;
-            acc.create(TW, TH, C, 4u, 1, blob);
-            wgt.create(static_cast<int>(TW * TH), 4u, 1, blob);
-            if (auto oom = detail::check_vkmat_allocated(acc, "selftest tile accumulator")) {
-                LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
-                return;
-            }
-            if (auto oom = detail::check_vkmat_allocated(wgt, "selftest tile weight map")) {
-                LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
-                return;
-            }
-            // Zero the accumulators: blend accumulates with +=.
-            detail::record_clear_acc_weight(
-                cmd3, clear_output_pipeline_.get(),
-                acc, TW * TH * C, wgt, TW * TH);
-            std::vector<ncnn::VkMat> bb(3);
-            bb[0] = tile_f16;
-            bb[1] = acc;
-            bb[2] = wgt;
-            std::vector<ncnn::vk_constant_type> bc(18);
-            bc[0].i = TW; bc[1].i = TH; bc[2].i = C;
-            bc[3].i = TW; bc[4].i = TH;             // out_w/h
-            bc[5].i = 0;  bc[6].i = 0;              // out_x/y
-            bc[7].i = 0;                            // overlap
-            bc[8].i = TW; bc[9].i = TH;             // src full dims
-            bc[10].i = 0; bc[11].i = 0;             // src offsets
-            bc[12].i = cs;                          // src_cstep
-            bc[13].i = 0;                            // dst_row0 (full image)
-            bc[14].i = 0;                            // y_start
-            bc[15].i = TH;                           // clipped_h
-            bc[16].i = 0;                            // transform_id
-            bc[17].f = 1.0f;                         // weight_scale
-            ncnn::VkMat bd;
-            bd.w = (TW + 1) / 2; bd.h = TH; bd.c = 1;
-            cmd3.record_pipeline(blend_tile_pipeline_.get(), bb, bc, bd);
+        }
 
-            // Part 4: normalize+quantize over the blended result.
-            ncnn::VkMat u8out;
-            u8out.create((TW * TH * C + 3) / 4, 4u, 1, blob);
-            if (auto oom = detail::check_vkmat_allocated(u8out, "selftest u8 output")) {
-                LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
-                return;
-            }
-            detail::record_normalize_quantize_by_weight(cmd3, normalize_quantize_output_pipeline_.get(), acc, wgt,
-                                                        u8out, TW * TH, C, C);
+        // Part 3 & 4: BlendTile + NormalizeQuantize across 3/4 channels,
+        // 3->4 RGBA output stride, and odd/even dimensions.
+        if (blend_tile_pipeline_ != nullptr && normalize_quantize_output_pipeline_ != nullptr &&
+            clear_output_pipeline_ != nullptr) {
+            struct BlendQuantCase {
+                int tw;
+                int th;
+                int ch;
+                int out_ch;
+            };
+            const BlendQuantCase bq_cases[] = {
+                {5, 3, 3, 3}, {5, 3, 3, 4}, {5, 3, 4, 4}, {68, 4, 3, 3}, {68, 4, 3, 4}, {68, 4, 4, 4},
+            };
+            for (const auto& bq : bq_cases) {
+                const int TW = bq.tw;
+                const int TH = bq.th;
+                const int ch = bq.ch;
+                const int out_ch = bq.out_ch;
+                ncnn::VkMat tile_ref;
+                tile_ref.create(TW, TH, ch, 2u, 1, blob);
+                if (auto oom = detail::check_vkmat_allocated(tile_ref, "selftest tile ref")) {
+                    LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
+                    return;
+                }
+                const int cs = static_cast<int>(tile_ref.cstep);
+                std::vector<float> tile_vals(static_cast<size_t>(ch) * static_cast<size_t>(cs), 0.0f);
+                for (int c = 0; c < ch; ++c) {
+                    for (int off = 0; off < TW * TH; ++off) {
+                        tile_vals[static_cast<size_t>(c) * static_cast<size_t>(cs) + static_cast<size_t>(off)] =
+                            static_cast<float>((c * 31 + off * 7) % 200) / 200.0f;
+                    }
+                }
+                ncnn::VkCompute cmd3(vkdev_);
+                std::vector<ncnn::VkMat> keep3;
+                const size_t half_bytes = tile_vals.size() * 2;
+                std::vector<uint8_t> f16bytes(half_bytes);
+                for (size_t e = 0; e < tile_vals.size(); ++e) {
+                    const float v = tile_vals[e];
+                    uint16_t h;
+                    const uint32_t fb = [&] {
+                        uint32_t u;
+                        std::memcpy(&u, &v, 4);
+                        return u;
+                    }();
+                    const uint32_t sgn = (fb >> 16) & 0x8000u;
+                    int32_t ex = static_cast<int32_t>((fb >> 23) & 0xFFu) - 127 + 15;
+                    uint32_t ma = (fb >> 13) & 0x3FFu;
+                    if (ex <= 0) {
+                        h = 0;
+                    } else if (ex >= 31) {
+                        h = 0x7C00;
+                    } else {
+                        h = static_cast<uint16_t>(sgn | (static_cast<uint32_t>(ex) << 10) | ma);
+                    }
+                    f16bytes[e * 2] = static_cast<uint8_t>(h & 0xFF);
+                    f16bytes[e * 2 + 1] = static_cast<uint8_t>(h >> 8);
+                    tile_vals[e] = decode_fp16(h);
+                }
+                ncnn::VkMat tile_f16;
+                if (!detail::stage_raw_input(cmd3, staging, f16bytes.data(), half_bytes, 2u, opt, tile_f16, keep3)) {
+                    LOG_WARNING("Engine", "SELFTEST aborted: fp16 tile staging allocation failed");
+                    return;
+                }
+                ncnn::VkMat acc, wgt;
+                acc.create(TW * TH * ch, 4u, 1, blob);
+                wgt.create(TW * TH, 4u, 1, blob);
+                if (auto oom = detail::check_vkmat_allocated(acc, "selftest tile accumulator")) {
+                    LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
+                    return;
+                }
+                if (auto oom = detail::check_vkmat_allocated(wgt, "selftest tile weight map")) {
+                    LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
+                    return;
+                }
+                detail::record_clear_acc_weight(cmd3, clear_output_pipeline_.get(), acc, TW * TH * ch, wgt, TW * TH);
+                std::vector<ncnn::VkMat> bb(3);
+                bb[0] = tile_f16;
+                bb[1] = acc;
+                bb[2] = wgt;
+                std::vector<ncnn::vk_constant_type> bc(18);
+                bc[0].i = TW;
+                bc[1].i = TH;
+                bc[2].i = ch;
+                bc[3].i = TW;
+                bc[4].i = TH;
+                bc[5].i = 0;
+                bc[6].i = 0;
+                bc[7].i = 0;
+                bc[8].i = TW;
+                bc[9].i = TH;
+                bc[10].i = 0;
+                bc[11].i = 0;
+                bc[12].i = cs;
+                bc[13].i = 0;
+                bc[14].i = 0;
+                bc[15].i = TH;
+                bc[16].i = 0;
+                bc[17].f = 1.0f;
+                ncnn::VkMat bd;
+                bd.w = (TW + 1) / 2;
+                bd.h = TH;
+                bd.c = 1;
+                cmd3.record_pipeline(blend_tile_pipeline_.get(), bb, bc, bd);
 
-            ncnn::Mat acc_dl;
-            cmd3.record_clone(acc, acc_dl, opt);
-            ncnn::Mat u8_dl;
-            {
-                const int words = (TW * TH * C + 3) / 4;
-                u8_dl.create(words, static_cast<size_t>(4), 1);
+                const int out_words = (TW * TH * out_ch + 3) / 4;
+                ncnn::VkMat u8out;
+                u8out.create(out_words, 4u, 1, blob);
+                if (auto oom = detail::check_vkmat_allocated(u8out, "selftest u8 output")) {
+                    LOG_WARNING("Engine", "SELFTEST aborted: {}", oom->message);
+                    return;
+                }
+                detail::record_normalize_quantize_by_weight(cmd3, normalize_quantize_output_pipeline_.get(), acc, wgt,
+                                                            u8out, TW * TH, ch, out_ch);
+
+                ncnn::Mat acc_dl;
+                cmd3.record_clone(acc, acc_dl, opt);
+                ncnn::Mat u8_dl;
+                u8_dl.create(out_words, static_cast<size_t>(4), 1);
                 if (u8_dl.data == nullptr) {
                     LOG_WARNING("Engine", "SELFTEST aborted: host download scratch allocation failed");
                     return;
                 }
                 cmd3.record_clone(u8out, u8_dl, opt);
-            }
-            const int rc3 = detail::submit_and_wait_locked(cmd3, device_submit_mutex);
+                const int rc3 = detail::submit_and_wait_locked(cmd3, device_submit_mutex);
 
-            int badb = -3, badq = -3;
-            if (rc3 == 0 && acc_dl.data != nullptr && u8_dl.data != nullptr) {
-                badb = 0; badq = 0;
-                const auto* gota = static_cast<const float*>(acc_dl.data);
-                const auto* got8 = static_cast<const uint8_t*>(u8_dl.data);
-                for (int c = 0; c < C && (badb < 6 || badq < 6); ++c) {
+                int badb = -3, badq = -3;
+                if (rc3 == 0 && acc_dl.data != nullptr && u8_dl.data != nullptr) {
+                    badb = 0;
+                    badq = 0;
+                    const auto* gota = static_cast<const float*>(acc_dl.data);
+                    const auto* got8 = static_cast<const uint8_t*>(u8_dl.data);
                     for (int off = 0; off < TW * TH && (badb < 6 || badq < 6); ++off) {
-                        const int di = off * C + c;
-                        const float want =
-                            tile_vals[static_cast<size_t>(c) * static_cast<size_t>(cs) +
-                                      static_cast<size_t>(off)];
-                        if (std::fabs(gota[di] - want) > 1.0f / 512.0f) {
-                            LOG_INFO("Engine", "SELFTEST blend mismatch px={} c={} got={:.5f} want={:.5f}",
-                                     off, c, gota[di], want);
-                            ++badb;
+                        for (int c = 0; c < ch && (badb < 6 || badq < 6); ++c) {
+                            const int di = off * ch + c;
+                            const float want =
+                                tile_vals[static_cast<size_t>(c) * static_cast<size_t>(cs) + static_cast<size_t>(off)];
+                            if (std::fabs(gota[di] - want) > 1.0f / 512.0f) {
+                                LOG_INFO("Engine",
+                                         "SELFTEST blend({}x{} ch={}) mismatch px={} c={} got={:.5f} want={:.5f}", TW,
+                                         TH, ch, off, c, gota[di], want);
+                                ++badb;
+                            }
+                            const uint8_t wantb =
+                                static_cast<uint8_t>(std::lround(std::clamp(want * 255.0f, 0.0f, 255.0f)));
+                            const int qi = off * out_ch + c;
+                            if (got8[qi] != wantb && badq < 6) {
+                                LOG_INFO("Engine", "SELFTEST quant({}x{} ch={}->{}) mismatch e={} got={} want={}", TW,
+                                         TH, ch, out_ch, qi, got8[qi], wantb);
+                                ++badq;
+                            }
                         }
-                        const uint8_t wantb = static_cast<uint8_t>(
-                            std::lround(std::clamp(want * 255.0f, 0.0f, 255.0f)));
-                        if (got8[di] != wantb && badq < 6) {
-                            LOG_INFO("Engine", "SELFTEST quant mismatch e={} got={} want={}",
-                                     di, got8[di], wantb);
-                            ++badq;
+                        if (out_ch > ch && badq < 6) {
+                            const int qi = off * out_ch + ch;
+                            if (got8[qi] != 0u) {
+                                LOG_INFO("Engine", "SELFTEST quant({}x{} ch={}->{}) pad mismatch e={} got={} want=0",
+                                         TW, TH, ch, out_ch, qi, got8[qi]);
+                                ++badq;
+                            }
                         }
                     }
                 }
+                LOG_INFO("Engine", "SELFTEST blend({}x{} ch={}) => {} quant(ch={}->{}) => {}", TW, TH, ch,
+                         badb == 0 ? "PASS" : "FAIL", ch, out_ch, badq == 0 ? "PASS" : "FAIL");
             }
-            LOG_INFO("Engine", "SELFTEST blend => {} quant => {}",
-                     badb == 0 ? "PASS" : "FAIL", badq == 0 ? "PASS" : "FAIL");
         }
     }
 

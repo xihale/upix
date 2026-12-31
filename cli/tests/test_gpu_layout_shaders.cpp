@@ -434,6 +434,62 @@ float ref_blend_weight(int pos, int size, int overlap, int tile_start, int full_
     return w * w;
 }
 
+void test_crop_f32_to_chw(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* blob, ncnn::VkAllocator* staging,
+                          const ncnn::Option& opt, const ncnn::Pipeline* crop_f32, int src_w, int src_h, int tile_x,
+                          int tile_y, int tile_w, int tile_h, int src_ch, int dst_ch, bool border_replicate,
+                          int transform_id) {
+    const size_t src_total = static_cast<size_t>(src_w) * static_cast<size_t>(src_h) * static_cast<size_t>(src_ch);
+    std::vector<float> src(src_total);
+    for (size_t i = 0; i < src_total; ++i) {
+        src[i] = static_cast<float>((i * 59 + 23) % 251) / 251.0f;
+    }
+
+    const bool swap_wh = (transform_id & 1) != 0;
+    const int dst_w = swap_wh ? tile_h : tile_w;
+    const int dst_h = swap_wh ? tile_w : tile_h;
+
+    detail::TilePadInfo pad{};
+    pad.net_tile_x = tile_x;
+    pad.net_tile_y = tile_y;
+    pad.net_in_w = tile_w;
+    pad.net_in_h = tile_h;
+
+    ncnn::VkCompute cmd(vkdev);
+    std::vector<ncnn::VkMat> keep;
+    ncnn::VkMat in_f32;
+    ncnn::Option local_opt = opt;
+    CHECK(detail::stage_raw_input(cmd, staging, src.data(), src.size() * sizeof(float), 4u, local_opt, in_f32, keep));
+
+    ncnn::VkMat chw;
+    chw.create(dst_w, dst_h, dst_ch, 2u, 1, blob);
+    CHECK(!chw.empty());
+    detail::record_crop_to_chw(cmd, crop_f32, in_f32, chw, src_w, src_h, dst_ch, pad, border_replicate, transform_id,
+                               src_ch);
+
+    ncnn::Mat chw_dl;
+    cmd.record_clone(chw, chw_dl, local_opt);
+    CHECK(cmd.submit_and_wait() == 0);
+    CHECK(chw_dl.data != nullptr);
+
+    const auto* got_chw = static_cast<const uint16_t*>(chw_dl.data);
+    for (int dy = 0; dy < dst_h; ++dy) {
+        for (int dx = 0; dx < dst_w; ++dx) {
+            const auto [tx, ty] = ref_inv_dihedral(dx, dy, tile_w, tile_h, transform_id);
+            const int sx = ref_map_coord(tx, tile_x, src_w, border_replicate);
+            const int sy = ref_map_coord(ty, tile_y, src_h, border_replicate);
+            const size_t src_base = (static_cast<size_t>(sy) * static_cast<size_t>(src_w) + static_cast<size_t>(sx)) *
+                                    static_cast<size_t>(src_ch);
+            const size_t px = static_cast<size_t>(dy) * static_cast<size_t>(dst_w) + static_cast<size_t>(dx);
+            for (int c = 0; c < dst_ch; ++c) {
+                const float want_f =
+                    ncnn::float16_to_float32(ncnn::float32_to_float16(src[src_base + static_cast<size_t>(c)]));
+                const float got_f = ncnn::float16_to_float32(got_chw[static_cast<size_t>(c) * chw.cstep + px]);
+                CHECK(std::fabs(got_f - want_f) <= 1.0f / 512.0f);
+            }
+        }
+    }
+}
+
 void test_crop_u8_to_chw(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* blob, ncnn::VkAllocator* staging,
                          const ncnn::Option& opt, const ncnn::Pipeline* crop_u8, int src_w, int src_h, int tile_x,
                          int tile_y, int tile_w, int tile_h, int ch, bool border_replicate, int transform_id) {
@@ -735,6 +791,8 @@ int main() {
         vkdev, opt, detail::CustomShader::HwcU8ToChw, detail::kHwcU8ToChwComp, 256, 1, 1);
     auto chw_to_hwc_u8 = detail::acquire_custom_pipeline(
         vkdev, opt, detail::CustomShader::ChwToHwcU8, detail::kChwToHwcU8Comp, 256, 1, 1);
+    auto crop_f32_to_chw = detail::acquire_custom_pipeline(vkdev, opt, detail::CustomShader::HwcCropToChw,
+                                                           detail::kHwcCropToChwComp, 32, 8, 1);
     auto crop_u8_to_chw = detail::acquire_custom_pipeline(vkdev, opt, detail::CustomShader::HwcCropU8ToChw,
                                                           detail::kHwcCropU8ToChwComp, 32, 8, 1);
     auto clear_pipe =
@@ -749,6 +807,7 @@ int main() {
     CHECK(chw_to_hwc != nullptr);
     CHECK(hwc_u8_to_chw != nullptr);
     CHECK(chw_to_hwc_u8 != nullptr);
+    CHECK(crop_f32_to_chw != nullptr);
     CHECK(crop_u8_to_chw != nullptr);
     CHECK(clear_pipe != nullptr);
     CHECK(blend_pipe != nullptr);
@@ -772,10 +831,18 @@ int main() {
 
         for (int t : {0, 1, 2, 4, 6}) {
             // Interior + partial right-edge workgroup (70 = 64 + 6)
+            test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 20, 5, 3, 70, 11, ch, ch, false,
+                                 t);
             test_crop_u8_to_chw(vkdev, blob, staging, opt, crop_u8_to_chw.get(), 130, 20, 5, 3, 70, 11, ch, false, t);
             // Odd tile width fallback
+            test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 20, 3, 1, 65, 9, ch, ch, false,
+                                 t);
             test_crop_u8_to_chw(vkdev, blob, staging, opt, crop_u8_to_chw.get(), 130, 20, 3, 1, 65, 9, ch, false, t);
             // Border-clamped / mirrored workgroups (replicate=false and true)
+            test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 80, 16, -4, -2, 72, 12, ch, ch,
+                                 false, t);
+            test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 80, 16, -4, -2, 72, 12, ch, ch, true,
+                                 t);
             test_crop_u8_to_chw(vkdev, blob, staging, opt, crop_u8_to_chw.get(), 80, 16, -4, -2, 72, 12, ch, false, t);
             test_crop_u8_to_chw(vkdev, blob, staging, opt, crop_u8_to_chw.get(), 80, 16, -4, -2, 72, 12, ch, true, t);
         }
@@ -791,6 +858,10 @@ int main() {
         }
     }
 
+    for (int t : {0, 2, 4, 6}) {
+        // RGBA float source -> RGB CHW destination
+        test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 20, 5, 3, 70, 11, 4, 3, false, t);
+    }
     test_crop_u8_rgba_to_rgb_parity(vkdev, blob, staging, opt, crop_u8_to_chw.get());
     test_normalize_quantize_rgb_to_rgba_stride(vkdev, blob, staging, opt, norm_quant_pipe.get());
 
@@ -798,6 +869,7 @@ int main() {
     chw_to_hwc.reset();
     hwc_u8_to_chw.reset();
     chw_to_hwc_u8.reset();
+    crop_f32_to_chw.reset();
     crop_u8_to_chw.reset();
     clear_pipe.reset();
     blend_pipe.reset();
