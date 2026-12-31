@@ -744,6 +744,14 @@ bool stage_u8_input(ncnn::VkCompute& cmd,
                     ncnn::VkMat& dst,
                     std::vector<ncnn::VkMat>& keepalive);
 
+bool stage_raw_input_for_device(ncnn::VkCompute* cmd, ncnn::VkAllocator* staging_vkallocator, const void* bytes,
+                                size_t total_bytes, size_t elemsize, ncnn::Option& opt, ncnn::VkMat& dst,
+                                std::vector<ncnn::VkMat>* keepalive, bool use_direct_staging);
+
+bool stage_u8_input_for_device(ncnn::VkCompute* cmd, ncnn::VkAllocator* staging_vkallocator, const uint8_t* bytes,
+                               size_t total, ncnn::Option& opt, ncnn::VkMat& dst, std::vector<ncnn::VkMat>* keepalive,
+                               bool use_direct_staging);
+
 ncnn::Mat record_u8_download(ncnn::VkCompute& cmd, const ncnn::VkMat& gpu_u8, ncnn::Option& opt);
 
 size_t full_output_gpu_bytes(size_t out_width, size_t out_height, int channels,
@@ -770,22 +778,15 @@ auto prepare_cpu_crop_tile(ncnn::VkCompute& cmd, const ncnn::Pipeline* hwc_to_ch
                                 static_cast<size_t>(prep->pad_info.net_in_h) * static_cast<size_t>(channels);
     ncnn::VkMat in_hwc;
     if constexpr (std::is_same_v<T, float>) {
-        const bool staged =
-            use_direct_staging
-                ? stage_raw_input_direct(vk_ctx.staging, tile_input_data, net_in_total * sizeof(float), 4u, in_hwc)
-                : stage_raw_input(cmd, vk_ctx.staging, tile_input_data, net_in_total * sizeof(float), 4u, vk_ctx.opt,
-                                  in_hwc, batch_keepalive);
-        if (!staged) {
+        if (!stage_raw_input_for_device(&cmd, vk_ctx.staging, tile_input_data, net_in_total * sizeof(float), 4u,
+                                        vk_ctx.opt, in_hwc, &batch_keepalive, use_direct_staging)) {
             return std::unexpected(EngineError{210, "Vulkan input upload failed (staging)"});
         }
         record_hwc_to_chw(cmd, hwc_to_chw_pipeline, in_hwc, prep->in_gpu_chw, prep->pad_info.net_in_w,
                           prep->pad_info.net_in_h, channels);
     } else {
-        const bool staged = use_direct_staging
-                                ? stage_u8_input_direct(vk_ctx.staging, tile_input_data, net_in_total, in_hwc)
-                                : stage_u8_input(cmd, vk_ctx.staging, tile_input_data, net_in_total, vk_ctx.opt, in_hwc,
-                                                 batch_keepalive);
-        if (!staged) {
+        if (!stage_u8_input_for_device(&cmd, vk_ctx.staging, tile_input_data, net_in_total, vk_ctx.opt, in_hwc,
+                                       &batch_keepalive, use_direct_staging)) {
             return std::unexpected(EngineError{212, "Vulkan u8 input upload failed (staging)"});
         }
         record_hwc_u8_to_chw(cmd, hwc_to_chw_pipeline, in_hwc, prep->in_gpu_chw, prep->pad_info.net_in_w,

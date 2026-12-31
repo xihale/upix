@@ -155,19 +155,30 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
         if (config.tta_mode && !use_gpu_crop) {
             return std::unexpected(EngineError{201, "GPU u8 TTA requires GPU crop pipeline"});
         }
+        const bool use_direct_staging = detail::should_use_direct_staging_shaders(vkdev_->info);
+
         ncnn::VkMat in_gpu_full;
         if (use_gpu_crop) {
-            ncnn::VkCompute cmd(vkdev_);
-            std::vector<ncnn::VkMat> u8_upload_staging;
-            if (!detail::stage_u8_input(cmd, staging_vkallocator,
-                                input_data, in_total_full,
-                                opt, in_gpu_full, u8_upload_staging)) {
-                return std::unexpected(EngineError{212, "Vulkan u8 input upload failed (staging)"});
-            }
-            int submit_ret = detail::submit_and_wait_locked(cmd, device_submit_mutex);
-            if (submit_ret != 0) {
-                return std::unexpected(EngineError{212, std::format("Vulkan u8 input upload failed (error {})", submit_ret),
-                                                   /*transient_gpu=*/true});
+            if (use_direct_staging) {
+                if (!detail::stage_u8_input_for_device(nullptr, staging_vkallocator, input_data, in_total_full, opt,
+                                                       in_gpu_full, nullptr,
+                                                       /*use_direct_staging=*/true)) {
+                    return std::unexpected(EngineError{212, "Vulkan u8 input upload failed (staging)"});
+                }
+            } else {
+                ncnn::VkCompute cmd(vkdev_);
+                std::vector<ncnn::VkMat> u8_upload_staging;
+                if (!detail::stage_u8_input_for_device(&cmd, staging_vkallocator, input_data, in_total_full, opt,
+                                                       in_gpu_full, &u8_upload_staging,
+                                                       /*use_direct_staging=*/false)) {
+                    return std::unexpected(EngineError{212, "Vulkan u8 input upload failed (staging)"});
+                }
+                int submit_ret = detail::submit_and_wait_locked(cmd, device_submit_mutex);
+                if (submit_ret != 0) {
+                    return std::unexpected(
+                        EngineError{212, std::format("Vulkan u8 input upload failed (error {})", submit_ret),
+                                    /*transient_gpu=*/true});
+                }
             }
         }
 
@@ -195,8 +206,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
 
             return {};
         };
-
-        const bool use_direct_staging = detail::should_use_direct_staging_shaders(vkdev_->info);
 
         // Records normalize+quantize into a word-packed destination buffer
         // (direct-staging VkMat on unified GPUs or device-local VkMat on
