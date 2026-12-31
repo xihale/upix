@@ -42,6 +42,7 @@ using upix::detail::end_budgeted_blob_pass;
 using upix::detail::gpu_blob_budget_from;
 using upix::detail::gpu_staging_retention_budget_from;
 using upix::detail::is_budgeted_blob_allocator;
+using upix::detail::is_budgeted_blob_allocator_within_high_watermark;
 using upix::detail::register_budgeted_blob_allocator;
 using upix::detail::seed_budgeted_blob_allocator;
 using upix::detail::trim_budgeted_blob_allocator;
@@ -74,6 +75,7 @@ int skip(const char* reason) {
 
 int main() {
     // ── 1. Budget resolution (pure logic, no GPU required) ──────────────────
+    CHECK(is_budgeted_blob_allocator_within_high_watermark(nullptr));
     // Default: 50% of heap_budget_mb clamped to [256, 4096] MB, never
     // exceeding heap_budget_mb.
     CHECK(gpu_blob_budget_from(128, nullptr) == 128 * kMB);
@@ -202,6 +204,8 @@ int main() {
 
         // Phase A — live working set beyond the budget: the cap must never fail
         // or refuse an allocation (it only limits the *cache*, at safe points).
+        register_budgeted_blob_allocator(&alloc);
+        CHECK(is_budgeted_blob_allocator_within_high_watermark(&alloc));
         std::vector<ncnn::VkBufferMemory*> live;
         for (int i = 0; i < 8; ++i) {
             ncnn::VkBufferMemory* p = alloc.fastMalloc(tile16);
@@ -211,6 +215,8 @@ int main() {
             live.push_back(p);
         }
         CHECK(alloc.bound_bytes() == 8 * tile16);
+        // 128 MB > 64 MB budget + 8 MB hysteresis -> above high watermark.
+        CHECK(!is_budgeted_blob_allocator_within_high_watermark(&alloc));
 
         // Phase B — mid-pass frees: ranges return to the cache but the memory
         // MUST stay bound (ncnn has no command-lifetime tracking for buffers, so
@@ -230,6 +236,8 @@ int main() {
                          alloc.bound_bytes(), budget);
             return 1;
         }
+        CHECK(is_budgeted_blob_allocator_within_high_watermark(&alloc));
+        unregister_budgeted_blob_allocator(&alloc);
 
         // Phase D — allocation after a trim succeeds; anything newly bound is a
         // live request, not cache growth.
