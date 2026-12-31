@@ -35,6 +35,7 @@ const {
   getCopyShortcutText,
   insertTemplateToken,
   shouldShowAvifFallbackNotice,
+  shouldShowPreferFp16,
 } = await loadInspectorModule();
 
 test('inspector hints, token labels, and AVIF notice exist in both en and zh-CN locales', () => {
@@ -165,4 +166,45 @@ test('getCopyShortcutText uses userAgentData.platform, falls back to userAgent, 
     if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
     else delete globalThis.navigator;
   }
+});
+
+test('shouldShowPreferFp16 shows preferFp16 toggle for WebNN when caps.webnn.features.fp16 is true and hides it when false', () => {
+  const webnnFp16Caps = {
+    webgpu: { available: false, features: { fp16: false } },
+    webnn: { available: true, features: { fp16: true } },
+    wasm: { available: true },
+  };
+  const webnnNoFp16Caps = {
+    webgpu: { available: false, features: { fp16: false } },
+    webnn: { available: true, features: { fp16: false } },
+    wasm: { available: true },
+  };
+  const mixedDeviceCaps = {
+    webgpu: { available: true, features: { fp16: false } },
+    webnn: {
+      available: true,
+      features: {
+        fp16: true,
+        webnnDeviceFp16: { gpu: true, npu: true, cpu: false },
+      },
+    },
+    wasm: { available: true },
+  };
+
+  // Explicit WebNN backend
+  assert.equal(shouldShowPreferFp16(webnnFp16Caps, { backend: 'webnn' }), true);
+  assert.equal(shouldShowPreferFp16(webnnNoFp16Caps, { backend: 'webnn' }), false);
+
+  // Per-device WebNN FP16 capability when available
+  assert.equal(shouldShowPreferFp16(mixedDeviceCaps, { backend: 'webnn', webnnDevice: 'gpu' }), true);
+  assert.equal(shouldShowPreferFp16(mixedDeviceCaps, { backend: 'webnn', webnnDevice: 'npu' }), true);
+  assert.equal(shouldShowPreferFp16(mixedDeviceCaps, { backend: 'webnn', webnnDevice: 'cpu' }), false);
+
+  // Auto mode uses WebNN FP16 when WebGPU is unavailable, and WebGPU FP16 when WebGPU is available
+  assert.equal(shouldShowPreferFp16(webnnFp16Caps, { backend: 'auto' }), true);
+  assert.equal(shouldShowPreferFp16(webnnNoFp16Caps, { backend: 'auto' }), false);
+  assert.equal(shouldShowPreferFp16(mixedDeviceCaps, { backend: 'auto' }), false);
+
+  // WASM never shows FP16 toggle
+  assert.equal(shouldShowPreferFp16(webnnFp16Caps, { backend: 'wasm' }), false);
 });

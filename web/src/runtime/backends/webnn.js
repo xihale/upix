@@ -8,8 +8,65 @@ import {
   normalizePowerPreference,
   probeWebNn,
   probeWebNnDevice,
+  supportsWebNnFp16,
 } from './probe.js';
 import { t } from '../../i18n/index.js';
+
+const F32_SCRATCH = new Float32Array(1);
+const U32_SCRATCH = new Uint32Array(F32_SCRATCH.buffer);
+const FP16_MAX_FINITE = 65504;
+
+export function f32ToF16Bits(val) {
+  F32_SCRATCH[0] = val;
+  const x = U32_SCRATCH[0];
+  const sign = (x >>> 16) & 0x8000;
+  let exp = ((x >>> 23) & 0xff) - 127 + 15;
+  let mant = x & 0x7fffff;
+  if (exp <= 0) {
+    if (exp < -10) return sign;
+    mant = (mant | 0x800000) >>> (1 - exp);
+    return sign | ((mant + 0x1000) >>> 13);
+  }
+  if (exp >= 31) {
+    if (exp === 143 && mant !== 0) return sign | 0x7e00;
+    return sign | 0x7c00;
+  }
+  const rounded = mant + 0x1000;
+  if (rounded >= 0x800000) {
+    exp += 1;
+    if (exp >= 31) return sign | 0x7c00;
+    return sign | (exp << 10);
+  }
+  return sign | (exp << 10) | (rounded >>> 13);
+}
+
+export function encodeFloat16Buffer(floatSlice) {
+  const NativeF16 = globalThis.Float16Array;
+  if (typeof NativeF16 === 'function') {
+    return new NativeF16(floatSlice);
+  }
+  const out = new Uint16Array(floatSlice.length);
+  for (let i = 0; i < floatSlice.length; i += 1) {
+    out[i] = f32ToF16Bits(floatSlice[i]);
+  }
+  return out;
+}
+
+function canRepresentInFp16(weights) {
+  if (!weights) return true;
+  for (let i = 0; i < weights.length; i += 1) {
+    const v = weights[i];
+    if (v > 60000 || v < -60000) return false;
+  }
+  return true;
+}
+
+function clampFp16Bound(val) {
+  if (!Number.isFinite(val)) {
+    return val < 0 ? -FP16_MAX_FINITE : FP16_MAX_FINITE;
+  }
+  return Math.max(-FP16_MAX_FINITE, Math.min(FP16_MAX_FINITE, val));
+}
 
 function tensorDesc(dims, dataType = 'float32') {
   return { dataType, shape: dims };
@@ -49,10 +106,11 @@ function buildKeysHalfScaleKernel(channels) {
   return kernel;
 }
 
-function scalarConst(builder, val, shape = [1, 1, 1, 1]) {
+function scalarConst(builder, val, shape = [1, 1, 1, 1], dataType = 'float32') {
   const count = shape.reduce((a, b) => a * b, 1);
   const arr = new Float32Array(count).fill(val);
-  return builder.constant(tensorDesc(shape), arr);
+  const data = dataType === 'float16' ? encodeFloat16Buffer(arr) : arr;
+  return builder.constant(tensorDesc(shape, dataType), data);
 }
 
 // NCHW edge (replicate) padding built from border `slice` + `concat`.
@@ -80,7 +138,8 @@ function edgePadNchw(builder, x, dims, pt, pb, pl, pr) {
   return y;
 }
 
-function applyWebNnActivation(builder, x, actType, actParams) {
+function applyWebNnActivation(builder, x, actType, actParams, useFp16 = false) {
+  const computeType = useFp16 ? 'float16' : 'float32';
   switch (actType) {
     case 1:
       return builder.relu(x);
@@ -89,25 +148,30 @@ function applyWebNnActivation(builder, x, actType, actParams) {
       if (typeof builder.leakyRelu === 'function') {
         return builder.leakyRelu(x, { alpha });
       }
-      return builder.max(x, builder.mul(x, scalarConst(builder, alpha)));
+      return builder.max(x, builder.mul(x, scalarConst(builder, alpha, [1, 1, 1, 1], computeType)));
     }
     case 3: {
-      const minValue = actParams?.[0] ?? 0.0;
-      const maxValue = actParams?.[1] ?? 1.0;
+      const rawMin = actParams?.[0] ?? 0.0;
+      const rawMax = actParams?.[1] ?? 1.0;
+      const minValue = useFp16 ? clampFp16Bound(rawMin) : rawMin;
+      const maxValue = useFp16 ? clampFp16Bound(rawMax) : rawMax;
       return builder.clamp(x, { minValue, maxValue });
     }
     case 4:
       return builder.sigmoid(x);
     case 5: {
-      // Mish: x * tanh(softplus(x))
-      const clamped = builder.clamp(x, { minValue: -20.0, maxValue: 20.0 });
+      // Mish: x * tanh(softplus(x)). Run exp/softplus in float32 when in FP16
+      // because exp(20) overflows binary16 (max finite 65504).
+      const x32 = useFp16 ? builder.cast(x, 'float32') : x;
+      const clamped = builder.clamp(x32, { minValue: -20.0, maxValue: 20.0 });
       const sp = typeof builder.softplus === 'function'
         ? builder.softplus(clamped)
-        : builder.log(builder.add(scalarConst(builder, 1.0), builder.exp(clamped)));
+        : builder.log(builder.add(scalarConst(builder, 1.0, [1, 1, 1, 1], 'float32'), builder.exp(clamped)));
       const hiMask = typeof builder.greater === 'function' && typeof builder.where === 'function'
-        ? builder.where(builder.greater(x, scalarConst(builder, 20.0)), x, sp)
+        ? builder.where(builder.greater(x32, scalarConst(builder, 20.0, [1, 1, 1, 1], 'float32')), x32, sp)
         : sp;
-      return builder.mul(x, builder.tanh(hiMask));
+      const mish32 = builder.mul(x32, builder.tanh(hiMask));
+      return useFp16 ? builder.cast(mish32, 'float16') : mish32;
     }
     case 6: {
       if (typeof builder.hardSwish === 'function' && (!actParams || actParams.length === 0)) {
@@ -116,7 +180,10 @@ function applyWebNnActivation(builder, x, actType, actParams) {
       const alpha = actParams?.[0] ?? (1 / 6);
       const beta = actParams?.[1] ?? 0.5;
       const gate = builder.clamp(
-        builder.add(builder.mul(x, scalarConst(builder, alpha)), scalarConst(builder, beta)),
+        builder.add(
+          builder.mul(x, scalarConst(builder, alpha, [1, 1, 1, 1], computeType)),
+          scalarConst(builder, beta, [1, 1, 1, 1], computeType),
+        ),
         { minValue: 0.0, maxValue: 1.0 },
       );
       return builder.mul(x, gate);
@@ -219,12 +286,16 @@ function padHwcReplicate(inputHwc, w, h, c, feedW, feedH, prepad, scratchBuf = n
 }
 
 // Crop an (outW x outH) HWC sub-rectangle starting at (offX, offY); returns
-// `srcHwc` itself when the extents already match (zero-copy fast path).
-function cropHwc(srcHwc, srcW, srcH, c, outW, outH, offX = 0, offY = 0) {
+// `srcHwc` itself when the extents already match (zero-copy fast path), or
+// reuses `scratchBuf` when provided to avoid per-tile allocations.
+export function cropHwc(srcHwc, srcW, srcH, c, outW, outH, offX = 0, offY = 0, scratchBuf = null) {
   if (offX === 0 && offY === 0 && srcW === outW && srcH === outH) {
     return srcHwc;
   }
-  const out = new Float32Array(outW * outH * c);
+  const total = outW * outH * c;
+  const out = scratchBuf && scratchBuf.length >= total
+    ? (scratchBuf.length === total ? scratchBuf : scratchBuf.subarray(0, total))
+    : new Float32Array(total);
   const rowLen = outW * c;
   for (let oy = 0; oy < outH; oy += 1) {
     const sOff = ((offY + oy) * srcW + offX) * c;
@@ -248,12 +319,45 @@ function destroyCompiledWebNn(compiled) {
       destroyMlTensor(slot.outTensor);
       slot.inTensor = null;
       slot.outTensor = null;
+      slot.outReadBuf = null;
+      slot.cropBuf = null;
     }
     compiled.slots = null;
   }
   // Slot-0 aliases (read by external cache eviction); already destroyed above.
   compiled.inTensor = null;
   compiled.outTensor = null;
+  compiled.canonPadBuf = null;
+}
+
+async function readSlotTensor(context, compiled, slot) {
+  if (!compiled.useOneArgReadTensor && slot.outReadBuf) {
+    try {
+      const res = await context.readTensor(slot.outTensor, slot.outReadBuf);
+      if (res === undefined) {
+        return slot.outReadBuf;
+      }
+      if (res instanceof ArrayBuffer) {
+        return new Float32Array(res);
+      }
+      if (ArrayBuffer.isView(res)) {
+        return res instanceof Float32Array
+          ? res
+          : new Float32Array(res.buffer, res.byteOffset, Math.floor(res.byteLength / 4));
+      }
+      return slot.outReadBuf;
+    } catch {
+      compiled.useOneArgReadTensor = true;
+    }
+  }
+  const outBuffer = await context.readTensor(slot.outTensor);
+  if (outBuffer instanceof Float32Array) {
+    return outBuffer;
+  }
+  if (ArrayBuffer.isView(outBuffer)) {
+    return new Float32Array(outBuffer.buffer, outBuffer.byteOffset, Math.floor(outBuffer.byteLength / 4));
+  }
+  return new Float32Array(outBuffer);
 }
 
 export const DEFAULT_WEBNN_GRAPH_CACHE_LIMIT = 8;
@@ -261,7 +365,8 @@ export const DEFAULT_WEBNN_GRAPH_CACHE_LIMIT = 8;
 export class WebNnBackend {
   constructor({ maxGraphCacheEntries = DEFAULT_WEBNN_GRAPH_CACHE_LIMIT } = {}) {
     this.contexts = new Map(); // `${deviceType}:${powerPreference}` -> MLContext
-    this.graphCache = new Map(); // `${modelName}:${ctxKey}:${feedW}x${feedH}x${c}` -> { graph, inTensor, outTensor, ... }
+    this.graphCache = new Map(); // `${modelName}:${ctxKey}:${precision}:${feedW}x${feedH}x${c}` -> { graph, ... }
+    this.fp16FallbackKeys = new Set(); // `${modelName}:${ctxKey}` keys that failed FP16 graph build
     this.maxGraphCacheEntries = Math.max(1, Math.floor(Number(maxGraphCacheEntries) || DEFAULT_WEBNN_GRAPH_CACHE_LIMIT));
     this.parsedCache = null; // { name, meta, weights: Float32Array }
   }
@@ -319,6 +424,7 @@ export class WebNnBackend {
         destroyCompiledWebNn(compiled);
       }
       this.graphCache.clear();
+      this.fp16FallbackKeys.clear();
       this.parsedCache = {
         name: modelPayload.name,
         meta: loaded.meta,
@@ -330,451 +436,543 @@ export class WebNnBackend {
     }
   }
 
-  async compileGraphForShape(context, ctxKey, parsedModel, feedW, feedH, channels) {
-    const cacheKey = `${parsedModel.name}:${ctxKey}:${feedW}x${feedH}x${channels}`;
-    if (this.graphCache.has(cacheKey)) {
-      const hit = this.graphCache.get(cacheKey);
-      // Refresh LRU order on cache hit.
-      this.graphCache.delete(cacheKey);
-      this.graphCache.set(cacheKey, hit);
-      return hit;
+  resolveGraphPrecision(context, ctxKey, parsedModel, preferFp16 = true) {
+    const fallbackKey = `${parsedModel.name}:${ctxKey}`;
+    const useFp16 = Boolean(
+      preferFp16 !== false
+      && !this.fp16FallbackKeys.has(fallbackKey)
+      && supportsWebNnFp16(context)
+      && canRepresentInFp16(parsedModel.weights),
+    );
+    return useFp16 ? 'fp16' : 'fp32';
+  }
+
+  getCachedGraph(modelName, ctxKey, feedW, feedH, channels, precision) {
+    const cacheKey = `${modelName}:${ctxKey}:${precision}:${feedW}x${feedH}x${channels}`;
+    if (!this.graphCache.has(cacheKey)) {
+      return null;
+    }
+    const hit = this.graphCache.get(cacheKey);
+    // Refresh LRU order on cache hit.
+    this.graphCache.delete(cacheKey);
+    this.graphCache.set(cacheKey, hit);
+    return hit;
+  }
+
+  async compileGraphForShape(
+    context,
+    ctxKey,
+    parsedModel,
+    feedW,
+    feedH,
+    channels,
+    preferFp16 = true,
+  ) {
+    const fallbackKey = `${parsedModel.name}:${ctxKey}`;
+    let resolvedPrecision = this.resolveGraphPrecision(context, ctxKey, parsedModel, preferFp16);
+    const cached = this.getCachedGraph(
+      parsedModel.name,
+      ctxKey,
+      feedW,
+      feedH,
+      channels,
+      resolvedPrecision,
+    );
+    if (cached) {
+      return cached;
     }
 
     const { meta, weights } = parsedModel;
-    const builder = new MLGraphBuilder(context);
-    const blobs = new Array(meta.blob_count).fill(null);
-
     const sliceWeights = (span) => weights.subarray(span.offset, span.offset + span.len).slice();
 
-    // In-graph HWC I/O (`useHwcIo`): the graph consumes [1, feedH, feedW, C] and
-    // produces [1, rawOutH, rawOutW, C] directly. LiteRT's compiler
-    // (`preferredInputLayout === 'nhwc'`) folds the [0,3,1,2] input transpose
-    // with its own internal NCHW->NHWC conversion into an identity no-op, which
-    // removes both JS-side re-layout loops (`hwcToPaddedChw` / `chwToCroppedHwc`)
-    // for full-size tiles. Kept as a flag: backends without `builder.transpose`
-    // fall back to the original NCHW pipeline below.
-    const useHwcIo = typeof builder.transpose === 'function';
-    const inputOp = useHwcIo
-      ? builder.input('input', tensorDesc([1, feedH, feedW, channels]))
-      : builder.input('input', tensorDesc([1, channels, feedH, feedW]));
-    blobs[meta.input_blob] = {
-      op: useHwcIo
-        ? builder.transpose(inputOp, { permutation: [0, 3, 1, 2] })
-        : inputOp,
-      c: channels,
-      h: feedH,
-      w: feedW,
-    };
+    const buildGraph = async (useFp16) => {
+      const builder = new MLGraphBuilder(context);
+      if (useFp16 && typeof builder.cast !== 'function') {
+        throw new Error('WebNN builder.cast is required for float16 lowering');
+      }
+      const computeType = useFp16 ? 'float16' : 'float32';
+      const makeConst = (dims, floatSlice, dataType = computeType) => (
+        builder.constant(
+          tensorDesc(dims, dataType),
+          dataType === 'float16' ? encodeFloat16Buffer(floatSlice) : floatSlice,
+        )
+      );
+      const makeScalar = (val, shape = [1, 1, 1, 1], dataType = computeType) => (
+        scalarConst(builder, val, shape, dataType)
+      );
 
-    for (let lIdx = 0; lIdx < meta.layers.length; lIdx += 1) {
-      const layer = meta.layers[lIdx];
-      const op = layer.op;
+      const blobs = new Array(meta.blob_count).fill(null);
 
-      if (op.op === 'input') {
-        // Already bound
-      } else if (op.op === 'memory_data') {
-        let tw = 1; let th = 1; let tc = Math.max(1, op.w || 1);
-        if (op.d > 0) { tw = Math.max(1, op.w); th = Math.max(1, op.h) * op.d; tc = Math.max(1, op.c); }
-        else if (op.c > 0) { tw = Math.max(1, op.w); th = Math.max(1, op.h); tc = op.c; }
-        else if (op.h > 0) { tw = Math.max(1, op.w); th = op.h; tc = 1; }
-        const cOp = builder.constant(tensorDesc([1, tc, th, tw]), sliceWeights(op.data));
-        blobs[layer.tops[0]] = { op: cOp, c: tc, h: th, w: tw };
-      } else if (op.op === 'split') {
-        const src = blobs[layer.bottoms[0]];
-        for (const top of layer.tops) {
-          blobs[top] = src;
-        }
-      } else if (op.op === 'convolution') {
-        const inp = blobs[layer.bottoms[0]];
-        const kextW = op.dilation_w * (op.kernel_w - 1) + 1;
-        const kextH = op.dilation_h * (op.kernel_h - 1) + 1;
-        const [pl, pr, pt, pb] = resolveConvPads(
-          inp.w, inp.h, kextW, kextH, op.stride_w, op.stride_h,
-          op.pad_left, op.pad_right, op.pad_top, op.pad_bottom,
-        );
-        const outW = Math.floor((inp.w + pl + pr - kextW) / op.stride_w) + 1;
-        const outH = Math.floor((inp.h + pt + pb - kextH) / op.stride_h) + 1;
+      // In-graph HWC I/O (`useHwcIo`): the graph consumes [1, feedH, feedW, C] and
+      // produces [1, rawOutH, rawOutW, C] directly. LiteRT's compiler
+      // (`preferredInputLayout === 'nhwc'`) folds the [0,3,1,2] input transpose
+      // with its own internal NCHW->NHWC conversion into an identity no-op, which
+      // removes both JS-side re-layout loops (`hwcToPaddedChw` / `chwToCroppedHwc`)
+      // for full-size tiles. Kept as a flag: backends without `builder.transpose`
+      // fall back to the original NCHW pipeline below.
+      const useHwcIo = typeof builder.transpose === 'function';
+      const inputOp = useHwcIo
+        ? builder.input('input', tensorDesc([1, feedH, feedW, channels], 'float32'))
+        : builder.input('input', tensorDesc([1, channels, feedH, feedW], 'float32'));
+      const entryOp = useFp16 ? builder.cast(inputOp, 'float16') : inputOp;
+      blobs[meta.input_blob] = {
+        op: useHwcIo
+          ? builder.transpose(entryOp, { permutation: [0, 3, 1, 2] })
+          : entryOp,
+        c: channels,
+        h: feedH,
+        w: feedW,
+      };
 
-        let x = inp.op;
-        let convPads = [pt, pb, pl, pr];
-        if ((op.pad_value || 0) !== 0 && (pt > 0 || pb > 0 || pl > 0 || pr > 0)) {
-          x = builder.pad(x, [0, 0, pt, pl], [0, 0, pb, pr], {
-            mode: 'constant',
-            value: op.pad_value,
-          });
-          convPads = [0, 0, 0, 0];
-        }
+      for (let lIdx = 0; lIdx < meta.layers.length; lIdx += 1) {
+        const layer = meta.layers[lIdx];
+        const op = layer.op;
 
-        const inG = op.num_input / op.group;
-        const wConst = builder.constant(
-          tensorDesc([op.num_output, inG, op.kernel_h, op.kernel_w]),
-          sliceWeights(op.weight),
-        );
-        const convOpts = {
-          padding: convPads,
-          strides: [op.stride_h, op.stride_w],
-          dilations: [op.dilation_h, op.dilation_w],
-          groups: op.group,
-          filterLayout: 'oihw',
-        };
-        if (op.bias_term) {
-          convOpts.bias = builder.constant(tensorDesc([op.num_output]), sliceWeights(op.bias));
-        }
-        let y = builder.conv2d(x, wConst, convOpts);
-        y = applyWebNnActivation(builder, y, op.activation_type, op.activation_params);
-        blobs[layer.tops[0]] = { op: y, c: op.num_output, h: outH, w: outW };
-      } else if (op.op === 'deconvolution') {
-        const inp = blobs[layer.bottoms[0]];
-        const kextW = op.dilation_w * (op.kernel_w - 1) + 1;
-        const kextH = op.dilation_h * (op.kernel_h - 1) + 1;
-        const opr = Math.max(0, op.output_pad_right || 0);
-        const opb = Math.max(0, op.output_pad_bottom || 0);
-        const fullW = (inp.w - 1) * op.stride_w + kextW + opr;
-        const fullH = (inp.h - 1) * op.stride_h + kextH + opb;
-        const pl = Math.max(0, op.pad_left || 0);
-        const pr = Math.max(0, op.pad_right || 0);
-        const pt = Math.max(0, op.pad_top || 0);
-        const pb = Math.max(0, op.pad_bottom || 0);
-        const outW = op.output_w > 0 ? op.output_w : fullW - pl - pr;
-        const outH = op.output_h > 0 ? op.output_h : fullH - pt - pb;
+        if (op.op === 'input') {
+          // Already bound
+        } else if (op.op === 'memory_data') {
+          let tw = 1; let th = 1; let tc = Math.max(1, op.w || 1);
+          if (op.d > 0) { tw = Math.max(1, op.w); th = Math.max(1, op.h) * op.d; tc = Math.max(1, op.c); }
+          else if (op.c > 0) { tw = Math.max(1, op.w); th = Math.max(1, op.h); tc = op.c; }
+          else if (op.h > 0) { tw = Math.max(1, op.w); th = op.h; tc = 1; }
+          const cOp = makeConst([1, tc, th, tw], sliceWeights(op.data));
+          blobs[layer.tops[0]] = { op: cOp, c: tc, h: th, w: tw };
+        } else if (op.op === 'split') {
+          const src = blobs[layer.bottoms[0]];
+          for (const top of layer.tops) {
+            blobs[top] = src;
+          }
+        } else if (op.op === 'convolution') {
+          const inp = blobs[layer.bottoms[0]];
+          const kextW = op.dilation_w * (op.kernel_w - 1) + 1;
+          const kextH = op.dilation_h * (op.kernel_h - 1) + 1;
+          const [pl, pr, pt, pb] = resolveConvPads(
+            inp.w, inp.h, kextW, kextH, op.stride_w, op.stride_h,
+            op.pad_left, op.pad_right, op.pad_top, op.pad_bottom,
+          );
+          const outW = Math.floor((inp.w + pl + pr - kextW) / op.stride_w) + 1;
+          const outH = Math.floor((inp.h + pt + pb - kextH) / op.stride_h) + 1;
 
-        const outG = op.num_output / op.group;
-        const iohwWeights = transposeDeconvWeightsOihwToIohw(
-          sliceWeights(op.weight),
-          op.num_output,
-          op.num_input,
-          op.kernel_h,
-          op.kernel_w,
-          op.group,
-        );
-        const wConst = builder.constant(
-          tensorDesc([op.num_input, outG, op.kernel_h, op.kernel_w]),
-          iohwWeights,
-        );
-        const deconvOpts = {
-          padding: [0, 0, 0, 0],
-          strides: [op.stride_h, op.stride_w],
-          dilations: [op.dilation_h, op.dilation_w],
-          outputPadding: [opb, opr],
-          groups: op.group,
-          filterLayout: 'iohw',
-        };
-        if (op.bias_term) {
-          deconvOpts.bias = builder.constant(tensorDesc([op.num_output]), sliceWeights(op.bias));
-        }
-        let y = builder.convTranspose2d(inp.op, wConst, deconvOpts);
-        if (pl > 0 || pt > 0 || outW !== fullW || outH !== fullH) {
-          y = builder.slice(y, [0, 0, pt, pl], [1, op.num_output, outH, outW]);
-        }
-        y = applyWebNnActivation(builder, y, op.activation_type, op.activation_params);
-        blobs[layer.tops[0]] = { op: y, c: op.num_output, h: outH, w: outW };
-      } else if (op.op === 'inner_product') {
-        const inp = blobs[layer.bottoms[0]];
-        let x = inp.op;
-        if (inp.h !== 1 || inp.w !== 1 || inp.c !== op.num_input) {
-          x = builder.reshape(x, [1, op.num_input, 1, 1]);
-        }
-        const wConst = builder.constant(
-          tensorDesc([op.num_output, op.num_input, 1, 1]),
-          sliceWeights(op.weight),
-        );
-        const convOpts = { filterLayout: 'oihw' };
-        if (op.bias_term) {
-          convOpts.bias = builder.constant(tensorDesc([op.num_output]), sliceWeights(op.bias));
-        }
-        let y = builder.conv2d(x, wConst, convOpts);
-        y = applyWebNnActivation(builder, y, op.activation_type, op.activation_params);
-        blobs[layer.tops[0]] = { op: y, c: op.num_output, h: 1, w: 1 };
-      } else if (op.op === 'pooling') {
-        const inp = blobs[layer.bottoms[0]];
-        if (op.global_pooling) {
-          const y = op.pooling_type === 0
-            ? builder.reduceMax(inp.op, { axes: [2, 3], keepDimensions: true })
-            : builder.reduceMean(inp.op, { axes: [2, 3], keepDimensions: true });
-          blobs[layer.tops[0]] = { op: y, c: inp.c, h: 1, w: 1 };
-        } else {
+          let x = inp.op;
+          let convPads = [pt, pb, pl, pr];
+          if ((op.pad_value || 0) !== 0 && (pt > 0 || pb > 0 || pl > 0 || pr > 0)) {
+            x = builder.pad(x, [0, 0, pt, pl], [0, 0, pb, pr], {
+              mode: 'constant',
+              value: op.pad_value,
+            });
+            convPads = [0, 0, 0, 0];
+          }
+
+          const inG = op.num_input / op.group;
+          const wConst = makeConst(
+            [op.num_output, inG, op.kernel_h, op.kernel_w],
+            sliceWeights(op.weight),
+          );
+          const convOpts = {
+            padding: convPads,
+            strides: [op.stride_h, op.stride_w],
+            dilations: [op.dilation_h, op.dilation_w],
+            groups: op.group,
+            filterLayout: 'oihw',
+          };
+          if (op.bias_term) {
+            convOpts.bias = makeConst([op.num_output], sliceWeights(op.bias));
+          }
+          let y = builder.conv2d(x, wConst, convOpts);
+          y = applyWebNnActivation(builder, y, op.activation_type, op.activation_params, useFp16);
+          blobs[layer.tops[0]] = { op: y, c: op.num_output, h: outH, w: outW };
+        } else if (op.op === 'deconvolution') {
+          const inp = blobs[layer.bottoms[0]];
+          const kextW = op.dilation_w * (op.kernel_w - 1) + 1;
+          const kextH = op.dilation_h * (op.kernel_h - 1) + 1;
+          const opr = Math.max(0, op.output_pad_right || 0);
+          const opb = Math.max(0, op.output_pad_bottom || 0);
+          const fullW = (inp.w - 1) * op.stride_w + kextW + opr;
+          const fullH = (inp.h - 1) * op.stride_h + kextH + opb;
           const pl = Math.max(0, op.pad_left || 0);
           const pr = Math.max(0, op.pad_right || 0);
           const pt = Math.max(0, op.pad_top || 0);
           const pb = Math.max(0, op.pad_bottom || 0);
-          const outW = Math.floor((inp.w + pl + pr - op.kernel_w) / op.stride_w) + 1;
-          const outH = Math.floor((inp.h + pt + pb - op.kernel_h) / op.stride_h) + 1;
-          const poolOpts = {
-            windowDimensions: [op.kernel_h, op.kernel_w],
-            strides: [op.stride_h, op.stride_w],
-            padding: [pt, pb, pl, pr],
-          };
-          const y = op.pooling_type === 0
-            ? builder.maxPool2d(inp.op, poolOpts)
-            : builder.averagePool2d(inp.op, poolOpts);
-          blobs[layer.tops[0]] = { op: y, c: inp.c, h: outH, w: outW };
-        }
-      } else if (op.op === 'p_re_lu') {
-        const inp = blobs[layer.bottoms[0]];
-        const slopeShape = op.num_slope > 1 ? [1, op.num_slope, 1, 1] : [1, 1, 1, 1];
-        const sConst = builder.constant(tensorDesc(slopeShape), sliceWeights(op.slope));
-        const isTfliteGpu = ctxKey.startsWith('gpu:')
-          && typeof context.opSupportLimits === 'function'
-          && context.opSupportLimits()?.preferredInputLayout === 'nhwc';
-        const y = typeof builder.prelu === 'function' && !isTfliteGpu
-          ? builder.prelu(inp.op, sConst)
-          : builder.add(
-              builder.relu(inp.op),
-              builder.mul(sConst, builder.min(inp.op, scalarConst(builder, 0.0))),
-            );
-        blobs[layer.tops[0]] = { op: y, c: inp.c, h: inp.h, w: inp.w };
-      } else if (op.op === 're_lu') {
-        const inp = blobs[layer.bottoms[0]];
-        const y = op.slope
-          ? applyWebNnActivation(builder, inp.op, 2, [op.slope])
-          : builder.relu(inp.op);
-        blobs[layer.tops[0]] = { op: y, c: inp.c, h: inp.h, w: inp.w };
-      } else if (op.op === 'clip') {
-        const inp = blobs[layer.bottoms[0]];
-        const y = builder.clamp(inp.op, { minValue: op.min, maxValue: op.max });
-        blobs[layer.tops[0]] = { op: y, c: inp.c, h: inp.h, w: inp.w };
-      } else if (op.op === 'swish') {
-        const inp = blobs[layer.bottoms[0]];
-        const y = builder.mul(inp.op, builder.sigmoid(inp.op));
-        blobs[layer.tops[0]] = { op: y, c: inp.c, h: inp.h, w: inp.w };
-      } else if (op.op === 'sigmoid') {
-        const inp = blobs[layer.bottoms[0]];
-        const y = builder.sigmoid(inp.op);
-        blobs[layer.tops[0]] = { op: y, c: inp.c, h: inp.h, w: inp.w };
-      } else if (op.op === 'binary_op') {
-        const a = blobs[layer.bottoms[0]];
-        const bTensor = op.with_scalar
-          ? { op: scalarConst(builder, op.scalar), c: 1, h: 1, w: 1 }
-          : blobs[layer.bottoms[1]];
+          const outW = op.output_w > 0 ? op.output_w : fullW - pl - pr;
+          const outH = op.output_h > 0 ? op.output_h : fullH - pt - pb;
 
-        const evalBin = (lhs, rhs) => {
-          switch (op.op_type) {
-            case 0: return builder.add(lhs, rhs);
-            case 1: return builder.sub(lhs, rhs);
-            case 2: return builder.mul(lhs, rhs);
-            case 3: return builder.div(lhs, rhs);
-            case 4: return builder.max(lhs, rhs);
-            case 5: return builder.min(lhs, rhs);
-            case 6: return builder.pow(lhs, rhs);
-            case 7: return builder.sub(rhs, lhs);
-            case 8: return builder.div(rhs, lhs);
-            case 9: return builder.pow(rhs, lhs);
-            default: return builder.add(lhs, rhs);
-          }
-        };
-
-        const y = evalBin(a.op, bTensor.op);
-        blobs[layer.tops[0]] = {
-          op: y,
-          c: Math.max(a.c, bTensor.c),
-          h: Math.max(a.h, bTensor.h),
-          w: Math.max(a.w, bTensor.w),
-        };
-      } else if (op.op === 'concat') {
-        const inputs = layer.bottoms.map((bi) => blobs[bi]);
-        const webnnAxis = (op.axis || 0) + 1; // NCHW shifts ncnn CHW axis by +1
-        const y = builder.concat(inputs.map((t) => t.op), webnnAxis);
-        blobs[layer.tops[0]] = {
-          op: y,
-          c: webnnAxis === 1 ? inputs.reduce((s, t) => s + t.c, 0) : inputs[0].c,
-          h: webnnAxis === 2 ? inputs.reduce((s, t) => s + t.h, 0) : inputs[0].h,
-          w: webnnAxis === 3 ? inputs.reduce((s, t) => s + t.w, 0) : inputs[0].w,
-        };
-      } else if (op.op === 'slice') {
-        const inp = blobs[layer.bottoms[0]];
-        const nTops = layer.tops.length;
-        const sizes = resolveSliceChannels(inp.c, nTops, op);
-
-        if (typeof builder.split === 'function') {
-          const parts = builder.split(inp.op, sizes, { axis: 1 });
-          for (let i = 0; i < nTops; i += 1) {
-            blobs[layer.tops[i]] = { op: parts[i], c: sizes[i], h: inp.h, w: inp.w };
-          }
-        } else {
-          let chOff = 0;
-          for (let i = 0; i < nTops; i += 1) {
-            const part = builder.slice(inp.op, [0, chOff, 0, 0], [1, sizes[i], inp.h, inp.w]);
-            blobs[layer.tops[i]] = { op: part, c: sizes[i], h: inp.h, w: inp.w };
-            chOff += sizes[i];
-          }
-        }
-      } else if (op.op === 'group_norm') {
-        const inp = blobs[layer.bottoms[0]];
-        const G = Math.max(1, op.group);
-        const C = inp.c;
-        const groupSpan = Math.floor(C / G) * inp.h * inp.w;
-
-        const flat = builder.reshape(inp.op, [1, G, groupSpan]);
-        const mean = builder.reduceMean(flat, { axes: [2], keepDimensions: true });
-        const centered = builder.sub(flat, mean);
-        const variance = builder.reduceMean(builder.mul(centered, centered), {
-          axes: [2],
-          keepDimensions: true,
-        });
-        const denom = builder.sqrt(
-          builder.add(variance, scalarConst(builder, op.eps, [1, 1, 1])),
-        );
-        let norm = builder.reshape(builder.div(centered, denom), [1, C, inp.h, inp.w]);
-        if (op.affine) {
-          const gamma = builder.constant(tensorDesc([1, C, 1, 1]), sliceWeights(op.gamma));
-          const beta = builder.constant(tensorDesc([1, C, 1, 1]), sliceWeights(op.beta));
-          norm = builder.add(builder.mul(norm, gamma), beta);
-        }
-        blobs[layer.tops[0]] = { op: norm, c: C, h: inp.h, w: inp.w };
-      } else if (op.op === 'interp') {
-        const inp = blobs[layer.bottoms[0]];
-        const outW = op.output_width > 0
-          ? op.output_width
-          : Math.max(1, Math.floor(inp.w * op.width_scale));
-        const outH = op.output_height > 0
-          ? op.output_height
-          : Math.max(1, Math.floor(inp.h * op.height_scale));
-
-        let y;
-        if (outW === inp.w && outH === inp.h) {
-          y = inp.op;
-        } else if (
-          op.resize_type === 3
-          && !op.align_corner
-          && inp.w === outW * 2
-          && inp.h === outH * 2
-        ) {
-          // Exact Keys A=-0.75 bicubic 2x downsample via edge-pad + 4x4 depthwise conv2d!
-          const padded = edgePadNchw(builder, inp.op, [1, inp.c, inp.h, inp.w], 1, 1, 1, 1);
-          const kConst = builder.constant(
-            tensorDesc([inp.c, 1, 4, 4]),
-            buildKeysHalfScaleKernel(inp.c),
+          const outG = op.num_output / op.group;
+          const iohwWeights = transposeDeconvWeightsOihwToIohw(
+            sliceWeights(op.weight),
+            op.num_output,
+            op.num_input,
+            op.kernel_h,
+            op.kernel_w,
+            op.group,
           );
-          y = builder.conv2d(padded, kConst, {
-            strides: [2, 2],
+          const wConst = makeConst(
+            [op.num_input, outG, op.kernel_h, op.kernel_w],
+            iohwWeights,
+          );
+          const deconvOpts = {
             padding: [0, 0, 0, 0],
-            groups: inp.c,
-            filterLayout: 'oihw',
-          });
-        } else {
-          const mode = op.resize_type === 1 ? 'nearest-neighbor' : 'linear';
-          y = builder.resample2d(inp.op, { mode, sizes: [outH, outW], axes: [2, 3] });
-        }
-        blobs[layer.tops[0]] = { op: y, c: inp.c, h: outH, w: outW };
-      } else if (op.op === 'pixel_shuffle') {
-        const inp = blobs[layer.bottoms[0]];
-        const r = op.upscale_factor;
-        if (r <= 1) {
-          blobs[layer.tops[0]] = inp;
-        } else {
-          const outC = Math.floor(inp.c / (r * r));
-          const outH = inp.h * r;
-          const outW = inp.w * r;
+            strides: [op.stride_h, op.stride_w],
+            dilations: [op.dilation_h, op.dilation_w],
+            outputPadding: [opb, opr],
+            groups: op.group,
+            filterLayout: 'iohw',
+          };
+          if (op.bias_term) {
+            deconvOpts.bias = makeConst([op.num_output], sliceWeights(op.bias));
+          }
+          let y = builder.convTranspose2d(inp.op, wConst, deconvOpts);
+          if (pl > 0 || pt > 0 || outW !== fullW || outH !== fullH) {
+            y = builder.slice(y, [0, 0, pt, pl], [1, op.num_output, outH, outW]);
+          }
+          y = applyWebNnActivation(builder, y, op.activation_type, op.activation_params, useFp16);
+          blobs[layer.tops[0]] = { op: y, c: op.num_output, h: outH, w: outW };
+        } else if (op.op === 'inner_product') {
+          const inp = blobs[layer.bottoms[0]];
           let x = inp.op;
+          if (inp.h !== 1 || inp.w !== 1 || inp.c !== op.num_input) {
+            x = builder.reshape(x, [1, op.num_input, 1, 1]);
+          }
+          const wConst = makeConst(
+            [op.num_output, op.num_input, 1, 1],
+            sliceWeights(op.weight),
+          );
+          const convOpts = { filterLayout: 'oihw' };
+          if (op.bias_term) {
+            convOpts.bias = makeConst([op.num_output], sliceWeights(op.bias));
+          }
+          let y = builder.conv2d(x, wConst, convOpts);
+          y = applyWebNnActivation(builder, y, op.activation_type, op.activation_params, useFp16);
+          blobs[layer.tops[0]] = { op: y, c: op.num_output, h: 1, w: 1 };
+        } else if (op.op === 'pooling') {
+          const inp = blobs[layer.bottoms[0]];
+          if (op.global_pooling) {
+            const y = op.pooling_type === 0
+              ? builder.reduceMax(inp.op, { axes: [2, 3], keepDimensions: true })
+              : builder.reduceMean(inp.op, { axes: [2, 3], keepDimensions: true });
+            blobs[layer.tops[0]] = { op: y, c: inp.c, h: 1, w: 1 };
+          } else {
+            const pl = Math.max(0, op.pad_left || 0);
+            const pr = Math.max(0, op.pad_right || 0);
+            const pt = Math.max(0, op.pad_top || 0);
+            const pb = Math.max(0, op.pad_bottom || 0);
+            const outW = Math.floor((inp.w + pl + pr - op.kernel_w) / op.stride_w) + 1;
+            const outH = Math.floor((inp.h + pt + pb - op.kernel_h) / op.stride_h) + 1;
+            const poolOpts = {
+              windowDimensions: [op.kernel_h, op.kernel_w],
+              strides: [op.stride_h, op.stride_w],
+              padding: [pt, pb, pl, pr],
+            };
+            const y = op.pooling_type === 0
+              ? builder.maxPool2d(inp.op, poolOpts)
+              : builder.averagePool2d(inp.op, poolOpts);
+            blobs[layer.tops[0]] = { op: y, c: inp.c, h: outH, w: outW };
+          }
+        } else if (op.op === 'p_re_lu') {
+          const inp = blobs[layer.bottoms[0]];
+          const slopeShape = op.num_slope > 1 ? [1, op.num_slope, 1, 1] : [1, 1, 1, 1];
+          const sConst = makeConst(slopeShape, sliceWeights(op.slope));
+          const isTfliteGpu = ctxKey.startsWith('gpu:')
+            && typeof context.opSupportLimits === 'function'
+            && context.opSupportLimits()?.preferredInputLayout === 'nhwc';
+          const y = typeof builder.prelu === 'function' && !isTfliteGpu
+            ? builder.prelu(inp.op, sConst)
+            : builder.add(
+                builder.relu(inp.op),
+                builder.mul(sConst, builder.min(inp.op, makeScalar(0.0))),
+              );
+          blobs[layer.tops[0]] = { op: y, c: inp.c, h: inp.h, w: inp.w };
+        } else if (op.op === 're_lu') {
+          const inp = blobs[layer.bottoms[0]];
+          const y = op.slope
+            ? applyWebNnActivation(builder, inp.op, 2, [op.slope], useFp16)
+            : builder.relu(inp.op);
+          blobs[layer.tops[0]] = { op: y, c: inp.c, h: inp.h, w: inp.w };
+        } else if (op.op === 'clip') {
+          const inp = blobs[layer.bottoms[0]];
+          const minValue = useFp16 ? clampFp16Bound(op.min) : op.min;
+          const maxValue = useFp16 ? clampFp16Bound(op.max) : op.max;
+          const y = builder.clamp(inp.op, { minValue, maxValue });
+          blobs[layer.tops[0]] = { op: y, c: inp.c, h: inp.h, w: inp.w };
+        } else if (op.op === 'swish') {
+          const inp = blobs[layer.bottoms[0]];
+          const y = builder.mul(inp.op, builder.sigmoid(inp.op));
+          blobs[layer.tops[0]] = { op: y, c: inp.c, h: inp.h, w: inp.w };
+        } else if (op.op === 'sigmoid') {
+          const inp = blobs[layer.bottoms[0]];
+          const y = builder.sigmoid(inp.op);
+          blobs[layer.tops[0]] = { op: y, c: inp.c, h: inp.h, w: inp.w };
+        } else if (op.op === 'binary_op') {
+          const a = blobs[layer.bottoms[0]];
+          const bTensor = op.with_scalar
+            ? { op: makeScalar(op.scalar), c: 1, h: 1, w: 1 }
+            : blobs[layer.bottoms[1]];
+
+          const evalBin = (lhs, rhs) => {
+            switch (op.op_type) {
+              case 0: return builder.add(lhs, rhs);
+              case 1: return builder.sub(lhs, rhs);
+              case 2: return builder.mul(lhs, rhs);
+              case 3: return builder.div(lhs, rhs);
+              case 4: return builder.max(lhs, rhs);
+              case 5: return builder.min(lhs, rhs);
+              case 6: return builder.pow(lhs, rhs);
+              case 7: return builder.sub(rhs, lhs);
+              case 8: return builder.div(rhs, lhs);
+              case 9: return builder.pow(rhs, lhs);
+              default: return builder.add(lhs, rhs);
+            }
+          };
+
+          const y = evalBin(a.op, bTensor.op);
+          blobs[layer.tops[0]] = {
+            op: y,
+            c: Math.max(a.c, bTensor.c),
+            h: Math.max(a.h, bTensor.h),
+            w: Math.max(a.w, bTensor.w),
+          };
+        } else if (op.op === 'concat') {
+          const inputs = layer.bottoms.map((bi) => blobs[bi]);
+          const webnnAxis = (op.axis || 0) + 1; // NCHW shifts ncnn CHW axis by +1
+          const y = builder.concat(inputs.map((t) => t.op), webnnAxis);
+          blobs[layer.tops[0]] = {
+            op: y,
+            c: webnnAxis === 1 ? inputs.reduce((s, t) => s + t.c, 0) : inputs[0].c,
+            h: webnnAxis === 2 ? inputs.reduce((s, t) => s + t.h, 0) : inputs[0].h,
+            w: webnnAxis === 3 ? inputs.reduce((s, t) => s + t.w, 0) : inputs[0].w,
+          };
+        } else if (op.op === 'slice') {
+          const inp = blobs[layer.bottoms[0]];
+          const nTops = layer.tops.length;
+          const sizes = resolveSliceChannels(inp.c, nTops, op);
+
+          if (typeof builder.split === 'function') {
+            const parts = builder.split(inp.op, sizes, { axis: 1 });
+            for (let i = 0; i < nTops; i += 1) {
+              blobs[layer.tops[i]] = { op: parts[i], c: sizes[i], h: inp.h, w: inp.w };
+            }
+          } else {
+            let chOff = 0;
+            for (let i = 0; i < nTops; i += 1) {
+              const part = builder.slice(inp.op, [0, chOff, 0, 0], [1, sizes[i], inp.h, inp.w]);
+              blobs[layer.tops[i]] = { op: part, c: sizes[i], h: inp.h, w: inp.w };
+              chOff += sizes[i];
+            }
+          }
+        } else if (op.op === 'group_norm') {
+          const inp = blobs[layer.bottoms[0]];
+          const G = Math.max(1, op.group);
+          const C = inp.c;
+          const groupSpan = Math.floor(C / G) * inp.h * inp.w;
+
+          // Keep mean/variance accumulation and small eps in float32 for numerical safety.
+          const gnIn = useFp16 ? builder.cast(inp.op, 'float32') : inp.op;
+          const flat = builder.reshape(gnIn, [1, G, groupSpan]);
+          const mean = builder.reduceMean(flat, { axes: [2], keepDimensions: true });
+          const centered = builder.sub(flat, mean);
+          const variance = builder.reduceMean(builder.mul(centered, centered), {
+            axes: [2],
+            keepDimensions: true,
+          });
+          const denom = builder.sqrt(
+            builder.add(variance, makeScalar(op.eps, [1, 1, 1], 'float32')),
+          );
+          let norm = builder.reshape(builder.div(centered, denom), [1, C, inp.h, inp.w]);
+          if (op.affine) {
+            const gamma = makeConst([1, C, 1, 1], sliceWeights(op.gamma), 'float32');
+            const beta = makeConst([1, C, 1, 1], sliceWeights(op.beta), 'float32');
+            norm = builder.add(builder.mul(norm, gamma), beta);
+          }
+          if (useFp16) {
+            norm = builder.cast(norm, 'float16');
+          }
+          blobs[layer.tops[0]] = { op: norm, c: C, h: inp.h, w: inp.w };
+        } else if (op.op === 'interp') {
+          const inp = blobs[layer.bottoms[0]];
+          const outW = op.output_width > 0
+            ? op.output_width
+            : Math.max(1, Math.floor(inp.w * op.width_scale));
+          const outH = op.output_height > 0
+            ? op.output_height
+            : Math.max(1, Math.floor(inp.h * op.height_scale));
+
+          let y;
+          if (outW === inp.w && outH === inp.h) {
+            y = inp.op;
+          } else if (
+            op.resize_type === 3
+            && !op.align_corner
+            && inp.w === outW * 2
+            && inp.h === outH * 2
+          ) {
+            // Exact Keys A=-0.75 bicubic 2x downsample via edge-pad + 4x4 depthwise conv2d!
+            const padded = edgePadNchw(builder, inp.op, [1, inp.c, inp.h, inp.w], 1, 1, 1, 1);
+            const kConst = makeConst(
+              [inp.c, 1, 4, 4],
+              buildKeysHalfScaleKernel(inp.c),
+            );
+            y = builder.conv2d(padded, kConst, {
+              strides: [2, 2],
+              padding: [0, 0, 0, 0],
+              groups: inp.c,
+              filterLayout: 'oihw',
+            });
+          } else {
+            const mode = op.resize_type === 1 ? 'nearest-neighbor' : 'linear';
+            y = builder.resample2d(inp.op, { mode, sizes: [outH, outW], axes: [2, 3] });
+          }
+          blobs[layer.tops[0]] = { op: y, c: inp.c, h: outH, w: outW };
+        } else if (op.op === 'pixel_shuffle') {
+          const inp = blobs[layer.bottoms[0]];
+          const r = op.upscale_factor;
+          if (r <= 1) {
+            blobs[layer.tops[0]] = inp;
+          } else {
+            const outC = Math.floor(inp.c / (r * r));
+            const outH = inp.h * r;
+            const outW = inp.w * r;
+            let x = inp.op;
+            if ((op.mode || 0) !== 0) {
+              // CRD `[1, r*r, outC, H*W]` -> DCR `[1, outC, r*r, H*W]`
+              x = builder.reshape(x, [1, r * r, outC, inp.h * inp.w]);
+              x = builder.transpose(x, { permutation: [0, 2, 1, 3] });
+            }
+            // Strictly 4D two-step depth-to-space (compatible with DirectML / CoreML / XNNPACK):
+            x = builder.reshape(x, [outC * r, r, inp.h, inp.w]);
+            x = builder.transpose(x, { permutation: [0, 2, 3, 1] });
+            x = builder.reshape(x, [outC, r, inp.h, outW]);
+            x = builder.transpose(x, { permutation: [0, 2, 1, 3] });
+            x = builder.reshape(x, [1, outC, outH, outW]);
+            blobs[layer.tops[0]] = { op: x, c: outC, h: outH, w: outW };
+          }
+        } else if (op.op === 'reorg') {
+          const inp = blobs[layer.bottoms[0]];
+          const s = op.stride;
+          const outH = Math.floor(inp.h / s);
+          const outW = Math.floor(inp.w / s);
+          const outC = inp.c * s * s;
+          // Strictly 4D two-step space-to-depth:
+          let x = builder.reshape(inp.op, [inp.c, outH, s, inp.w]);
+          x = builder.transpose(x, { permutation: [0, 2, 1, 3] });
+          x = builder.reshape(x, [inp.c * s, outH, outW, s]);
+          x = builder.transpose(x, { permutation: [0, 3, 1, 2] });
           if ((op.mode || 0) !== 0) {
-            // CRD `[1, r*r, outC, H*W]` -> DCR `[1, outC, r*r, H*W]`
-            x = builder.reshape(x, [1, r * r, outC, inp.h * inp.w]);
+            x = builder.reshape(x, [1, inp.c, s * s, outH * outW]);
             x = builder.transpose(x, { permutation: [0, 2, 1, 3] });
           }
-          // Strictly 4D two-step depth-to-space (compatible with DirectML / CoreML / XNNPACK):
-          x = builder.reshape(x, [outC * r, r, inp.h, inp.w]);
-          x = builder.transpose(x, { permutation: [0, 2, 3, 1] });
-          x = builder.reshape(x, [outC, r, inp.h, outW]);
-          x = builder.transpose(x, { permutation: [0, 2, 1, 3] });
           x = builder.reshape(x, [1, outC, outH, outW]);
           blobs[layer.tops[0]] = { op: x, c: outC, h: outH, w: outW };
-        }
-      } else if (op.op === 'reorg') {
-        const inp = blobs[layer.bottoms[0]];
-        const s = op.stride;
-        const outH = Math.floor(inp.h / s);
-        const outW = Math.floor(inp.w / s);
-        const outC = inp.c * s * s;
-        // Strictly 4D two-step space-to-depth:
-        let x = builder.reshape(inp.op, [inp.c, outH, s, inp.w]);
-        x = builder.transpose(x, { permutation: [0, 2, 1, 3] });
-        x = builder.reshape(x, [inp.c * s, outH, outW, s]);
-        x = builder.transpose(x, { permutation: [0, 3, 1, 2] });
-        if ((op.mode || 0) !== 0) {
-          x = builder.reshape(x, [1, inp.c, s * s, outH * outW]);
-          x = builder.transpose(x, { permutation: [0, 2, 1, 3] });
-        }
-        x = builder.reshape(x, [1, outC, outH, outW]);
-        blobs[layer.tops[0]] = { op: x, c: outC, h: outH, w: outW };
-      } else if (op.op === 'crop') {
-        const inp = blobs[layer.bottoms[0]];
-        const [cs, ce, hs, he, ws, we] = resolveCropBounds(inp.c, inp.h, inp.w, op);
-        const oc = ce - cs;
-        const oh = he - hs;
-        const ow = we - ws;
-        const y = builder.slice(inp.op, [0, cs, hs, ws], [1, oc, oh, ow]);
-        blobs[layer.tops[0]] = { op: y, c: oc, h: oh, w: ow };
-      } else if (op.op === 'eltwise') {
-        const inputs = layer.bottoms.map((bi) => blobs[bi]);
-        const coeffs = op.coeffs || [];
-        let acc = inputs[0].op;
-        if ((op.op_type ?? 1) === 1 && coeffs[0] !== undefined && coeffs[0] !== 1.0) {
-          acc = builder.mul(acc, scalarConst(builder, coeffs[0]));
-        }
-        for (let i = 1; i < inputs.length; i += 1) {
-          let rhs = inputs[i].op;
-          if ((op.op_type ?? 1) === 0) {
-            acc = builder.mul(acc, rhs);
-          } else if (op.op_type === 2) {
-            acc = builder.max(acc, rhs);
-          } else {
-            const c = coeffs[i] ?? 1.0;
-            if (c !== 1.0) {
-              rhs = builder.mul(rhs, scalarConst(builder, c));
-            }
-            acc = builder.add(acc, rhs);
+        } else if (op.op === 'crop') {
+          const inp = blobs[layer.bottoms[0]];
+          const [cs, ce, hs, he, ws, we] = resolveCropBounds(inp.c, inp.h, inp.w, op);
+          const oc = ce - cs;
+          const oh = he - hs;
+          const ow = we - ws;
+          const y = builder.slice(inp.op, [0, cs, hs, ws], [1, oc, oh, ow]);
+          blobs[layer.tops[0]] = { op: y, c: oc, h: oh, w: ow };
+        } else if (op.op === 'eltwise') {
+          const inputs = layer.bottoms.map((bi) => blobs[bi]);
+          const coeffs = op.coeffs || [];
+          let acc = inputs[0].op;
+          if ((op.op_type ?? 1) === 1 && coeffs[0] !== undefined && coeffs[0] !== 1.0) {
+            acc = builder.mul(acc, makeScalar(coeffs[0]));
           }
-        }
-        blobs[layer.tops[0]] = { op: acc, c: inputs[0].c, h: inputs[0].h, w: inputs[0].w };
-      } else if (op.op === 'padding') {
-        const inp = blobs[layer.bottoms[0]];
-        let y;
-        if (op.pad_type === 1) {
-          y = edgePadNchw(
-            builder,
-            inp.op,
-            [1, inp.c, inp.h, inp.w],
-            op.top,
-            op.bottom,
-            op.left,
-            op.right,
-          );
+          for (let i = 1; i < inputs.length; i += 1) {
+            let rhs = inputs[i].op;
+            if ((op.op_type ?? 1) === 0) {
+              acc = builder.mul(acc, rhs);
+            } else if (op.op_type === 2) {
+              acc = builder.max(acc, rhs);
+            } else {
+              const c = coeffs[i] ?? 1.0;
+              if (c !== 1.0) {
+                rhs = builder.mul(rhs, makeScalar(c));
+              }
+              acc = builder.add(acc, rhs);
+            }
+          }
+          blobs[layer.tops[0]] = { op: acc, c: inputs[0].c, h: inputs[0].h, w: inputs[0].w };
+        } else if (op.op === 'padding') {
+          const inp = blobs[layer.bottoms[0]];
+          let y;
+          if (op.pad_type === 1) {
+            y = edgePadNchw(
+              builder,
+              inp.op,
+              [1, inp.c, inp.h, inp.w],
+              op.top,
+              op.bottom,
+              op.left,
+              op.right,
+            );
+          } else {
+            const mode = op.pad_type === 2 ? 'reflection' : 'constant';
+            y = builder.pad(
+              inp.op,
+              [0, 0, op.top, op.left],
+              [0, 0, op.bottom, op.right],
+              { mode, value: op.value || 0 },
+            );
+          }
+          blobs[layer.tops[0]] = {
+            op: y,
+            c: inp.c,
+            h: inp.h + op.top + op.bottom,
+            w: inp.w + op.left + op.right,
+          };
         } else {
-          const mode = op.pad_type === 2 ? 'reflection' : 'constant';
-          y = builder.pad(
-            inp.op,
-            [0, 0, op.top, op.left],
-            [0, 0, op.bottom, op.right],
-            { mode, value: op.value || 0 },
-          );
+          throw new Error(t('runtime.webnnUnsupportedOp', { op: op.op }));
         }
-        blobs[layer.tops[0]] = {
-          op: y,
-          c: inp.c,
-          h: inp.h + op.top + op.bottom,
-          w: inp.w + op.left + op.right,
-        };
-      } else {
-        throw new Error(t('runtime.webnnUnsupportedOp', { op: op.op }));
       }
+
+      const finalOut = blobs[meta.output_blob];
+      if (!finalOut) {
+        throw new Error(t('runtime.webnnMissingOutput'));
+      }
+
+      // Graph output transposed back to HWC [1, rawOutH, rawOutW, outC]; on
+      // LiteRT this is its native NHWC output layout (identity fold on GPU).
+      let outOp = useHwcIo
+        ? builder.transpose(finalOut.op, { permutation: [0, 2, 3, 1] })
+        : finalOut.op;
+      if (useFp16) {
+        outOp = builder.cast(outOp, 'float32');
+      }
+      const graph = await builder.build({ output: outOp });
+      return { graph, useHwcIo, finalOut };
+    };
+
+    let built;
+    if (resolvedPrecision === 'fp16') {
+      try {
+        built = await buildGraph(true);
+      } catch {
+        this.fp16FallbackKeys.add(fallbackKey);
+        resolvedPrecision = 'fp32';
+        const fp32Cached = this.getCachedGraph(
+          parsedModel.name,
+          ctxKey,
+          feedW,
+          feedH,
+          channels,
+          'fp32',
+        );
+        if (fp32Cached) {
+          return fp32Cached;
+        }
+        built = await buildGraph(false);
+      }
+    } else {
+      built = await buildGraph(false);
     }
 
-    const finalOut = blobs[meta.output_blob];
-    if (!finalOut) {
-      throw new Error(t('runtime.webnnMissingOutput'));
-    }
-
-    // Graph output transposed back to HWC [1, rawOutH, rawOutW, outC]; on
-    // LiteRT this is its native NHWC output layout (identity fold on GPU).
-    const outOp = useHwcIo
-      ? builder.transpose(finalOut.op, { permutation: [0, 2, 3, 1] })
-      : finalOut.op;
-    const graph = await builder.build({ output: outOp });
+    const { graph, useHwcIo, finalOut } = built;
+    const cacheKey = `${parsedModel.name}:${ctxKey}:${resolvedPrecision}:${feedW}x${feedH}x${channels}`;
     // Logical NCHW dims drive tile crop math; physical dims shape the tensors.
     const inDims = [1, channels, feedH, feedW];
     const outDims = [1, finalOut.c, finalOut.h, finalOut.w];
     const inTensorDims = useHwcIo ? [1, feedH, feedW, channels] : inDims;
     const outTensorDims = useHwcIo ? [1, finalOut.h, finalOut.w, finalOut.c] : outDims;
+    const outElemCount = finalOut.c * finalOut.h * finalOut.w;
     if (typeof context.createTensor !== 'function' || typeof context.dispatch !== 'function') {
       throw new Error(t('runtime.webnnDispatchUnsupported'));
     }
@@ -785,7 +983,12 @@ export class WebNnBackend {
       readable,
     });
     const allocSlot = async () => {
-      const slot = { inTensor: null, outTensor: null };
+      const slot = {
+        inTensor: null,
+        outTensor: null,
+        outReadBuf: new Float32Array(outElemCount),
+        cropBuf: new Float32Array(outElemCount),
+      };
       try {
         slot.inTensor = await context.createTensor(makeOpts(inTensorDims, true, false));
         slot.outTensor = await context.createTensor(makeOpts(outTensorDims, false, true));
@@ -814,6 +1017,7 @@ export class WebNnBackend {
 
     const compiled = {
       graph,
+      precision: resolvedPrecision,
       useHwcIo,
       inDims,
       outDims,
@@ -825,8 +1029,9 @@ export class WebNnBackend {
       outTensor: slots[0].outTensor,
       inChwBuf: useHwcIo ? null : new Float32Array(channels * feedH * feedW),
       inHwcBuf: useHwcIo ? new Float32Array(channels * feedH * feedW) : null,
+      canonPadBuf: null,
       outHwcBuffers: [null, null],
-      bufToggle: 0,
+      useOneArgReadTensor: false,
       inFlightCount: 0,
     };
     this.graphCache.set(cacheKey, compiled);
@@ -834,28 +1039,36 @@ export class WebNnBackend {
     return compiled;
   }
 
-  async executeGraph(context, compiled, inputData, slotIndex = 0) {
+  executeGraph(context, compiled, inputData, slotIndex = 0) {
     // Modern W3C WebNN dispatch + persistent ping-pong MLTensor slots (Chromium 128+).
     // `inputData` must already match the graph's physical input layout: HWC
     // [1, feedH, feedW, C] when `useHwcIo`, else NCHW [1, C, feedH, feedW].
+    // `writeTensor` and `dispatch` execute synchronously before returning a Promise
+    // so borrowed WASM tile views and shared scratch buffers never alias across slots.
     const slots = compiled.slots;
-    if (slots && slots.length > 0) {
-      const slot = slots[((slotIndex % slots.length) + slots.length) % slots.length];
-      compiled.inFlightCount = (compiled.inFlightCount || 0) + 1;
-      try {
-        context.writeTensor(slot.inTensor, inputData);
-        context.dispatch(compiled.graph, { input: slot.inTensor }, { output: slot.outTensor });
-        const outBuffer = await context.readTensor(slot.outTensor);
-        return new Float32Array(outBuffer);
-      } finally {
-        compiled.inFlightCount = Math.max(0, (compiled.inFlightCount || 1) - 1);
-        if (compiled.inFlightCount === 0 && this.graphCache.size > this.maxGraphCacheEntries) {
-          this.evictGraphCacheIfNeeded();
-        }
-      }
+    if (!slots || slots.length === 0) {
+      return Promise.reject(new Error(t('runtime.webnnDispatchUnsupported')));
     }
-
-    throw new Error(t('runtime.webnnDispatchUnsupported'));
+    const slot = slots[((slotIndex % slots.length) + slots.length) % slots.length];
+    compiled.inFlightCount = (compiled.inFlightCount || 0) + 1;
+    let readPromise;
+    try {
+      context.writeTensor(slot.inTensor, inputData);
+      context.dispatch(compiled.graph, { input: slot.inTensor }, { output: slot.outTensor });
+      readPromise = readSlotTensor(context, compiled, slot);
+    } catch (err) {
+      compiled.inFlightCount = Math.max(0, (compiled.inFlightCount || 1) - 1);
+      if (compiled.inFlightCount === 0 && this.graphCache.size > this.maxGraphCacheEntries) {
+        this.evictGraphCacheIfNeeded();
+      }
+      return Promise.reject(err);
+    }
+    return readPromise.finally(() => {
+      compiled.inFlightCount = Math.max(0, (compiled.inFlightCount || 1) - 1);
+      if (compiled.inFlightCount === 0 && this.graphCache.size > this.maxGraphCacheEntries) {
+        this.evictGraphCacheIfNeeded();
+      }
+    });
   }
 
   computeFeedShape(meta, width, height) {
@@ -871,39 +1084,51 @@ export class WebNnBackend {
     return { outW, outH, prepad, feedW, feedH };
   }
 
-  async inferTileWebNn(
+  inferCompiledTile(
     context,
-    ctxKey,
-    parsedModel,
+    compiled,
     inputF32,
     width,
     height,
     channels,
+    feedInfo,
+    cropInfo = null,
     slotIndex = 0,
   ) {
-    const { outW, outH, prepad, feedW, feedH } = this.computeFeedShape(parsedModel.meta, width, height);
-    const compiled = await this.compileGraphForShape(
-      context,
-      ctxKey,
-      parsedModel,
-      feedW,
-      feedH,
-      channels,
-    );
+    const { outW, outH, prepad, feedW, feedH } = feedInfo;
+    const targetOutW = cropInfo ? cropInfo.outW : outW;
+    const targetOutH = cropInfo ? cropInfo.outH : outH;
+    const offX = cropInfo ? (cropInfo.offX || 0) : 0;
+    const offY = cropInfo ? (cropInfo.offY || 0) : 0;
+    const slots = compiled.slots;
+    const normalizedSlotIdx = slots && slots.length > 0
+      ? (((slotIndex % slots.length) + slots.length) % slots.length)
+      : 0;
+    const slot = slots && slots.length > 0 ? slots[normalizedSlotIdx] : null;
 
     if (compiled.useHwcIo) {
-      // HWC graph: full-size, zero-prepad tiles skip every JS re-layout loop —
-      // `inputF32` goes straight into writeTensor and the readTensor view is
-      // returned as-is when no output crop is needed (zero-copy fast path).
+      // HWC graph: pad (if needed), writeTensor, and dispatch run synchronously
+      // before yielding so borrowed WASM views and `inHwcBuf` are never aliased.
       let feedData = inputF32;
       if (prepad !== 0 || width !== feedW || height !== feedH) {
         feedData = padHwcReplicate(inputF32, width, height, channels, feedW, feedH, prepad, compiled.inHwcBuf);
       }
-      const rawHwc = await this.executeGraph(context, compiled, feedData, slotIndex);
-      return cropHwc(rawHwc, compiled.outDims[3], compiled.outDims[2], channels, outW, outH);
+      return this.executeGraph(context, compiled, feedData, normalizedSlotIdx).then((rawHwc) => (
+        cropHwc(
+          rawHwc,
+          compiled.outDims[3],
+          compiled.outDims[2],
+          channels,
+          targetOutW,
+          targetOutH,
+          offX,
+          offY,
+          slot?.cropBuf ?? null,
+        )
+      ));
     }
 
-    // NCHW fallback graph (no `builder.transpose`): original CPU re-layout path.
+    // NCHW fallback graph (no `builder.transpose`): synchronous CPU re-layout + dispatch.
     const inChw = hwcToPaddedChw(
       inputF32,
       width,
@@ -914,22 +1139,88 @@ export class WebNnBackend {
       prepad,
       compiled.inChwBuf,
     );
-    const outChw = await this.executeGraph(context, compiled, inChw, slotIndex);
-    const outTotal = outW * outH * channels;
-    const slot = compiled.bufToggle;
-    compiled.bufToggle ^= 1;
-    if (!compiled.outHwcBuffers[slot] || compiled.outHwcBuffers[slot].length !== outTotal) {
-      compiled.outHwcBuffers[slot] = new Float32Array(outTotal);
-    }
-    return chwToCroppedHwc(
-      outChw,
-      compiled.outDims[3],
-      compiled.outDims[2],
-      outW,
-      outH,
+    return this.executeGraph(context, compiled, inChw, normalizedSlotIdx).then((outChw) => {
+      const outTotal = outW * outH * channels;
+      const bufIdx = normalizedSlotIdx & 1;
+      if (!compiled.outHwcBuffers[bufIdx] || compiled.outHwcBuffers[bufIdx].length !== outTotal) {
+        compiled.outHwcBuffers[bufIdx] = new Float32Array(outTotal);
+      }
+      const hwcOut = chwToCroppedHwc(
+        outChw,
+        compiled.outDims[3],
+        compiled.outDims[2],
+        outW,
+        outH,
+        channels,
+        compiled.outHwcBuffers[bufIdx],
+      );
+      return cropHwc(
+        hwcOut,
+        outW,
+        outH,
+        channels,
+        targetOutW,
+        targetOutH,
+        offX,
+        offY,
+        slot?.cropBuf ?? null,
+      );
+    });
+  }
+
+  inferTileWebNn(
+    context,
+    ctxKey,
+    parsedModel,
+    inputF32,
+    width,
+    height,
+    channels,
+    slotIndex = 0,
+    preferFp16 = true,
+  ) {
+    const feedInfo = this.computeFeedShape(parsedModel.meta, width, height);
+    const precision = this.resolveGraphPrecision(context, ctxKey, parsedModel, preferFp16);
+    const cached = this.getCachedGraph(
+      parsedModel.name,
+      ctxKey,
+      feedInfo.feedW,
+      feedInfo.feedH,
       channels,
-      compiled.outHwcBuffers[slot],
+      precision,
     );
+    if (cached) {
+      return this.inferCompiledTile(
+        context,
+        cached,
+        inputF32,
+        width,
+        height,
+        channels,
+        feedInfo,
+        null,
+        slotIndex,
+      );
+    }
+    return this.compileGraphForShape(
+      context,
+      ctxKey,
+      parsedModel,
+      feedInfo.feedW,
+      feedInfo.feedH,
+      channels,
+      preferFp16,
+    ).then((compiled) => this.inferCompiledTile(
+      context,
+      compiled,
+      inputF32,
+      width,
+      height,
+      channels,
+      feedInfo,
+      null,
+      slotIndex,
+    ));
   }
 
   async runTiles({
@@ -938,6 +1229,7 @@ export class WebNnBackend {
     regions,
     extractTile,
     channels,
+    preferFp16 = true,
     deviceType = 'gpu',
     powerPreference = 'default',
     signal,
@@ -981,17 +1273,19 @@ export class WebNnBackend {
     const useCanonicalTile = deviceType !== 'cpu' && regions.length > 0;
 
     let canonCompiled = null;
+    let canonFeed = null;
     if (regions.length > 0) {
       const initW = useCanonicalTile ? canonW : regions[0].width;
       const initH = useCanonicalTile ? canonH : regions[0].height;
-      const initFeed = this.computeFeedShape(parsed.meta, initW, initH);
+      canonFeed = this.computeFeedShape(parsed.meta, initW, initH);
       canonCompiled = await this.compileGraphForShape(
         context,
         ctxKey,
         parsed,
-        initFeed.feedW,
-        initFeed.feedH,
+        canonFeed.feedW,
+        canonFeed.feedH,
         channels,
+        preferFp16,
       );
     }
 
@@ -1004,20 +1298,31 @@ export class WebNnBackend {
       && canonCompiled.slots.length >= 2
     );
 
-    let canonPadBuf = null;
+    const canReuseInHwcForCanonPad = Boolean(
+      canonCompiled
+      && canonCompiled.useHwcIo
+      && canonCompiled.inHwcBuf
+      && canonFeed
+      && canonFeed.prepad === 0
+      && canonFeed.feedW === canonW
+      && canonFeed.feedH === canonH,
+    );
     const padToCanon = (w, h, tileIn) => {
       if (w === canonW && h === canonH) {
         return tileIn;
       }
-      const total = canonW * canonH * channels;
-      if (!canonPadBuf || canonPadBuf.length !== total) {
-        canonPadBuf = new Float32Array(total);
+      if (canReuseInHwcForCanonPad) {
+        return padHwcReplicate(tileIn, w, h, channels, canonW, canonH, 0, canonCompiled.inHwcBuf);
       }
-      return padHwcReplicate(tileIn, w, h, channels, canonW, canonH, 0, canonPadBuf);
+      const total = canonW * canonH * channels;
+      if (!canonCompiled.canonPadBuf || canonCompiled.canonPadBuf.length !== total) {
+        canonCompiled.canonPadBuf = new Float32Array(total);
+      }
+      return padHwcReplicate(tileIn, w, h, channels, canonW, canonH, 0, canonCompiled.canonPadBuf);
     };
 
-    // Prep + submit one tile and resolve to the cropped (region.width * scale,
-    // region.height * scale) HWC tile output.
+    // Prep + submit one tile synchronously before yielding, and resolve to the
+    // cropped (region.width * scale, region.height * scale) HWC tile output.
     // On GPU/NPU edge/corner tiles, when the image covers at least (canonW, canonH),
     // shift the extraction window inward (`shiftX = region.x + region.width - canonW`)
     // instead of synthetic replicate padding: this feeds 100% real image pixels,
@@ -1037,21 +1342,24 @@ export class WebNnBackend {
           region.height,
           channels,
           0,
+          preferFp16,
         );
         return { idx, region, t0, promise };
       }
 
+      const slotIndex = idx & 1;
       if (region.width === canonW && region.height === canonH) {
         const tileIn = extractTile(region, channels);
-        const promise = this.inferTileWebNn(
+        const promise = this.inferCompiledTile(
           context,
-          ctxKey,
-          parsed,
+          canonCompiled,
           tileIn,
           canonW,
           canonH,
           channels,
-          idx & 1,
+          canonFeed,
+          null,
+          slotIndex,
         );
         return { idx, region, t0, promise };
       }
@@ -1071,40 +1379,42 @@ export class WebNnBackend {
         const offX = (region.x - shiftX) * scale;
         const offY = (region.y - shiftY) * scale;
         const tileIn = extractTile(shiftedRegion, channels);
-        const promise = this.inferTileWebNn(
+        const promise = this.inferCompiledTile(
           context,
-          ctxKey,
-          parsed,
+          canonCompiled,
           tileIn,
           canonW,
           canonH,
           channels,
-          idx & 1,
-        ).then((canonOut) => cropHwc(
-          canonOut,
-          canonW * scale,
-          canonH * scale,
-          channels,
-          region.width * scale,
-          region.height * scale,
-          offX,
-          offY,
-        ));
+          canonFeed,
+          {
+            outW: region.width * scale,
+            outH: region.height * scale,
+            offX,
+            offY,
+          },
+          slotIndex,
+        );
         return { idx, region, t0, promise };
       }
 
       const tileIn = padToCanon(region.width, region.height, extractTile(region, channels));
-      const promise = this.inferTileWebNn(context, ctxKey, parsed, tileIn, canonW, canonH, channels, idx & 1)
-        .then((canonOut) => cropHwc(
-          canonOut,
-          canonW * scale,
-          canonH * scale,
-          channels,
-          region.width * scale,
-          region.height * scale,
-          0,
-          0,
-        ));
+      const promise = this.inferCompiledTile(
+        context,
+        canonCompiled,
+        tileIn,
+        canonW,
+        canonH,
+        channels,
+        canonFeed,
+        {
+          outW: region.width * scale,
+          outH: region.height * scale,
+          offX: 0,
+          offY: 0,
+        },
+        slotIndex,
+      );
       return { idx, region, t0, promise };
     };
 
@@ -1156,6 +1466,7 @@ export class WebNnBackend {
     modelPayload,
     tileSize = 128,
     channels = 3,
+    preferFp16 = true,
     deviceType = 'gpu',
     powerPreference = 'default',
   }) {
@@ -1166,7 +1477,7 @@ export class WebNnBackend {
     // Warmup compiles the MLGraph + persistent MLTensors and boosts GPU out of idle P8 state.
     const wStart = performance.now();
     for (let w = 0; w < 6; w += 1) {
-      await this.inferTileWebNn(context, ctxKey, parsed, dummy, tileSize, tileSize, channels);
+      await this.inferTileWebNn(context, ctxKey, parsed, dummy, tileSize, tileSize, channels, 0, preferFp16);
       if (performance.now() - wStart >= 75) break;
     }
 
@@ -1174,7 +1485,7 @@ export class WebNnBackend {
     const runs = 3;
     for (let i = 0; i < runs; i += 1) {
       const t0 = performance.now();
-      await this.inferTileWebNn(context, ctxKey, parsed, dummy, tileSize, tileSize, channels);
+      await this.inferTileWebNn(context, ctxKey, parsed, dummy, tileSize, tileSize, channels, 0, preferFp16);
       totalMs += performance.now() - t0;
     }
     return {
@@ -1188,6 +1499,7 @@ export class WebNnBackend {
       destroyCompiledWebNn(compiled);
     }
     this.graphCache.clear();
+    this.fp16FallbackKeys.clear();
     for (const ctx of this.contexts.values()) {
       if (ctx && typeof ctx.destroy === 'function') {
         try { ctx.destroy(); } catch { /* ignore */ }

@@ -230,23 +230,57 @@ export function friendlyWebNnContextError(err, deviceType = 'gpu') {
   return raw ? t('runtime.webnnErrInitDetail', { detail: raw }) : t('runtime.webnnErrInit');
 }
 
+const hasF16 = (dt) => Boolean(dt && typeof dt[Symbol.iterator] === 'function' && Array.from(dt).includes('float16'));
+const makeDevMap = (v) => ({ gpu: v, npu: v, cpu: v });
+
+export function supportsWebNnFp16(context) {
+  if (!context || typeof context.opSupportLimits !== 'function') return false;
+  let lim;
+  try {
+    lim = context.opSupportLimits();
+  } catch {
+    return false;
+  }
+  if (!lim || typeof lim !== 'object') return false;
+  const check = (op, req, opt = []) => Boolean(
+    op
+    && req.every((k) => hasF16(op[k]?.dataTypes))
+    && opt.every((k) => !op[k]?.dataTypes || hasF16(op[k].dataTypes)),
+  );
+  const checkBin = (op) => Boolean(
+    op
+    && hasF16(op.a?.dataTypes ?? op.input?.dataTypes)
+    && (!op.b?.dataTypes || hasF16(op.b.dataTypes))
+    && (!op.output?.dataTypes || hasF16(op.output.dataTypes)),
+  );
+  return hasF16(lim.constant?.dataTypes)
+    && check(lim.cast, ['input', 'output'])
+    && check(lim.conv2d, ['input'], ['filter', 'bias', 'output'])
+    && checkBin(lim.add)
+    && checkBin(lim.mul)
+    && (!lim.transpose?.input?.dataTypes || hasF16(lim.transpose.input.dataTypes));
+}
+
 export async function probeWebNnDevice(deviceType = 'gpu', powerPreference = 'default') {
   const normalizedPower = normalizePowerPreference(powerPreference);
   if (typeof navigator === 'undefined' || !navigator.ml || typeof MLGraphBuilder === 'undefined') {
     return {
       available: false,
+      fp16: false,
       reason: t('runtime.webnnNotEnabled'),
     };
   }
   try {
     const ctx = await navigator.ml.createContext({ deviceType, powerPreference: normalizedPower });
+    const fp16 = supportsWebNnFp16(ctx);
     if (ctx && typeof ctx.destroy === 'function') {
       ctx.destroy();
     }
-    return { available: true };
+    return { available: true, fp16 };
   } catch (err) {
     return {
       available: false,
+      fp16: false,
       reason: friendlyWebNnContextError(err, deviceType),
     };
   }
@@ -270,7 +304,7 @@ export async function probeWebNn({
       label: 'WebNN',
       deviceName: t('common.disabled'),
       reason: t('runtime.webnnNotEnabled'),
-      features: { webnnDevices: { gpu: false, npu: false, cpu: false } },
+      features: { fp16: false, webnnDevices: makeDevMap(false), webnnDeviceFp16: makeDevMap(false) },
     };
   }
   if (!eager) {
@@ -282,23 +316,16 @@ export async function probeWebNn({
       experimental: true,
       label: 'WebNN',
       deviceName: 'WebNN',
-      features: {
-        webnnDevices: {
-          gpu: null,
-          npu: null,
-          cpu: null,
-        },
-      },
+      features: { fp16: false, webnnDevices: makeDevMap(null), webnnDeviceFp16: makeDevMap(null) },
     };
   }
 
   const samePower = !existing?.powerPreference || existing.powerPreference === normalizedPower;
-  const prevDevices = samePower ? (existing?.features?.webnnDevices || {}) : {};
-  const webnnDevices = {
-    gpu: typeof prevDevices.gpu === 'boolean' ? prevDevices.gpu : null,
-    npu: typeof prevDevices.npu === 'boolean' ? prevDevices.npu : null,
-    cpu: typeof prevDevices.cpu === 'boolean' ? prevDevices.cpu : null,
-  };
+  const copyBoolMap = (src) => Object.fromEntries(
+    WEBNN_DEVICES.map((d) => [d, typeof src?.[d] === 'boolean' ? src[d] : null]),
+  );
+  const webnnDevices = copyBoolMap(samePower ? existing?.features?.webnnDevices : null);
+  const webnnDeviceFp16 = copyBoolMap(samePower ? existing?.features?.webnnDeviceFp16 : null);
   const targetDevices = normalizeWebNnDevices(devices);
   const reasons = {};
 
@@ -312,6 +339,7 @@ export async function probeWebNn({
       }
       const res = await probeWebNnDevice(dev, normalizedPower);
       webnnDevices[dev] = res.available;
+      webnnDeviceFp16[dev] = res.available ? Boolean(res.fp16) : false;
       if (!res.available && res.reason) {
         reasons[dev] = res.reason;
       }
@@ -327,6 +355,7 @@ export async function probeWebNn({
         const dev = toProbe[i];
         const res = results[i];
         webnnDevices[dev] = res.available;
+        webnnDeviceFp16[dev] = res.available ? Boolean(res.fp16) : false;
         if (!res.available && res.reason) {
           reasons[dev] = res.reason;
         }
@@ -336,6 +365,7 @@ export async function probeWebNn({
 
   const allProbed = WEBNN_DEVICES.every((d) => typeof webnnDevices[d] === 'boolean');
   const anyAvailable = WEBNN_DEVICES.some((d) => webnnDevices[d] === true);
+  const anyFp16 = WEBNN_DEVICES.some((d) => webnnDevices[d] === true && webnnDeviceFp16[d] === true);
   const supportedList = WEBNN_DEVICES
     .filter((d) => webnnDevices[d] === true)
     .map((d) => WEBNN_DEVICE_LABELS[d]);
@@ -355,7 +385,9 @@ export async function probeWebNn({
       ? undefined
       : (allProbed ? (fallbackReason || t('runtime.webnnNoDevicesReason')) : fallbackReason),
     features: {
+      fp16: anyFp16,
       webnnDevices,
+      webnnDeviceFp16,
     },
   };
 }

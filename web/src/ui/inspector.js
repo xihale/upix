@@ -46,6 +46,28 @@ export function getCopyShortcutText(nav) {
   return isMac ? '⌘C' : 'Ctrl+C';
 }
 
+export function shouldShowPreferFp16(caps, settings = {}) {
+  const backend = settings?.backend;
+  const webgpuFp16 = Boolean(caps?.webgpu?.features?.fp16);
+  const webnnFp16 = Boolean(caps?.webnn?.features?.fp16);
+  if (backend === 'webgpu') {
+    return webgpuFp16;
+  }
+  if (backend === 'webnn') {
+    const dev = settings?.webnnDevice;
+    const perDev = caps?.webnn?.features?.webnnDeviceFp16;
+    if (dev && perDev && typeof perDev[dev] === 'boolean') {
+      return perDev[dev];
+    }
+    return webnnFp16;
+  }
+  if (backend === 'auto') {
+    if (caps?.webgpu?.available) return webgpuFp16;
+    if (caps?.webnn?.available) return webnnFp16;
+  }
+  return false;
+}
+
 export function mountInspector({ host, store, actions }) {
   host.classList.add('inspector');
   let picker = null;
@@ -661,10 +683,7 @@ export function mountInspector({ host, store, actions }) {
     // max; snap it back to auto instead of showing an unselectable value.
     if (showThreads && settings.wasmThreads !== 'auto'
       && Number(settings.wasmThreads) > maxThreads) set({ wasmThreads: 'auto' });
-    const hasFp16 = !!caps?.webgpu?.features?.fp16;
-    const showFp16 = hasFp16
-      && (settings.backend === 'webgpu'
-        || (settings.backend === 'auto' && Boolean(caps?.webgpu?.available)));
+    const showFp16 = shouldShowPreferFp16(caps, settings);
     fp16.el.hidden = !showFp16;
 
     const tileText = settings.tileSize === 'auto'
@@ -672,8 +691,11 @@ export function mountInspector({ host, store, actions }) {
       : t('inspector.summaryTilePx', { size: settings.tileSize });
     const overlapText = t('inspector.summaryOverlapPx', { overlap: settings.tileOverlap });
     const summaryParts = [tileText, overlapText];
-    if (settings.backend === 'wasm'
-      || (settings.backend === 'auto' && !caps?.webgpu?.available && Boolean(caps?.wasm?.available))) {
+    const autoFallsBackToWasm = settings.backend === 'auto'
+      && !caps?.webgpu?.available
+      && !caps?.webnn?.available
+      && Boolean(caps?.wasm?.available);
+    if (settings.backend === 'wasm' || autoFallsBackToWasm) {
       const n = settings.wasmThreads === 'auto' ? (autoThreads ?? maxThreads) : settings.wasmThreads;
       summaryParts.push(t('inspector.threadsCount', { threads: Number(n) }));
     } else if (showFp16) {
