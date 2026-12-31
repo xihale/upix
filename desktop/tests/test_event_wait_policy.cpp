@@ -598,6 +598,113 @@ int main() {
         CHECK(redrawFrames == 0);
     }
 
+    // 18. Allowlist event redraw classifier: structural/drop events schedule
+    //     LayoutSettle (2 frames) regardless of focus or hover state.
+    {
+        const EventRedrawCategory structuralEvents[] = {
+            EventRedrawCategory::WindowShown,
+            EventRedrawCategory::WindowExposed,
+            EventRedrawCategory::WindowResized,
+            EventRedrawCategory::WindowPixelSizeChanged,
+            EventRedrawCategory::WindowMaximized,
+            EventRedrawCategory::WindowRestored,
+            EventRedrawCategory::WindowDisplayChanged,
+            EventRedrawCategory::WindowDisplayScaleChanged,
+            EventRedrawCategory::WindowEnterFullscreen,
+            EventRedrawCategory::WindowLeaveFullscreen,
+            EventRedrawCategory::DropFile,
+            EventRedrawCategory::DropComplete,
+        };
+        for (const EventRedrawCategory cat : structuralEvents) {
+            CHECK(classifyEventRedrawBudget({.category = cat, .windowFocused = false, .pointerHovered = false}) ==
+                  RedrawBudget::LayoutSettle);
+            CHECK(classifyEventRedrawBudget({.category = cat, .windowFocused = true, .pointerHovered = true}) ==
+                  RedrawBudget::LayoutSettle);
+        }
+    }
+
+    // 19. Allowlist event redraw classifier: interactive input and focus
+    //     transitions schedule SingleFrame (1 frame), not LayoutSettle.
+    {
+        const EventRedrawCategory interactiveEvents[] = {
+            EventRedrawCategory::KeyDown,          EventRedrawCategory::KeyUp,
+            EventRedrawCategory::TextInput,        EventRedrawCategory::TextEditing,
+            EventRedrawCategory::MouseButtonDown,  EventRedrawCategory::MouseButtonUp,
+            EventRedrawCategory::MouseWheel,       EventRedrawCategory::WindowFocusGained,
+            EventRedrawCategory::WindowFocusLost,  EventRedrawCategory::WindowMouseEnter,
+            EventRedrawCategory::WindowMouseLeave,
+        };
+        for (const EventRedrawCategory cat : interactiveEvents) {
+            CHECK(classifyEventRedrawBudget({.category = cat, .windowFocused = false, .pointerHovered = false}) ==
+                  RedrawBudget::SingleFrame);
+            CHECK(classifyEventRedrawBudget({.category = cat, .windowFocused = true, .pointerHovered = true}) ==
+                  RedrawBudget::SingleFrame);
+        }
+    }
+
+    // 20. Pointer motion is gated on window focus or active pointer hover inside
+    //     the main window.
+    {
+        // Unfocused and not hovered -> zero frames (None).
+        CHECK(classifyEventRedrawBudget({
+                  .category = EventRedrawCategory::MouseMotion,
+                  .windowFocused = false,
+                  .pointerHovered = false,
+              }) == RedrawBudget::None);
+
+        // Focused (even when cursor leaves window, e.g. drag capture) -> SingleFrame.
+        CHECK(classifyEventRedrawBudget({
+                  .category = EventRedrawCategory::MouseMotion,
+                  .windowFocused = true,
+                  .pointerHovered = false,
+              }) == RedrawBudget::SingleFrame);
+
+        // Unfocused but actively hovered inside main window -> SingleFrame.
+        CHECK(classifyEventRedrawBudget({
+                  .category = EventRedrawCategory::MouseMotion,
+                  .windowFocused = false,
+                  .pointerHovered = true,
+              }) == RedrawBudget::SingleFrame);
+
+        // Focused and hovered -> SingleFrame.
+        CHECK(classifyEventRedrawBudget({
+                  .category = EventRedrawCategory::MouseMotion,
+                  .windowFocused = true,
+                  .pointerHovered = true,
+              }) == RedrawBudget::SingleFrame);
+    }
+
+    // 21. Unlisted and background events default to RedrawBudget::None and keep
+    //     the idle loop sleeping in WaitTimeout with zero Vulkan frames.
+    {
+        CHECK(classifyEventRedrawBudget({}) == RedrawBudget::None);
+        for (bool focused : {false, true}) {
+            for (bool hovered : {false, true}) {
+                CHECK(classifyEventRedrawBudget({
+                          .category = EventRedrawCategory::Other,
+                          .windowFocused = focused,
+                          .pointerHovered = hovered,
+                      }) == RedrawBudget::None);
+            }
+        }
+
+        int redrawFrames = 0;
+        requestRedraw(redrawFrames, classifyEventRedrawBudget({
+                                        .category = EventRedrawCategory::Other,
+                                        .windowFocused = false,
+                                        .pointerHovered = false,
+                                    }));
+        requestRedraw(redrawFrames, classifyEventRedrawBudget({
+                                        .category = EventRedrawCategory::MouseMotion,
+                                        .windowFocused = false,
+                                        .pointerHovered = false,
+                                    }));
+        CHECK(redrawFrames == 0);
+        const auto waitDecision = decideEventWait({.redrawFrames = redrawFrames});
+        CHECK(waitDecision.mode == EventWaitMode::WaitTimeout);
+        CHECK(waitDecision.timeoutMs == kIdleWaitTimeoutMs);
+    }
+
     std::printf("test_event_wait_policy: PASS\n");
     return 0;
 }
