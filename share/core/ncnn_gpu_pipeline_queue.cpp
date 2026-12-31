@@ -341,6 +341,17 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
             }
         } staging_error_guard{vk_ctx.alloc_guard, slot_vk_ctx[0].alloc_guard, slot_vk_ctx[1].alloc_guard,
                               u8_queue_runtime_};
+        // `states` is declared before `vk_ctx`; release `in_gpu_full` before
+        // `~VkAllocGuard()` clears/reclaims `vk_ctx.staging` on normal or error
+        // exit (on watchdog stall, `leak_queue_resources` has already moved it).
+        struct StateInputReleaseGuard {
+            std::vector<QueueTaskState>& states;
+            ~StateInputReleaseGuard() {
+                for (auto& st : states) {
+                    st.in_gpu_full = ncnn::VkMat();
+                }
+            }
+        } state_input_release_guard{states};
         ncnn::VkAllocator* blob_vkallocator = vk_ctx.blob;
         ncnn::VkAllocator* staging_vkallocator = vk_ctx.staging;
         ncnn::Option& opt = vk_ctx.opt;
@@ -526,9 +537,9 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 if (in_total > static_cast<size_t>(std::numeric_limits<int>::max())) {
                     return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
                 }
-                if (!detail::stage_u8_input(init_cmd, staging_vkallocator,
-                                            state.task->input_data, in_total,
-                                            opt, state.in_gpu_full, u8_upload_staging)) {
+                if (!detail::stage_u8_input_for_device(&init_cmd, staging_vkallocator, state.task->input_data, in_total,
+                                                       opt, state.in_gpu_full, &u8_upload_staging,
+                                                       use_direct_staging)) {
                     return std::unexpected(EngineError{212, "Vulkan u8 input upload failed (staging)"});
                 }
             }

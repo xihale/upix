@@ -497,6 +497,8 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         return {};
     };
 
+    const bool use_direct_staging = detail::should_use_direct_staging_shaders(vkdev_->info);
+
     if (use_gpu_crop) {
         // Coalesce initial band-slot clears and whole-image float input upload
         // into an async init_cmd that overlaps with Chunk 0 CPU recording and
@@ -512,8 +514,9 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                                                 slot.weight, band_weight_elems);
                 slot.needs_clear = false;
             }
-            if (!detail::stage_raw_input(init_cmd, staging_vkallocator, input_data, in_total_full * sizeof(float), 4u,
-                                         opt, in_gpu_full, float_upload_staging)) {
+            if (!detail::stage_raw_input_for_device(&init_cmd, staging_vkallocator, input_data,
+                                                    in_total_full * sizeof(float), 4u, opt, in_gpu_full,
+                                                    &float_upload_staging, use_direct_staging)) {
                 return std::unexpected(EngineError{210, "Vulkan input upload failed (staging)"});
             }
             init_future = runtime->watchdog_submitter.submit_async(init_cmd);
@@ -795,7 +798,6 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
             return fail_with_drain(flushed.error());
         }
     } else {
-        const bool use_direct_staging = detail::should_use_direct_staging_shaders(vkdev_->info);
         auto batch_res = detail::run_prefetched_tile_batches<float>(
             input_data, input_width, input_height, channels, regions, config, scale_factor_, model_prepadding_,
             cancel_flag, [&](const detail::BatchWork<float>& current_batch) -> std::expected<void, EngineError> {

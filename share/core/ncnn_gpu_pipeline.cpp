@@ -652,6 +652,30 @@ bool stage_u8_input(ncnn::VkCompute& cmd,
     return stage_raw_input(cmd, staging_vkallocator, bytes, total, 1u, opt, dst, keepalive);
 }
 
+bool stage_raw_input_for_device(ncnn::VkCompute* cmd, ncnn::VkAllocator* staging_vkallocator, const void* bytes,
+                                size_t total_bytes, size_t elemsize, ncnn::Option& opt, ncnn::VkMat& dst,
+                                std::vector<ncnn::VkMat>* keepalive, bool use_direct_staging) {
+    if (use_direct_staging) {
+        return stage_raw_input_direct(staging_vkallocator, bytes, total_bytes, elemsize, dst);
+    }
+    if (cmd == nullptr || keepalive == nullptr) {
+        return false;
+    }
+    return stage_raw_input(*cmd, staging_vkallocator, bytes, total_bytes, elemsize, opt, dst, *keepalive);
+}
+
+bool stage_u8_input_for_device(ncnn::VkCompute* cmd, ncnn::VkAllocator* staging_vkallocator, const uint8_t* bytes,
+                               size_t total, ncnn::Option& opt, ncnn::VkMat& dst, std::vector<ncnn::VkMat>* keepalive,
+                               bool use_direct_staging) {
+    if (use_direct_staging) {
+        return stage_u8_input_direct(staging_vkallocator, bytes, total, dst);
+    }
+    if (cmd == nullptr || keepalive == nullptr) {
+        return false;
+    }
+    return stage_u8_input(*cmd, staging_vkallocator, bytes, total, opt, dst, *keepalive);
+}
+
 // Download plumbing for word-backed u8 outputs (retained for unit tests).
 // record_clone only reuses a wrapped CPU Mat when dims match bit-exactly, so
 // stage through a scratch and copy the logical bytes out — the copy MUST happen
@@ -1123,11 +1147,9 @@ auto NCNNEngineImpl::record_whole_image_vulkan_layout(
 
     ncnn::VkCompute& cmd = *slot.cmd;
     ncnn::VkMat in_hwc;
-    const bool staged_in = use_direct_staging ? detail::stage_raw_input_direct(slot.staging_allocator, stage_input,
-                                                                               stage_total * sizeof(float), 4u, in_hwc)
-                                              : detail::stage_raw_input(cmd, slot.staging_allocator, stage_input,
-                                                                        stage_total * sizeof(float), 4u, opt, in_hwc,
-                                                                        slot.staging_keepalive);
+    const bool staged_in =
+        detail::stage_raw_input_for_device(&cmd, slot.staging_allocator, stage_input, stage_total * sizeof(float), 4u,
+                                           opt, in_hwc, &slot.staging_keepalive, use_direct_staging);
     if (!staged_in) {
         return std::unexpected(EngineError{config.input_stage_error_code, config.input_stage_error_message});
     }

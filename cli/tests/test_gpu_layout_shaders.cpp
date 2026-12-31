@@ -697,6 +697,106 @@ void test_normalize_and_quantize(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* b
     }
 }
 
+void test_stage_input_for_device(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* blob, ncnn::VkAllocator* staging,
+                                 const ncnn::Option& opt, const ncnn::Pipeline* hwc_to_chw,
+                                 const ncnn::Pipeline* hwc_u8_to_chw) {
+    // Non-multiple-of-4 sizes exercise trailing 4-byte word padding on u8.
+    const std::pair<int, int> sizes[] = {{1, 1}, {3, 1}, {5, 3}};
+    for (int ch : {1, 3, 4}) {
+        for (auto [w, h] : sizes) {
+            const size_t plane = static_cast<size_t>(w) * static_cast<size_t>(h);
+            const size_t total = plane * static_cast<size_t>(ch);
+            std::vector<float> src_f(total);
+            std::vector<uint8_t> src_u8(total);
+            for (size_t i = 0; i < total; ++i) {
+                src_u8[i] = static_cast<uint8_t>((i * 53u + 11u) & 0xFFu);
+                src_f[i] = static_cast<float>(src_u8[i]) / 255.0f;
+            }
+
+            ncnn::Option local_opt = opt;
+
+            // Direct staging accepts nullptr cmd and nullptr keepalive, leaves a
+            // provided keepalive vector empty, and sets HOST_WRITE/HOST_BIT.
+            {
+                ncnn::VkMat direct_f;
+                std::vector<ncnn::VkMat> empty_keep;
+                CHECK(detail::stage_raw_input_for_device(nullptr, staging, src_f.data(), total * sizeof(float), 4u,
+                                                         local_opt, direct_f, &empty_keep,
+                                                         /*use_direct_staging=*/true));
+                CHECK(!direct_f.empty() && direct_f.data != nullptr);
+                CHECK(empty_keep.empty());
+                CHECK(direct_f.data->access_flags == VK_ACCESS_HOST_WRITE_BIT);
+                CHECK(direct_f.data->stage_flags == VK_PIPELINE_STAGE_HOST_BIT);
+
+                ncnn::VkMat direct_u8;
+                CHECK(detail::stage_u8_input_for_device(nullptr, staging, src_u8.data(), total, local_opt, direct_u8,
+                                                        nullptr, /*use_direct_staging=*/true));
+                CHECK(!direct_u8.empty() && direct_u8.data != nullptr);
+                const size_t padded_bytes = (total + 3u) & ~size_t(3u);
+                CHECK(static_cast<size_t>(direct_u8.w) == padded_bytes);
+                CHECK(direct_u8.data->access_flags == VK_ACCESS_HOST_WRITE_BIT);
+                CHECK(direct_u8.data->stage_flags == VK_PIPELINE_STAGE_HOST_BIT);
+
+                // Cloned staging rejects nullptr cmd or nullptr keepalive.
+                ncnn::VkMat rejected;
+                ncnn::VkCompute dummy_cmd(vkdev);
+                CHECK(!detail::stage_raw_input_for_device(nullptr, staging, src_f.data(), total * sizeof(float), 4u,
+                                                          local_opt, rejected, &empty_keep,
+                                                          /*use_direct_staging=*/false));
+                CHECK(!detail::stage_raw_input_for_device(&dummy_cmd, staging, src_f.data(), total * sizeof(float), 4u,
+                                                          local_opt, rejected, nullptr, /*use_direct_staging=*/false));
+                CHECK(!detail::stage_u8_input_for_device(nullptr, staging, src_u8.data(), total, local_opt, rejected,
+                                                         &empty_keep, /*use_direct_staging=*/false));
+                CHECK(!detail::stage_u8_input_for_device(&dummy_cmd, staging, src_u8.data(), total, local_opt, rejected,
+                                                         nullptr, /*use_direct_staging=*/false));
+
+                // Compare direct vs cloned staging outputs through both layout shaders.
+                ncnn::VkCompute cmd(vkdev);
+                std::vector<ncnn::VkMat> cloned_keep;
+                ncnn::VkMat cloned_f;
+                CHECK(detail::stage_raw_input_for_device(&cmd, staging, src_f.data(), total * sizeof(float), 4u,
+                                                         local_opt, cloned_f, &cloned_keep,
+                                                         /*use_direct_staging=*/false));
+                CHECK(cloned_keep.size() == 1u);
+
+                ncnn::VkMat cloned_u8;
+                CHECK(detail::stage_u8_input_for_device(&cmd, staging, src_u8.data(), total, local_opt, cloned_u8,
+                                                        &cloned_keep, /*use_direct_staging=*/false));
+                CHECK(cloned_keep.size() == 2u);
+
+                ncnn::VkMat chw_f_direct, chw_f_cloned, chw_u8_direct, chw_u8_cloned;
+                chw_f_direct.create(w, h, ch, 2u, 1, blob);
+                chw_f_cloned.create(w, h, ch, 2u, 1, blob);
+                chw_u8_direct.create(w, h, ch, 2u, 1, blob);
+                chw_u8_cloned.create(w, h, ch, 2u, 1, blob);
+                detail::record_hwc_to_chw(cmd, hwc_to_chw, direct_f, chw_f_direct, w, h, ch);
+                detail::record_hwc_to_chw(cmd, hwc_to_chw, cloned_f, chw_f_cloned, w, h, ch);
+                detail::record_hwc_u8_to_chw(cmd, hwc_u8_to_chw, direct_u8, chw_u8_direct, w, h, ch);
+                detail::record_hwc_u8_to_chw(cmd, hwc_u8_to_chw, cloned_u8, chw_u8_cloned, w, h, ch);
+
+                ncnn::Mat dl_f_direct, dl_f_cloned, dl_u8_direct, dl_u8_cloned;
+                cmd.record_clone(chw_f_direct, dl_f_direct, local_opt);
+                cmd.record_clone(chw_f_cloned, dl_f_cloned, local_opt);
+                cmd.record_clone(chw_u8_direct, dl_u8_direct, local_opt);
+                cmd.record_clone(chw_u8_cloned, dl_u8_cloned, local_opt);
+                CHECK(cmd.submit_and_wait() == 0);
+
+                const auto* pf_d = static_cast<const uint16_t*>(dl_f_direct.data);
+                const auto* pf_c = static_cast<const uint16_t*>(dl_f_cloned.data);
+                const auto* pu_d = static_cast<const uint16_t*>(dl_u8_direct.data);
+                const auto* pu_c = static_cast<const uint16_t*>(dl_u8_cloned.data);
+                for (int c = 0; c < ch; ++c) {
+                    for (size_t px = 0; px < plane; ++px) {
+                        const size_t idx = static_cast<size_t>(c) * chw_f_direct.cstep + px;
+                        CHECK(pf_d[idx] == pf_c[idx]);
+                        CHECK(pu_d[idx] == pu_c[idx]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 #endif
 
@@ -754,6 +854,8 @@ int main() {
     CHECK(blend_pipe != nullptr);
     CHECK(norm_pipe != nullptr);
     CHECK(norm_quant_pipe != nullptr);
+
+    test_stage_input_for_device(vkdev, blob, staging, opt, hwc_to_chw.get(), hwc_u8_to_chw.get());
 
     const std::pair<int, int> dims[] = {
         {1, 1}, {2, 1}, {3, 1}, {4, 1}, {5, 1},

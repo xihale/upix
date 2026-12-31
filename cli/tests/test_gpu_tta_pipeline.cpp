@@ -699,6 +699,76 @@ void test_vulkan_tta_parity() {
         CHECK(crop_multi_diff <= 1);
     }
 
+    // 6. Direct-staging vs cloned-staging pixel parity across all three
+    //    whole-image GPU crop pipelines (u8 queue, legacy u8 tile, float tile)
+    //    for both standard and TTA modes on non-multiple-of-4 dimensions.
+    {
+        auto set_direct_env = [](const char* val) {
+#if defined(_WIN32)
+            _putenv_s("UPIX_GPU_DIRECT_STAGING", val ? val : "");
+#else
+            if (val != nullptr) {
+                setenv("UPIX_GPU_DIRECT_STAGING", val, 1);
+            } else {
+                unsetenv("UPIX_GPU_DIRECT_STAGING");
+            }
+#endif
+        };
+        const char* orig_env = std::getenv("UPIX_GPU_DIRECT_STAGING");
+        const std::string saved_env = orig_env ? std::string(orig_env) : std::string();
+        const bool had_env = (orig_env != nullptr);
+        struct RestoreEnv {
+            std::function<void()> fn;
+            ~RestoreEnv() { fn(); }
+        } restore{[&]() { set_direct_env(had_env ? saved_env.c_str() : nullptr); }};
+
+        constexpr int kPW = 29;
+        constexpr int kPH = 23;
+        constexpr int kOutPW = kPW * 2;
+        constexpr int kOutPH = kPH * 2;
+        const auto in_u8 = make_test_image_u8(kPW, kPH, 3);
+        std::vector<float> in_f(in_u8.size());
+        for (size_t i = 0; i < in_u8.size(); ++i) {
+            in_f[i] = static_cast<float>(in_u8[i]) / 255.0f;
+        }
+        const size_t out_n = static_cast<size_t>(kOutPW) * static_cast<size_t>(kOutPH) * 3u;
+        TileProcessor proc;
+
+        for (bool tta : {false, true}) {
+            TileConfig cfg{16, 4, 1};
+            cfg.tta_mode = tta;
+            const auto regions = proc.compute_tile_layout(kPW, kPH, cfg);
+
+            std::vector<uint8_t> q_direct(out_n, 0xAA), q_cloned(out_n, 0xBB);
+            std::vector<uint8_t> l_direct(out_n, 0xCC), l_cloned(out_n, 0xDD);
+            std::vector<float> f_direct(out_n, -1.0f), f_cloned(out_n, -2.0f);
+
+            set_direct_env("1");
+            CHECK(proc.process_image_u8(in_u8.data(), q_direct.data(), kPW, kPH, 3, *gpu_engine, cfg, {}, cancel, true)
+                      .has_value());
+            CHECK(gpu_engine->process_tiles_gpu_u8(in_u8.data(), l_direct.data(), kPW, kPH, 3, regions, cfg, {}, cancel)
+                      .has_value());
+            CHECK(gpu_engine->process_tiles_gpu(in_f.data(), f_direct.data(), kPW, kPH, 3, regions, cfg, {}, cancel)
+                      .has_value());
+
+            set_direct_env("0");
+            CHECK(proc.process_image_u8(in_u8.data(), q_cloned.data(), kPW, kPH, 3, *gpu_engine, cfg, {}, cancel, true)
+                      .has_value());
+            CHECK(gpu_engine->process_tiles_gpu_u8(in_u8.data(), l_cloned.data(), kPW, kPH, 3, regions, cfg, {}, cancel)
+                      .has_value());
+            CHECK(gpu_engine->process_tiles_gpu(in_f.data(), f_cloned.data(), kPW, kPH, 3, regions, cfg, {}, cancel)
+                      .has_value());
+
+            CHECK(q_direct == q_cloned);
+            CHECK(l_direct == l_cloned);
+            for (size_t i = 0; i < out_n; ++i) {
+                CHECK(std::fabs(f_direct[i] - f_cloned[i]) <= 1e-6f);
+            }
+            std::println("  direct vs cloned staging parity (tta={}): exact match across u8_queue/u8_legacy/float",
+                         tta ? 1 : 0);
+        }
+    }
+
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
     std::println("test_gpu_tta_pipeline [vulkan parity]: OK");
