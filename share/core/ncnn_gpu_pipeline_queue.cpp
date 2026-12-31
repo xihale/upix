@@ -109,9 +109,6 @@ struct U8QueueRuntimeState {
     std::array<std::unique_ptr<ncnn::VkCompute>, 2> chunk_cmds;
     WatchdogSubmitter watchdog_submitter;
     PooledHostPublisher<PublishJob, publish_band_copies> host_publisher;
-
-    explicit U8QueueRuntimeState(const ncnn::VulkanDevice* vkdev)
-        : watchdog_submitter(1, acquire_vulkan_device_submit_mutex(vkdev)) {}
 };
 
 void U8QueueRuntimeStateDeleter::operator()(U8QueueRuntimeState* ptr) const noexcept {
@@ -349,7 +346,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
         ncnn::Option& opt = vk_ctx.opt;
 
         if (!u8_queue_runtime_) {
-            u8_queue_runtime_.reset(new detail::U8QueueRuntimeState(vkdev_));
+            u8_queue_runtime_.reset(new detail::U8QueueRuntimeState());
         }
         detail::U8QueueRuntimeState* runtime = u8_queue_runtime_.get();
 

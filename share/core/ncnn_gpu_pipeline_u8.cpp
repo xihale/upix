@@ -127,8 +127,6 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
             return std::unexpected(*oom);
         }
 
-        const auto device_submit_mutex = detail::acquire_vulkan_device_submit_mutex(vkdev_);
-
         {
             ncnn::VkCompute cmd(vkdev_);
             detail::record_clear_acc_weight(
@@ -136,7 +134,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
                 out_gpu_hwc, static_cast<int>(out_total),
                 out_gpu_weight, static_cast<int>(out_total_pixels));
 
-            int submit_ret = detail::submit_and_wait_locked(cmd, device_submit_mutex);
+            int submit_ret = cmd.submit_and_wait();
             if (submit_ret != 0) {
                 return std::unexpected(EngineError{204, std::format("Vulkan clear failed (error {})", submit_ret),
                                                    /*transient_gpu=*/true});
@@ -164,7 +162,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
                                 opt, in_gpu_full, u8_upload_staging)) {
                 return std::unexpected(EngineError{212, "Vulkan u8 input upload failed (staging)"});
             }
-            int submit_ret = detail::submit_and_wait_locked(cmd, device_submit_mutex);
+            int submit_ret = cmd.submit_and_wait();
             if (submit_ret != 0) {
                 return std::unexpected(EngineError{212, std::format("Vulkan u8 input upload failed (error {})", submit_ret),
                                                    /*transient_gpu=*/true});
@@ -300,12 +298,10 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
             struct SubmitThreadState {
                 std::mutex mutex;
                 std::condition_variable_any cv;
-                std::shared_ptr<std::mutex> submit_mutex;
                 std::deque<SubmitJob> jobs;
                 std::jthread thread;
             };
             auto submit_state = std::make_unique<SubmitThreadState>();
-            submit_state->submit_mutex = device_submit_mutex;
             submit_state->thread = std::jthread([&st = *submit_state](std::stop_token stop_tok) {
                 // TEST-ONLY (UPIX_TEST_INJECT_SUBMIT_STALL=1, default off):
                 // never complete the FIRST submit, simulating a hung fence —
@@ -334,7 +330,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
                             std::this_thread::sleep_for(std::chrono::seconds(1));
                         }
                     }
-                    job.result.set_value(detail::submit_and_wait_locked(*job.cmd, st.submit_mutex));
+                    job.result.set_value(job.cmd->submit_and_wait());
                 }
             });
 
@@ -703,7 +699,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
                         }
                     }
 
-                    int submit_ret = detail::submit_and_wait_locked(cmd, device_submit_mutex);
+                    int submit_ret = cmd.submit_and_wait();
                     if (submit_ret != 0) {
                         if (is_last_batch) {
                             // Device-lost aftermath (phenotype A): retryable after
@@ -762,7 +758,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
                 record_normalize_quantize(cmd, out_gpu_u8);
                 u8_scratch = detail::record_u8_download(cmd, out_gpu_u8, opt);
             }
-            int submit_ret = detail::submit_and_wait_locked(cmd, device_submit_mutex);
+            int submit_ret = cmd.submit_and_wait();
             if (submit_ret != 0) {
                 return std::unexpected(EngineError{214, std::format("Vulkan normalize+quantize/download failed (error {})", submit_ret),
                                                    /*transient_gpu=*/true});
