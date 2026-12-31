@@ -25,6 +25,82 @@ enum class RedrawBudget : int {
     LayoutSettle = 2,
 };
 
+enum class EventRedrawCategory {
+    Other = 0,
+    // Structural window and drop events (LayoutSettle)
+    WindowShown,
+    WindowExposed,
+    WindowResized,
+    WindowPixelSizeChanged,
+    WindowMaximized,
+    WindowRestored,
+    WindowDisplayChanged,
+    WindowDisplayScaleChanged,
+    WindowEnterFullscreen,
+    WindowLeaveFullscreen,
+    DropFile,
+    DropComplete,
+    // Interactive input and focus transitions (SingleFrame)
+    KeyDown,
+    KeyUp,
+    TextInput,
+    TextEditing,
+    MouseButtonDown,
+    MouseButtonUp,
+    MouseWheel,
+    WindowFocusGained,
+    WindowFocusLost,
+    WindowMouseEnter,
+    WindowMouseLeave,
+    // Pointer motion (focus/hover gated)
+    MouseMotion,
+};
+
+struct EventRedrawInput {
+    EventRedrawCategory category = EventRedrawCategory::Other;
+    bool windowFocused = false;
+    bool pointerHovered = false;
+};
+
+// Classifies an SDL-independent event category and window context into a
+// redraw budget using a strict allowlist. Unlisted/background events and
+// unfocused, non-hovered pointer motion return RedrawBudget::None so the idle
+// event loop avoids unnecessary Vulkan frame submissions.
+inline constexpr RedrawBudget classifyEventRedrawBudget(const EventRedrawInput& in) noexcept {
+    switch (in.category) {
+    case EventRedrawCategory::WindowShown:
+    case EventRedrawCategory::WindowExposed:
+    case EventRedrawCategory::WindowResized:
+    case EventRedrawCategory::WindowPixelSizeChanged:
+    case EventRedrawCategory::WindowMaximized:
+    case EventRedrawCategory::WindowRestored:
+    case EventRedrawCategory::WindowDisplayChanged:
+    case EventRedrawCategory::WindowDisplayScaleChanged:
+    case EventRedrawCategory::WindowEnterFullscreen:
+    case EventRedrawCategory::WindowLeaveFullscreen:
+    case EventRedrawCategory::DropFile:
+    case EventRedrawCategory::DropComplete:
+        return RedrawBudget::LayoutSettle;
+    case EventRedrawCategory::KeyDown:
+    case EventRedrawCategory::KeyUp:
+    case EventRedrawCategory::TextInput:
+    case EventRedrawCategory::TextEditing:
+    case EventRedrawCategory::MouseButtonDown:
+    case EventRedrawCategory::MouseButtonUp:
+    case EventRedrawCategory::MouseWheel:
+    case EventRedrawCategory::WindowFocusGained:
+    case EventRedrawCategory::WindowFocusLost:
+    case EventRedrawCategory::WindowMouseEnter:
+    case EventRedrawCategory::WindowMouseLeave:
+        return RedrawBudget::SingleFrame;
+    case EventRedrawCategory::MouseMotion:
+        return (in.windowFocused || in.pointerHovered) ? RedrawBudget::SingleFrame : RedrawBudget::None;
+    case EventRedrawCategory::Other:
+    default:
+        return RedrawBudget::None;
+    }
+}
+
 inline constexpr int redrawFrameCount(RedrawBudget budget) { return static_cast<int>(budget); }
 
 inline void requestRedraw(int& redrawFrames, RedrawBudget budget) {

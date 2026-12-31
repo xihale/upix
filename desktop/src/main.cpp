@@ -73,6 +73,7 @@ struct WindowVisibilityFlags {
     bool occluded = false;
     bool hidden = false;
     bool focused = false;
+    bool hovered = false;
 
     bool isNonVisible() const { return minimized || occluded || hidden; }
 };
@@ -85,32 +86,74 @@ WindowVisibilityFlags queryWindowVisibility(SDL_Window* window) {
         .occluded = (flags & SDL_WINDOW_OCCLUDED) != 0,
         .hidden = (flags & SDL_WINDOW_HIDDEN) != 0,
         .focused = (flags & SDL_WINDOW_INPUT_FOCUS) != 0,
+        .hovered = (flags & SDL_WINDOW_MOUSE_FOCUS) != 0,
     };
 }
 
-upix::app::RedrawBudget sdlEventRedrawBudget(const SDL_Event& event) {
+upix::app::EventRedrawCategory classifySdlEventCategory(const SDL_Event& event) {
     switch (event.type) {
     case SDL_EVENT_WINDOW_SHOWN:
+        return upix::app::EventRedrawCategory::WindowShown;
     case SDL_EVENT_WINDOW_EXPOSED:
+        return upix::app::EventRedrawCategory::WindowExposed;
     case SDL_EVENT_WINDOW_RESIZED:
+        return upix::app::EventRedrawCategory::WindowResized;
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        return upix::app::EventRedrawCategory::WindowPixelSizeChanged;
     case SDL_EVENT_WINDOW_MAXIMIZED:
+        return upix::app::EventRedrawCategory::WindowMaximized;
     case SDL_EVENT_WINDOW_RESTORED:
-    case SDL_EVENT_WINDOW_FOCUS_GAINED:
-    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        return upix::app::EventRedrawCategory::WindowRestored;
     case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+        return upix::app::EventRedrawCategory::WindowDisplayChanged;
     case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+        return upix::app::EventRedrawCategory::WindowDisplayScaleChanged;
     case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+        return upix::app::EventRedrawCategory::WindowEnterFullscreen;
     case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
-    case SDL_EVENT_KEY_DOWN:
-    case SDL_EVENT_MOUSE_BUTTON_DOWN:
-    case SDL_EVENT_MOUSE_BUTTON_UP:
+        return upix::app::EventRedrawCategory::WindowLeaveFullscreen;
     case SDL_EVENT_DROP_FILE:
+        return upix::app::EventRedrawCategory::DropFile;
     case SDL_EVENT_DROP_COMPLETE:
-        return upix::app::RedrawBudget::LayoutSettle;
+        return upix::app::EventRedrawCategory::DropComplete;
+    case SDL_EVENT_KEY_DOWN:
+        return upix::app::EventRedrawCategory::KeyDown;
+    case SDL_EVENT_KEY_UP:
+        return upix::app::EventRedrawCategory::KeyUp;
+    case SDL_EVENT_TEXT_INPUT:
+        return upix::app::EventRedrawCategory::TextInput;
+    case SDL_EVENT_TEXT_EDITING:
+        return upix::app::EventRedrawCategory::TextEditing;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        return upix::app::EventRedrawCategory::MouseButtonDown;
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        return upix::app::EventRedrawCategory::MouseButtonUp;
+    case SDL_EVENT_MOUSE_WHEEL:
+        return upix::app::EventRedrawCategory::MouseWheel;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        return upix::app::EventRedrawCategory::WindowFocusGained;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        return upix::app::EventRedrawCategory::WindowFocusLost;
+    case SDL_EVENT_WINDOW_MOUSE_ENTER:
+        return upix::app::EventRedrawCategory::WindowMouseEnter;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        return upix::app::EventRedrawCategory::WindowMouseLeave;
+    case SDL_EVENT_MOUSE_MOTION:
+        return upix::app::EventRedrawCategory::MouseMotion;
     default:
-        return upix::app::RedrawBudget::SingleFrame;
+        return upix::app::EventRedrawCategory::Other;
     }
+}
+
+upix::app::RedrawBudget sdlEventRedrawBudget(const SDL_Event& event, SDL_Window* window, bool windowFocused,
+                                             bool windowHovered) {
+    const bool motionInMainWindow =
+        event.type == SDL_EVENT_MOUSE_MOTION && window != nullptr && event.motion.windowID == SDL_GetWindowID(window);
+    return upix::app::classifyEventRedrawBudget({
+        .category = classifySdlEventCategory(event),
+        .windowFocused = windowFocused,
+        .pointerHovered = windowHovered && motionInMainWindow,
+    });
 }
 
 } // namespace
@@ -415,7 +458,9 @@ int main(int argc, char** argv) {
     bool shotOk = true;
     bool wasNonVisible = false;
     bool prevModalOpen = false;
-    bool windowFocused = !offscreen && queryWindowVisibility(window).focused;
+    const auto initialVisibility = offscreen ? WindowVisibilityFlags{} : queryWindowVisibility(window);
+    bool windowFocused = initialVisibility.focused;
+    bool windowHovered = initialVisibility.hovered;
     bool animWasActive = false;
     int redrawFrames = 4;
     int renderedCount = 0;
@@ -445,6 +490,7 @@ int main(int argc, char** argv) {
             const auto visibilityBeforeWait = queryWindowVisibility(window);
             const bool nonVisibleBeforeWait = visibilityBeforeWait.isNonVisible();
             windowFocused = visibilityBeforeWait.focused;
+            windowHovered = visibilityBeforeWait.hovered;
             const auto jobPhaseBeforeWait = app.snapshotPtr()->job.phase;
             double sinceLastTick = 0.0;
             double toastRemainingSec = 0.0;
@@ -525,7 +571,8 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 ImGui_ImplSDL3_ProcessEvent(&event);
-                upix::app::requestRedraw(redrawFrames, sdlEventRedrawBudget(event));
+                upix::app::requestRedraw(redrawFrames,
+                                         sdlEventRedrawBudget(event, window, windowFocused, windowHovered));
 
                 if (event.type == SDL_EVENT_QUIT)
                     done = true;
@@ -570,6 +617,14 @@ int main(int argc, char** argv) {
                         ui.animAccumMs = 0.0;
                     }
                     windowFocused = true;
+                }
+                if (event.type == SDL_EVENT_WINDOW_MOUSE_ENTER && window &&
+                    event.window.windowID == SDL_GetWindowID(window)) {
+                    windowHovered = true;
+                }
+                if (event.type == SDL_EVENT_WINDOW_MOUSE_LEAVE && window &&
+                    event.window.windowID == SDL_GetWindowID(window)) {
+                    windowHovered = false;
                 }
                 if (event.type == SDL_EVENT_KEY_DOWN) {
 #ifdef __APPLE__
@@ -666,6 +721,7 @@ int main(int argc, char** argv) {
             const auto visibilityAfterEvents = queryWindowVisibility(window);
             const bool isNonVisible = visibilityAfterEvents.isNonVisible();
             windowFocused = visibilityAfterEvents.focused;
+            windowHovered = visibilityAfterEvents.hovered;
             if (upix::app::updateWindowVisibilityState(isNonVisible, wasNonVisible, redrawFrames)) {
                 animWasActive = false;
                 if (!wasNonVisibleBefore) {
