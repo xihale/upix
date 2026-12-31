@@ -520,6 +520,10 @@ fn main(
   let out_plane = out_w * out_h;
   let in_plane = in_w * in_h;
   let maxk = kw * kh;
+  let halo_w = 15u + kw;
+  let halo_h = 15u + kh;
+  let halo_elems = halo_w * halo_h;
+  let w_elems = 4u * maxk;
   let g_out_base = g * out_g;
   let g_in_base = g * in_g;
   let oc_base = wg_m * 4u;
@@ -544,9 +548,9 @@ fn main(
 
     // Cooperatively stage the input halo patch for channel ic
     let ic_base = (g_in_base + ic) * in_plane;
-    for (var i = tid; i < 1156u; i = i + 256u) {
-      let hy = i / 34u;
-      let hx = i - hy * 34u;
+    for (var i = tid; i < halo_elems; i = i + 256u) {
+      let hy = i / halo_w;
+      let hx = i - hy * halo_w;
       let sx = ix0 + i32(hx);
       let sy = iy0 + i32(hy);
       var v: f32 = pad_value;
@@ -558,7 +562,7 @@ fn main(
 
     // Cooperatively stage the 4-channel weight slice for channel ic
     let w_ic_base = (g_out_base + oc_base) * in_g * maxk + ic * maxk;
-    for (var i = tid; i < 1444u; i = i + 256u) {
+    for (var i = tid; i < w_elems; i = i + 256u) {
       let oc_local = i / maxk;
       let k_off = i - oc_local * maxk;
       var wv: f32 = 0.0;

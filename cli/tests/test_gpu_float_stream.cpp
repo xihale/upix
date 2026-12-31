@@ -783,6 +783,111 @@ void test_vulkan_float_stream(const char* self_exe) {
         }
     }
 
+    // 5d. Discrete-GPU decoupled staging reuse, bit-for-bit parity, and
+    //     amortized blob-pass cleanup (steady-state vs dim change vs flush).
+    {
+        ScopedEnv save_direct("UPIX_GPU_DIRECT_STAGING");
+        set_env_var("UPIX_GPU_DIRECT_STAGING", "0");
+
+        auto* impl = static_cast<NCNNEngineImpl*>(eng.get());
+        eng->unload_model();
+        CHECK(eng->load_model(model.param_path, model.bin_path).has_value());
+
+        const int w1 = 37;
+        const int h1 = 29;
+        const int c1 = 3;
+        const size_t out1_elems =
+            static_cast<size_t>(w1 * scale) * static_cast<size_t>(h1 * scale) * static_cast<size_t>(c1);
+        auto in_a = make_tile_input(w1, h1, c1, 0);
+        auto in_b = make_tile_input(w1, h1, c1, 1);
+        std::vector<float> ref_a(out1_elems, -1.0f);
+        std::vector<float> ref_b(out1_elems, -1.0f);
+
+        // Steady-state same-size sync process() tiles reuse slot 0's output
+        // staging VkMat and skip per-tile end_budgeted_blob_pass / trim.
+        CHECK(eng->process(in_a.data(), ref_a.data(), w1, h1, c1, cancel).has_value());
+        const void* sync_ptr1 = impl->float_stream_reusable_out_staging_ptr(0);
+        CHECK(sync_ptr1 != nullptr);
+        CHECK(impl->float_stream_blob_pass_active(0));
+
+        CHECK(eng->process(in_b.data(), ref_b.data(), w1, h1, c1, cancel).has_value());
+        const void* sync_ptr2 = impl->float_stream_reusable_out_staging_ptr(0);
+        CHECK(sync_ptr2 == sync_ptr1);
+        CHECK(impl->float_stream_blob_pass_active(0));
+
+        // Dimension change triggers full blob trimming and staging cleanup.
+        const int w2 = 32;
+        const int h2 = 32;
+        const int c2 = 3;
+        const size_t out2_elems =
+            static_cast<size_t>(w2 * scale) * static_cast<size_t>(h2 * scale) * static_cast<size_t>(c2);
+        auto in_c = make_tile_input(w2, h2, c2, 2);
+        std::vector<float> out_c(out2_elems, -1.0f);
+        CHECK(eng->process(in_c.data(), out_c.data(), w2, h2, c2, cancel).has_value());
+        CHECK(impl->float_stream_reusable_out_staging_ptr(0) != nullptr);
+        CHECK(!impl->float_stream_blob_pass_active(0));
+
+        // Flush clears retained staging and ends active blob passes on all slots.
+        CHECK(eng->flush_float_stream().has_value());
+        CHECK(impl->float_stream_reusable_out_staging_ptr(0) == nullptr);
+        CHECK(impl->float_stream_reusable_out_staging_ptr(1) == nullptr);
+        CHECK(!impl->float_stream_blob_pass_active(0));
+        CHECK(!impl->float_stream_blob_pass_active(1));
+
+        // Two-slot async steady-state: verify bit-for-bit parity vs sync
+        // process() and persistent per-slot staging reuse without flushing.
+        std::vector<std::vector<float>> async_outs(4, std::vector<float>(out1_elems, -1.0f));
+        CHECK(eng->submit_float_async(in_a.data(), async_outs[0].data(), w1, h1, c1, cancel).has_value());
+        CHECK(eng->submit_float_async(in_b.data(), async_outs[1].data(), w1, h1, c1, cancel).has_value());
+        CHECK(eng->await_next_float().has_value());
+        const void* async_slot0_ptr1 = impl->float_stream_reusable_out_staging_ptr(0);
+        CHECK(async_slot0_ptr1 != nullptr);
+        CHECK(impl->float_stream_blob_pass_active(0));
+
+        CHECK(eng->submit_float_async(in_a.data(), async_outs[2].data(), w1, h1, c1, cancel).has_value());
+        CHECK(eng->await_next_float().has_value());
+        const void* async_slot1_ptr1 = impl->float_stream_reusable_out_staging_ptr(1);
+        CHECK(async_slot1_ptr1 != nullptr);
+        CHECK(impl->float_stream_blob_pass_active(1));
+
+        CHECK(eng->submit_float_async(in_b.data(), async_outs[3].data(), w1, h1, c1, cancel).has_value());
+        CHECK(eng->await_next_float().has_value());
+        CHECK(impl->float_stream_reusable_out_staging_ptr(0) == async_slot0_ptr1);
+        CHECK(impl->float_stream_blob_pass_active(0));
+
+        CHECK(eng->await_next_float().has_value());
+        CHECK(impl->float_stream_reusable_out_staging_ptr(1) == async_slot1_ptr1);
+        CHECK(impl->float_stream_blob_pass_active(1));
+
+        // Bit-for-bit parity with sync process() across both slots.
+        CHECK(std::memcmp(async_outs[0].data(), ref_a.data(), out1_elems * sizeof(float)) == 0);
+        CHECK(std::memcmp(async_outs[1].data(), ref_b.data(), out1_elems * sizeof(float)) == 0);
+        CHECK(std::memcmp(async_outs[2].data(), ref_a.data(), out1_elems * sizeof(float)) == 0);
+        CHECK(std::memcmp(async_outs[3].data(), ref_b.data(), out1_elems * sizeof(float)) == 0);
+
+        // flush_float_stream() cleans up both slots even when inflight == 0.
+        CHECK(eng->flush_float_stream().has_value());
+        CHECK(impl->float_stream_reusable_out_staging_ptr(0) == nullptr);
+        CHECK(impl->float_stream_reusable_out_staging_ptr(1) == nullptr);
+        CHECK(!impl->float_stream_blob_pass_active(0));
+        CHECK(!impl->float_stream_blob_pass_active(1));
+
+        // UPIX_GPU_STAGING_BUDGET_MB=0 disables reusable staging retention.
+        {
+            ScopedEnv save_staging("UPIX_GPU_STAGING_BUDGET_MB");
+            set_env_var("UPIX_GPU_STAGING_BUDGET_MB", "0");
+            detail::reset_gpu_env_budget_caches();
+
+            std::vector<float> no_retain_out(out1_elems, -1.0f);
+            CHECK(eng->process(in_a.data(), no_retain_out.data(), w1, h1, c1, cancel).has_value());
+            CHECK(impl->float_stream_reusable_out_staging_ptr(0) == nullptr);
+            CHECK(std::memcmp(no_retain_out.data(), ref_a.data(), out1_elems * sizeof(float)) == 0);
+
+            set_env_var("UPIX_GPU_STAGING_BUDGET_MB", save_staging.had_old ? save_staging.old_val.c_str() : nullptr);
+            detail::reset_gpu_env_budget_caches();
+        }
+    }
+
     eng->unload_model();
     eng.reset();
 

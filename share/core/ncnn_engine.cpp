@@ -258,14 +258,15 @@ BudgetedVkBlobAllocator::~BudgetedVkBlobAllocator() {
     buffer_header_pool_.clear();
 }
 
-void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator) {
-    if (allocator == nullptr) return;
-    BudgetedVkBlobAllocator* fast_budgeted = lookup_budgeted_allocator_lockfree(allocator);
-    if (fast_budgeted == nullptr) return; // plain allocator: stock ncnn behavior
+bool is_budgeted_blob_allocator_within_high_watermark(const ncnn::VkAllocator* allocator) noexcept {
+    if (allocator == nullptr) return true;
+    BudgetedVkBlobAllocator* fast_budgeted =
+        lookup_budgeted_allocator_lockfree(const_cast<ncnn::VkAllocator*>(allocator));
+    if (fast_budgeted == nullptr) return true; // plain allocator: stock ncnn behavior
 
     const size_t fast_budget = fast_budgeted->budget_bytes();
     if (fast_budget == 0) {
-        return; // budget disabled: skip registry mutex
+        return true; // budget disabled
     }
     const size_t fast_hysteresis = compute_trim_hysteresis_bytes(fast_budget);
     const size_t fast_high_watermark =
@@ -273,10 +274,15 @@ void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator) {
             ? fast_budget + fast_hysteresis
             : std::numeric_limits<size_t>::max();
     if (auto* device_counter = fast_budgeted->device_bound_bytes(); device_counter != nullptr) {
-        const size_t fast_device_bound = device_counter->load(std::memory_order_acquire);
-        if (fast_device_bound <= fast_high_watermark) {
-            return; // within per-device cap + hysteresis: skip registry mutex
-        }
+        return device_counter->load(std::memory_order_acquire) <= fast_high_watermark;
+    }
+    return fast_budgeted->total_bound_bytes() <= fast_high_watermark;
+}
+
+void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator) {
+    if (allocator == nullptr) return;
+    if (is_budgeted_blob_allocator_within_high_watermark(allocator)) {
+        return; // plain/unbudgeted or within per-device cap + hysteresis: skip registry mutex
     }
 
     std::lock_guard<std::mutex> lock(g_budgeted_registry_mutex);

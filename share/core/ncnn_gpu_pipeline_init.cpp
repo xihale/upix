@@ -176,7 +176,6 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
         opt.blob_vkallocator = blob;
         opt.workspace_vkallocator = blob;
         opt.staging_vkallocator = staging;
-        const auto device_submit_mutex = detail::acquire_vulkan_device_submit_mutex(vkdev_);
 
         auto run_roundtrip = [&](int W, int H, int ch) {
             std::vector<float> src(static_cast<size_t>(W) * static_cast<size_t>(H) *
@@ -214,7 +213,7 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
             cmd.record_clone(out_hwc, hwc_dl, opt);
             ncnn::Mat chw_dl;
             cmd.record_clone(chw, chw_dl, opt);
-            const int rc = detail::submit_and_wait_locked(cmd, device_submit_mutex);
+            const int rc = cmd.submit_and_wait();
 
             int bad = 0;
             double mx = 0.0;
@@ -275,7 +274,7 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
             detail::record_chw_to_hwc_u8(cmd, postproc_chw_to_hwc_u8_.get(), chw, out_u8, W, H, ch);
 
             ncnn::Mat u8_dl = detail::record_u8_download(cmd, out_u8, opt);
-            const int rc = detail::submit_and_wait_locked(cmd, device_submit_mutex);
+            const int rc = cmd.submit_and_wait();
 
             int bad = 0;
             if (rc == 0 && u8_dl.data != nullptr) {
@@ -366,7 +365,7 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
                                            tc.dst_ch, crop_pad, border_replicate, /*transform_id=*/0, tc.src_ch);
                 ncnn::Mat chw2_dl;
                 cmd2.record_clone(chw2, chw2_dl, opt);
-                const int rc2 = detail::submit_and_wait_locked(cmd2, device_submit_mutex);
+                const int rc2 = cmd2.submit_and_wait();
                 int bad2 = -2;
                 if (rc2 == 0 && chw2_dl.data != nullptr) {
                     bad2 = 0;
@@ -430,7 +429,7 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
                                                tc.dst_ch, crop_pad, border_replicate, /*transform_id=*/0, tc.src_ch);
                     ncnn::Mat chwf_dl;
                     cmdf.record_clone(chwf, chwf_dl, opt);
-                    const int rcf = detail::submit_and_wait_locked(cmdf, device_submit_mutex);
+                    const int rcf = cmdf.submit_and_wait();
                     int badf = -2;
                     if (rcf == 0 && chwf_dl.data != nullptr) {
                         badf = 0;
@@ -585,7 +584,7 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
                     return;
                 }
                 cmd3.record_clone(u8out, u8_dl, opt);
-                const int rc3 = detail::submit_and_wait_locked(cmd3, device_submit_mutex);
+                const int rc3 = cmd3.submit_and_wait();
 
                 int badb = -3, badq = -3;
                 if (rc3 == 0 && acc_dl.data != nullptr && u8_dl.data != nullptr) {

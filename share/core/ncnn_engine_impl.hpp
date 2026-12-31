@@ -136,6 +136,7 @@ struct FloatStreamStateDeleter {
 struct WholeImageRecordConfig;
 struct RecordedWholeImagePass {
     bool use_direct_staging = false;
+    bool dims_changed = false;
     size_t stage_total = 0;
     size_t out_total = 0;
 };
@@ -181,6 +182,7 @@ ncnn::VkAllocator* acquire_budgeted_blob_allocator(ncnn::VulkanDevice* dev);
 void begin_budgeted_blob_pass(ncnn::VkAllocator* allocator);
 void end_budgeted_blob_pass(ncnn::VkAllocator* allocator);
 void trim_budgeted_blob_allocator(ncnn::VkAllocator* allocator);
+bool is_budgeted_blob_allocator_within_high_watermark(const ncnn::VkAllocator* allocator) noexcept;
 
 class BudgetedVkBlobAllocator;
 void register_budgeted_blob_allocator(BudgetedVkBlobAllocator* allocator);
@@ -313,6 +315,11 @@ public:
     // Diagnostic/test accessors for per-engine CPU scratch buffers.
     const void* cpu_input_scratch_data() const noexcept;
     const void* cpu_padded_scratch_data() const noexcept;
+#if NCNN_VULKAN
+    // Diagnostic/test accessors for float-stream slot state.
+    const void* float_stream_reusable_out_staging_ptr(size_t slot_idx) const noexcept;
+    bool float_stream_blob_pass_active(size_t slot_idx) const noexcept;
+#endif
 
     DeviceType current_device() const override;
     bool is_initialized() const override;

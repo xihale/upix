@@ -1,4 +1,5 @@
 #include "app_state/internal.hpp"
+#include "core/gpu_deep_idle.hpp"
 #include "diagnostics.hpp"
 #include "i18n.hpp"
 #include "utils/logger.hpp"
@@ -319,10 +320,18 @@ void AppState::ensureGpuDevicesLoaded() {
             return;
         }
         gpu_devices_probe_started_.store(true, std::memory_order_release);
+        snap_.gpu_devices_loading = true;
         prober = gpu_device_prober_;
+        publishLocked();
     }
 
     spawnWorker([this, prober = std::move(prober)](std::shared_ptr<std::atomic<bool>> alive) {
+        const bool stack_present_before = upix::is_gpu_stack_present();
+        auto release_probe_stack_if_needed = [stack_present_before]() {
+            if (!stack_present_before && upix::live_engine_count() == 0) {
+                upix::deep_idle_release_probe_gpu_stack();
+            }
+        };
         try {
             std::vector<upix::DeviceCapability> all;
             if (prober) {
@@ -331,6 +340,8 @@ void AppState::ensureGpuDevicesLoaded() {
                 auto engine = upix::create_ncnn_engine();
                 all = engine->list_devices();
             }
+            release_probe_stack_if_needed();
+
             std::vector<upix::DeviceCapability> gpus;
             for (auto& d : all) {
                 if (d.type == upix::DeviceType::GPU_VULKAN) {
@@ -339,6 +350,8 @@ void AppState::ensureGpuDevicesLoaded() {
             }
             if (!alive->load(std::memory_order_acquire)) return;
             post([this, gpus = std::move(gpus)]() mutable {
+                snap_.gpu_devices_loading = false;
+                snap_.gpu_devices_probed = true;
                 detail::cowAssign(snap_.gpu_devices, std::move(gpus));
                 if (snap_.gpu_id >= 0) {
                     const bool found = std::any_of(
@@ -365,6 +378,13 @@ void AppState::ensureGpuDevicesLoaded() {
                 }
             });
         } catch (...) {
+            release_probe_stack_if_needed();
+            if (alive->load(std::memory_order_acquire)) {
+                post([this]() {
+                    snap_.gpu_devices_loading = false;
+                    snap_.gpu_devices_probed = true;
+                });
+            }
         }
     });
 }
@@ -377,6 +397,7 @@ std::string AppState::buildDiagnosticReport() const {
     info.gpu_id = cur->gpu_id;
     info.auto_multi_gpu = cur->auto_multi_gpu;
     info.gpu_ids = cur->gpu_ids.vec();
+    info.gpu_devices_probed = cur->gpu_devices_probed;
     info.bit_depth = cur->bit_depth;
     info.gpu_devices.reserve(cur->gpu_devices.size());
     for (const auto& d : cur->gpu_devices) {
