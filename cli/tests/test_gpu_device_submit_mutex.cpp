@@ -1,16 +1,8 @@
-// Per-VulkanDevice submit mutex registry and concurrent engine tests:
+// Concurrent Vulkan submitter and multi-engine tests:
 //   1. Pure host tests (always run, no GPU required):
-//      - acquire_vulkan_device_submit_mutex() returns the identical shared_ptr<std::mutex>
-//        for the same mock VulkanDevice* key and independent mutexes for distinct keys.
-//      - Null key returns a valid standalone mutex (never aliased across calls).
-//      - clear_vulkan_device_submit_mutexes() keeps previously acquired shared_ptrs valid
-//        while causing subsequent lookups for the same key to allocate a fresh mutex.
-//      - Concurrent threads looking up the same key all receive the identical mutex.
-//      - Cross-submitter serialization on one mock device key (WatchdogSubmitter + SlotSubmitter)
-//        never overlaps execution (max_active == 1).
-//      - Cross-device parallelism on distinct mock device keys allows two submitters to
-//        overlap at a 2-party barrier without cross-device lock contention.
-//      - WatchdogSubmitter stall detach/leak survives clear_vulkan_device_submit_mutexes()
+//      - Two WatchdogSubmitter instances overlap concurrently at a 2-party barrier
+//        without host-side per-device serialization.
+//      - WatchdogSubmitter stall timeout detaches/leaks its worker thread cleanly
 //        with no use-after-free.
 //   2. Vulkan device tests (synthetic zero-weight 2x Interp ncnn model; skips only the
 //      device section if no Vulkan device is available):
@@ -56,128 +48,12 @@ namespace {
 
 #if NCNN_VULKAN
 
-const ncnn::VulkanDevice* mock_device_ptr(uintptr_t tag) { return reinterpret_cast<const ncnn::VulkanDevice*>(tag); }
-
-void test_registry_identity_and_clear() {
-    detail::clear_vulkan_device_submit_mutexes();
-
-    const auto* dev_a = mock_device_ptr(0x10000);
-    const auto* dev_b = mock_device_ptr(0x20000);
-
-    auto m_a1 = detail::acquire_vulkan_device_submit_mutex(dev_a);
-    auto m_a2 = detail::acquire_vulkan_device_submit_mutex(dev_a);
-    auto m_b1 = detail::acquire_vulkan_device_submit_mutex(dev_b);
-
-    CHECK(m_a1 != nullptr);
-    CHECK(m_a1 == m_a2);
-    CHECK(m_a1.get() == m_a2.get());
-    CHECK(m_b1 != nullptr);
-    CHECK(m_a1 != m_b1);
-
-    // Null device pointer returns a fresh standalone mutex each call.
-    auto m_null1 = detail::acquire_vulkan_device_submit_mutex(nullptr);
-    auto m_null2 = detail::acquire_vulkan_device_submit_mutex(nullptr);
-    CHECK(m_null1 != nullptr);
-    CHECK(m_null2 != nullptr);
-    CHECK(m_null1 != m_null2);
-
-    // Clearing the registry drops map entries without invalidating live shared_ptrs,
-    // and subsequent lookups allocate a fresh mutex (preventing stale pointer aliasing).
-    detail::clear_vulkan_device_submit_mutexes();
-    { std::lock_guard<std::mutex> lock(*m_a1); }
-    auto m_a3 = detail::acquire_vulkan_device_submit_mutex(dev_a);
-    CHECK(m_a3 != nullptr);
-    CHECK(m_a3 != m_a1);
-    CHECK(m_a3 == detail::acquire_vulkan_device_submit_mutex(dev_a));
-
-    detail::clear_vulkan_device_submit_mutexes();
-}
-
-void test_registry_concurrent_lookup() {
-    detail::clear_vulkan_device_submit_mutexes();
-
-    const auto* dev_a = mock_device_ptr(0x30000);
-    constexpr int kThreads = 8;
-    std::vector<std::shared_ptr<std::mutex>> results(kThreads);
-    std::atomic<bool> go{false};
-    std::vector<std::thread> threads;
-    threads.reserve(kThreads);
-    for (int i = 0; i < kThreads; ++i) {
-        threads.emplace_back([&, i]() {
-            while (!go.load(std::memory_order_acquire)) {
-                std::this_thread::yield();
-            }
-            results[static_cast<size_t>(i)] = detail::acquire_vulkan_device_submit_mutex(dev_a);
-        });
-    }
-    go.store(true, std::memory_order_release);
-    for (auto& t : threads) {
-        t.join();
-    }
-    CHECK(results[0] != nullptr);
-    for (int i = 1; i < kThreads; ++i) {
-        CHECK(results[static_cast<size_t>(i)] == results[0]);
-    }
-
-    detail::clear_vulkan_device_submit_mutexes();
-}
-
-void test_same_device_serializes_and_distinct_devices_overlap() {
-    detail::clear_vulkan_device_submit_mutexes();
-
-    const auto* dev_a = mock_device_ptr(0x40000);
-    const auto* dev_b = mock_device_ptr(0x50000);
-
-    // 1. Same mock device key: two WatchdogSubmitters sharing the
-    //    device mutex must never execute concurrently.
+void test_watchdog_submitters_overlap_and_stall_detach() {
+    // 1. Two independent WatchdogSubmitter instances must overlap concurrently at
+    //    a 2-party barrier without host-side serialization.
     {
-        auto dev_a_mutex_1 = detail::acquire_vulkan_device_submit_mutex(dev_a);
-        auto dev_a_mutex_2 = detail::acquire_vulkan_device_submit_mutex(dev_a);
-        CHECK(dev_a_mutex_1 == dev_a_mutex_2);
-
-        detail::WatchdogSubmitter wd(2, std::chrono::milliseconds(2000), dev_a_mutex_1);
-        detail::WatchdogSubmitter slot(1, std::chrono::milliseconds(2000), dev_a_mutex_2);
-
-        std::atomic<int> active{0};
-        std::atomic<int> max_active{0};
-        std::atomic<int> completed{0};
-
-        auto serialized_work = [&]() -> int {
-            const int cur = active.fetch_add(1, std::memory_order_acq_rel) + 1;
-            int prev = max_active.load(std::memory_order_relaxed);
-            while (cur > prev && !max_active.compare_exchange_weak(prev, cur, std::memory_order_relaxed)) {
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            active.fetch_sub(1, std::memory_order_acq_rel);
-            completed.fetch_add(1, std::memory_order_relaxed);
-            return 0;
-        };
-
-        constexpr int kRounds = 12;
-        for (int r = 0; r < kRounds; ++r) {
-            auto f0 = wd.submit_async_fn(serialized_work);
-            auto f1 = wd.submit_async_fn(serialized_work);
-            auto f2 = slot.submit_async_fn(serialized_work);
-            auto r0 = wd.wait_inflight(f0);
-            auto r1 = wd.wait_inflight(f1);
-            auto r2 = slot.wait_inflight(f2);
-            CHECK(r0.has_value() && *r0 == 0);
-            CHECK(r1.has_value() && *r1 == 0);
-            CHECK(r2.has_value() && *r2 == 0);
-        }
-        CHECK(max_active.load(std::memory_order_relaxed) == 1);
-        CHECK(completed.load(std::memory_order_relaxed) == kRounds * 3);
-    }
-
-    // 2. Distinct mock device keys: WatchdogSubmitters on
-    //    dev_a and dev_b must overlap concurrently at a 2-party barrier.
-    {
-        auto dev_a_mutex = detail::acquire_vulkan_device_submit_mutex(dev_a);
-        auto dev_b_mutex = detail::acquire_vulkan_device_submit_mutex(dev_b);
-        CHECK(dev_a_mutex != dev_b_mutex);
-
-        detail::WatchdogSubmitter wd_a(1, std::chrono::milliseconds(1000), dev_a_mutex);
-        detail::WatchdogSubmitter wd_b(1, std::chrono::milliseconds(1000), dev_b_mutex);
+        detail::WatchdogSubmitter wd_a(1, std::chrono::milliseconds(1000));
+        detail::WatchdogSubmitter wd_b(1, std::chrono::milliseconds(1000));
 
         std::mutex m;
         std::condition_variable cv;
@@ -200,42 +76,13 @@ void test_same_device_serializes_and_distinct_devices_overlap() {
         CHECK(rb.has_value() && *rb == 0);
     }
 
+    // 2. WatchdogSubmitter stall timeout: abandoned worker thread stays valid
+    //    until the stalled job exits cleanly.
     {
-        auto dev_a_mutex = detail::acquire_vulkan_device_submit_mutex(dev_a);
-        auto dev_b_mutex = detail::acquire_vulkan_device_submit_mutex(dev_b);
-
-        detail::WatchdogSubmitter slot_a(1, std::chrono::milliseconds(1000), dev_a_mutex);
-        detail::WatchdogSubmitter slot_b(1, std::chrono::milliseconds(1000), dev_b_mutex);
-
-        std::mutex m;
-        std::condition_variable cv;
-        int arrived = 0;
-        auto barrier_work = [&]() -> int {
-            std::unique_lock<std::mutex> lk(m);
-            ++arrived;
-            cv.notify_all();
-            if (!cv.wait_for(lk, std::chrono::milliseconds(500), [&] { return arrived >= 2; })) {
-                return -99;
-            }
-            return 0;
-        };
-
-        auto fa2 = slot_a.submit_async_fn(barrier_work);
-        auto fb2 = slot_b.submit_async_fn(barrier_work);
-        auto ra = slot_a.wait_inflight(fa2);
-        auto rb = slot_b.wait_inflight(fb2);
-        CHECK(ra.has_value() && *ra == 0);
-        CHECK(rb.has_value() && *rb == 0);
-    }
-
-    // 3. WatchdogSubmitter stall timeout + registry clear: abandoned worker thread
-    //    must keep its shared_ptr<std::mutex> alive until the job exits.
-    {
-        auto dev_c_mutex = detail::acquire_vulkan_device_submit_mutex(mock_device_ptr(0x60000));
         auto release_worker = std::make_shared<std::atomic<bool>>(false);
         auto worker_done = std::make_shared<std::atomic<bool>>(false);
         {
-            detail::WatchdogSubmitter wd(1, std::chrono::milliseconds(50), dev_c_mutex);
+            detail::WatchdogSubmitter wd(1, std::chrono::milliseconds(50));
             auto f = wd.submit_async_fn([release_worker, worker_done]() -> int {
                 while (!release_worker->load(std::memory_order_acquire)) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -248,17 +95,12 @@ void test_same_device_serializes_and_distinct_devices_overlap() {
             CHECK(r.error().code == kErrSubmitStalled);
             CHECK(r.error().submit_stalled);
         }
-        // Drop registry and local references while the detached worker still holds the mutex.
-        detail::clear_vulkan_device_submit_mutexes();
-        dev_c_mutex.reset();
         release_worker->store(true, std::memory_order_release);
         for (int i = 0; i < 100 && !worker_done->load(std::memory_order_acquire); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         CHECK(worker_done->load(std::memory_order_acquire));
     }
-
-    detail::clear_vulkan_device_submit_mutexes();
 }
 
 struct SyntheticInterp2xModel {
@@ -461,9 +303,7 @@ void test_concurrent_vulkan_engines_shared_device() {
 
 int main() {
 #if NCNN_VULKAN
-    test_registry_identity_and_clear();
-    test_registry_concurrent_lookup();
-    test_same_device_serializes_and_distinct_devices_overlap();
+    test_watchdog_submitters_overlap_and_stall_detach();
     test_concurrent_vulkan_engines_shared_device();
     std::println("PASS test_gpu_device_submit_mutex");
 #else

@@ -365,6 +365,8 @@ struct Snapshot {
     bool auto_multi_gpu = false;      // true = automatic multi-GPU across eligible discrete GPUs
     SharedSlice<int> gpu_ids;         // explicit multi-GPU device indices
     SharedSlice<upix::DeviceCapability> gpu_devices;
+    bool gpu_devices_probed = false;
+    bool gpu_devices_loading = false;
     int tile_size = 0;                // 0 = 自动, 512, 256, 128
     bool tta_mode = false;
     bool double_upscale = false;

@@ -956,8 +956,9 @@ class UpixRuntime {
               wasmBridge: this.wasm,
               modelPayload,
               regions,
-              extractTile: (r, ch) => pinnedInput.extractTile(r, ch),
+              extractTile: (r, ch) => pinnedInput.extractTileView(r, ch),
               channels: modelChannels,
+              preferFp16,
               deviceType: webnnDevice,
               powerPreference: powerPref,
               signal,
@@ -1246,6 +1247,7 @@ class UpixRuntime {
         modelPayload,
         tileSize,
         channels,
+        preferFp16,
         deviceType: webnnDevice,
         powerPreference: powerPref,
       });

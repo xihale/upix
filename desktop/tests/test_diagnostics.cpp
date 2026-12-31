@@ -204,6 +204,16 @@ void testDiagnosticReportFormatting() {
     CHECK(emptyReport.find("Tile Size: Auto") != std::string::npos);
     CHECK(emptyReport.find("Recent Logs (0 lines):") != std::string::npos);
     CHECK(emptyReport.find("(no log entries yet)") != std::string::npos);
+
+    // GPU mode before deferred enumeration runs must report "Not probed yet".
+    upix::gui::DiagnosticInfo deferredGpuInfo;
+    deferredGpuInfo.version = "0.2.0";
+    deferredGpuInfo.gpu = true;
+    deferredGpuInfo.gpu_devices_probed = false;
+    const std::string deferredReport = upix::gui::formatDiagnosticReport(deferredGpuInfo, {});
+    CHECK(deferredReport.find("Compute Device: GPU (Vulkan, Auto)") != std::string::npos);
+    CHECK(deferredReport.find("Not probed yet") != std::string::npos);
+    CHECK(deferredReport.find("None detected") == std::string::npos);
 }
 
 } // namespace

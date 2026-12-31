@@ -181,9 +181,6 @@ void drawDiagnosticsSection(ImDrawList* dl, const upix::ui::flex::Layout& fx,
 
     if (ctl::secondaryButton(dl, ImGui::GetID("btn-diag-copy"), tr(Key::SettingsDiagCopy), subFont,
                              fx.p0(s.copyBtn), fx.p1(s.copyBtn), nullptr, true, false, smallFs)) {
-        if (snap.gpu) {
-            app.ensureGpuDevicesLoaded();
-        }
         const std::string report = app.buildDiagnosticReport();
         SDL_SetClipboardText(report.c_str());
         app.setNotice(tr(Key::NoticeDiagCopied), upix::gui::NoticeSeverity::Info);
