@@ -49,6 +49,61 @@ uint8_t quantize_f16_to_u8(uint16_t h) {
     return static_cast<uint8_t>(std::clamp(static_cast<int>(std::floor(v + 0.5f)), 0, 255));
 }
 
+void test_clear_acc_weight(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* blob, const ncnn::Option& opt,
+                           const ncnn::Pipeline* clear_pipe, int acc_elems, int weight_elems) {
+    constexpr int kGuardElems = 16;
+    const int acc_cap = std::max(acc_elems, 0) + kGuardElems;
+    const int weight_cap = std::max(weight_elems, 0) + kGuardElems;
+
+    std::vector<float> acc_init(static_cast<size_t>(acc_cap));
+    for (int i = 0; i < acc_cap; ++i) {
+        acc_init[static_cast<size_t>(i)] = 123.5f + static_cast<float>(i % 97);
+    }
+    std::vector<float> weight_init(static_cast<size_t>(weight_cap));
+    for (int i = 0; i < weight_cap; ++i) {
+        weight_init[static_cast<size_t>(i)] = -77.25f - static_cast<float>(i % 89);
+    }
+
+    ncnn::VkCompute cmd(vkdev);
+    ncnn::Option local_opt = opt;
+    ncnn::Mat acc_cpu(acc_cap, acc_init.data(), 4u, 1);
+    ncnn::Mat weight_cpu(weight_cap, weight_init.data(), 4u, 1);
+
+    ncnn::VkMat acc_gpu;
+    ncnn::VkMat weight_gpu;
+    cmd.record_clone(acc_cpu, acc_gpu, local_opt);
+    cmd.record_clone(weight_cpu, weight_gpu, local_opt);
+    CHECK(!acc_gpu.empty() && !weight_gpu.empty());
+
+    detail::record_clear_acc_weight(cmd, clear_pipe, acc_gpu, acc_elems, weight_gpu, weight_elems);
+
+    ncnn::Mat acc_dl;
+    ncnn::Mat weight_dl;
+    cmd.record_clone(acc_gpu, acc_dl, local_opt);
+    cmd.record_clone(weight_gpu, weight_dl, local_opt);
+    CHECK(cmd.submit_and_wait() == 0);
+    CHECK(acc_dl.data != nullptr && weight_dl.data != nullptr);
+
+    const auto* got_acc = static_cast<const float*>(acc_dl.data);
+    for (int i = 0; i < acc_cap; ++i) {
+        if (i < acc_elems) {
+            CHECK(got_acc[i] == 0.0f);
+        } else {
+            CHECK(got_acc[i] == acc_init[static_cast<size_t>(i)]);
+        }
+    }
+
+    const auto* got_weight = static_cast<const float*>(weight_dl.data);
+    for (int i = 0; i < weight_cap; ++i) {
+        if (i < weight_elems) {
+            CHECK(got_weight[i] == 0.0f);
+        } else {
+            CHECK(got_weight[i] == weight_init[static_cast<size_t>(i)]);
+        }
+    }
+    (void)blob;
+}
+
 void test_float_roundtrip(ncnn::VulkanDevice* vkdev,
                           ncnn::VkAllocator* blob,
                           ncnn::VkAllocator* staging,
@@ -915,6 +970,14 @@ int main() {
     CHECK(norm_quant_pipe != nullptr);
 
     test_stage_input_for_device(vkdev, blob, staging, opt, hwc_to_chw.get(), hwc_u8_to_chw.get());
+
+    const std::pair<int, int> clear_cases[] = {
+        {0, 0},     {0, 1},     {1, 0},     {0, 257},  {257, 0},  {1, 1},      {3, 3},       {3, 5},       {5, 3},
+        {255, 256}, {256, 257}, {257, 255}, {1025, 1}, {1, 1025}, {1025, 257}, {5109, 1703}, {1703, 5109},
+    };
+    for (auto [acc_elems, weight_elems] : clear_cases) {
+        test_clear_acc_weight(vkdev, blob, opt, clear_pipe.get(), acc_elems, weight_elems);
+    }
 
     const std::pair<int, int> dims[] = {
         {1, 1}, {2, 1}, {3, 1}, {4, 1}, {5, 1},

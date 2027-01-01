@@ -116,21 +116,18 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
         size_t submit_memory_budget_mb,
         double avg_tile_pixels
     ) const -> std::string {
-        std::string stream = std::format(
-            "stage={}, initialized={}, model_loaded={}, gpu_layout_ready={}, gpu_u8_ready={},"
-            " gpu_crop_ready={}, gpu_crop_u8_ready={}, gpu_tile_ready={}, pre_u8={}, post_u8={},"
-            " quant_u8={}, fp16_packed={}, fp16_storage={}, fp16_arith={}, int8_storage={},"
-            " cooperative_matrix={}, subgroup_ops={}",
-            stage, initialized_ ? 1 : 0, model_loaded_ ? 1 : 0,
-            gpu_layout_pipeline_ready_ ? 1 : 0, gpu_layout_u8_pipeline_ready_ ? 1 : 0,
-            gpu_crop_pipeline_ready_ ? 1 : 0, gpu_crop_u8_pipeline_ready_ ? 1 : 0,
-            gpu_tile_pipeline_ready_ ? 1 : 0,
-            preproc_hwc_u8_to_chw_ != nullptr ? 1 : 0,
-            postproc_chw_to_hwc_u8_ != nullptr ? 1 : 0,
-            quantize_hwc_to_u8_ != nullptr ? 1 : 0,
-            net_->opt.use_fp16_packed ? 1 : 0, net_->opt.use_fp16_storage ? 1 : 0,
-            net_->opt.use_fp16_arithmetic ? 1 : 0, net_->opt.use_int8_storage ? 1 : 0,
-            net_->opt.use_cooperative_matrix ? 1 : 0, net_->opt.use_subgroup_ops ? 1 : 0);
+        std::string stream =
+            std::format("stage={}, initialized={}, model_loaded={}, gpu_layout_ready={}, gpu_u8_ready={},"
+                        " gpu_crop_ready={}, gpu_crop_u8_ready={}, gpu_tile_ready={}, pre_u8={}, post_u8={},"
+                        " fp16_packed={}, fp16_storage={}, fp16_arith={}, int8_storage={},"
+                        " cooperative_matrix={}, subgroup_ops={}",
+                        stage, initialized_ ? 1 : 0, model_loaded_ ? 1 : 0, gpu_layout_pipeline_ready_ ? 1 : 0,
+                        gpu_layout_u8_pipeline_ready_ ? 1 : 0, gpu_crop_pipeline_ready_ ? 1 : 0,
+                        gpu_crop_u8_pipeline_ready_ ? 1 : 0, gpu_tile_pipeline_ready_ ? 1 : 0,
+                        preproc_hwc_u8_to_chw_ != nullptr ? 1 : 0, postproc_chw_to_hwc_u8_ != nullptr ? 1 : 0,
+                        net_->opt.use_fp16_packed ? 1 : 0, net_->opt.use_fp16_storage ? 1 : 0,
+                        net_->opt.use_fp16_arithmetic ? 1 : 0, net_->opt.use_int8_storage ? 1 : 0,
+                        net_->opt.use_cooperative_matrix ? 1 : 0, net_->opt.use_subgroup_ops ? 1 : 0);
 
         if (vkdev_ != nullptr) {
             stream +=
@@ -648,16 +645,12 @@ std::shared_ptr<ncnn::Pipeline> acquire_custom_pipeline(
 
         preproc_hwc_u8_to_chw_ = detail::acquire_custom_pipeline(
             vkdev_, net_->opt, detail::CustomShader::HwcU8ToChw, detail::kHwcU8ToChwComp, 256, 1, 1);
-        postproc_chw_to_hwc_u8_ = detail::acquire_custom_pipeline(
-            vkdev_, net_->opt, detail::CustomShader::ChwToHwcU8, detail::kChwToHwcU8Comp, 256, 1, 1);
-        quantize_hwc_to_u8_ = detail::acquire_custom_pipeline(
-            vkdev_, net_->opt, detail::CustomShader::HwcFloatToU8, detail::kHwcFloatToU8Comp, 256, 1, 1);
+        postproc_chw_to_hwc_u8_ = detail::acquire_custom_pipeline(vkdev_, net_->opt, detail::CustomShader::ChwToHwcU8,
+                                                                  detail::kChwToHwcU8Comp, 256, 1, 1);
 
-        if (preproc_hwc_u8_to_chw_ == nullptr || postproc_chw_to_hwc_u8_ == nullptr ||
-            quantize_hwc_to_u8_ == nullptr) {
+        if (preproc_hwc_u8_to_chw_ == nullptr || postproc_chw_to_hwc_u8_ == nullptr) {
             preproc_hwc_u8_to_chw_.reset();
             postproc_chw_to_hwc_u8_.reset();
-            quantize_hwc_to_u8_.reset();
         }
 
         return true;
