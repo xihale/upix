@@ -24,6 +24,7 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 class CoordinatorClientSessionGateTest {
@@ -356,6 +357,54 @@ class CoordinatorClientSessionGateTest {
         }
 
         assertEquals(listOf(handle), bridge.closedHandles)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun remoteTaskPersistValidatesBoundsAndReturnsEncodedBytesWithoutWritingStagingFile() {
+        val bridge = FakeNativeSessionBridge(nextHandle = 701L)
+        val client = newConnectedClient(bridge)
+        val task = beginSampleTask(client).getOrThrow()
+
+        val encodedOutput = java.io.ByteArrayOutputStream().use { out ->
+            val bitmap = Bitmap.createBitmap(4, 6, Bitmap.Config.ARGB_8888)
+            try {
+                assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out))
+            } finally {
+                bitmap.recycle()
+            }
+            out.toByteArray()
+        }
+        val missingStagingDir = File(tempFolder.root, "nonexistent_remote_staging")
+        val outputFile = File(missingStagingDir, "sample.png")
+
+        val result = task.persist(encodedOutput, outputFile).getOrThrow()
+
+        assertEquals(outputFile, result.outputFile)
+        assertEquals(2, result.inputWidth)
+        assertEquals(2, result.inputHeight)
+        assertEquals(4, result.outputWidth)
+        assertEquals(6, result.outputHeight)
+        assertTrue("encodedBytes must be populated in memory", result.encodedBytes === encodedOutput)
+        assertFalse("Staging parent directory must not be created", missingStagingDir.exists())
+        assertFalse("Staging file must not be written to disk", outputFile.exists())
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun remoteTaskPersistRejectsUndecodableBytesWithoutCreatingStagingFile() {
+        val bridge = FakeNativeSessionBridge(nextHandle = 702L)
+        val client = newConnectedClient(bridge)
+        val task = beginSampleTask(client).getOrThrow()
+
+        val missingStagingDir = File(tempFolder.root, "invalid_remote_staging")
+        val outputFile = File(missingStagingDir, "bad.png")
+
+        val result = task.persist(byteArrayOf(0x00, 0x01, 0x02, 0x03), outputFile)
+
+        assertTrue("Undecodable bytes must fail persist", result.isFailure)
+        assertFalse("Staging parent directory must not be created", missingStagingDir.exists())
+        assertFalse("Staging file must not be created", outputFile.exists())
     }
 
     private fun newConnectedClient(bridge: FakeNativeSessionBridge): CoordinatorClient {

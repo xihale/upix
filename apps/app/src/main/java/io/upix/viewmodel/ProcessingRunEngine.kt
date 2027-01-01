@@ -49,9 +49,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 // One queued output-commit job: the inference result is either in memory
-// (local direct-byte path) or in a staging file (remote path); the commit
-// (SAF copy / MediaStore insert / filesystem write) runs asynchronously and
-// its bookkeeping is applied at a drain point.
+// (direct-byte path for local and remote runs) or in a staging file
+// (legacy fallback); the commit (SAF copy / MediaStore insert / filesystem
+// write) runs asynchronously and its bookkeeping is applied at a drain point.
 private data class QueuedCommit(
     val item: ResolvedImageInput,
     val outputFile: java.io.File,
@@ -111,7 +111,8 @@ internal class ProcessingRunEngine(
     private val devicePowerMonitor: DevicePowerSource? = null,
     private val localBatchPacingPolicy: LocalBatchPacingPolicy = LocalBatchPacingPolicy(),
     private val gpuIdleReleaseScheduler: GpuIdleReleaseScheduler? = null,
-    private val maxInFlightLocalCommits: Int = DEFAULT_MAX_IN_FLIGHT_LOCAL_COMMITS
+    private val maxInFlightLocalCommits: Int = DEFAULT_MAX_IN_FLIGHT_LOCAL_COMMITS,
+    private val maxInFlightRemoteCommits: Int = DEFAULT_MAX_IN_FLIGHT_REMOTE_COMMITS
 ) {
     @Volatile
     private var activeLocalSession: ImageProcessingSession? = null
@@ -383,14 +384,19 @@ internal class ProcessingRunEngine(
             var remoteSendAheadError: Exception? = null
 
             // 提交（落盘）流水线：commit 是纯文件 IO（SAF copy/MediaStore/
-            // rename），不在 GPU/网络关键路径上。远程与本地路径均将其异步入
-            // 串行通道（Semaphore(1)），成功计数/pending 移除/checkpoint delta
-            // 一并延后到收割点；本地路径额外施加有界在途上限，避免慢存储时
-            // 编码字节在堆上无限积压。批次终态判定前全量收割，保证 checkpoint
-            // 与磁盘一致；取消时仅结算已完成项并立即释放未提交的内存字节缓冲。
+            // rename），不在 GPU/网络关键路径上。远程与本地路径均将校验后的
+            // 编码字节异步入串行通道（Semaphore(1)），成功计数/pending 移除/
+            // checkpoint delta 一并延后到收割点，并统一施加有界在途上限，
+            // 避免慢存储时编码字节在堆上无限积压。批次终态判定前全量收割，
+            // 保证 checkpoint 与磁盘一致；取消时仅结算已完成项并立即释放
+            // 未提交的内存字节缓冲。
             val pendingCommits = mutableListOf<QueuedCommit>()
             val commitLimiter = Semaphore(1)
-            val localCommitCapacity = maxInFlightLocalCommits.coerceAtLeast(1)
+            val commitCapacity = (if (remoteRouting) {
+                maxInFlightRemoteCommits
+            } else {
+                maxInFlightLocalCommits
+            }).coerceAtLeast(1)
             val committedOutputs = LinkedHashSet<String>()
             val committedComparePairs = LinkedHashMap<String, String>()
             var lastCommittedOutputUri: String? = null
@@ -801,7 +807,7 @@ internal class ProcessingRunEngine(
                         break
                     }
                     if (!isActive) {
-                        return@launchRun
+                        throw CancellationException("Processing canceled")
                     }
                     if (!remoteRouting && itemIndex == 0 &&
                         devicePowerMonitor?.sampleBetweenItems() == DevicePowerTier.CRITICAL
@@ -813,11 +819,11 @@ internal class ProcessingRunEngine(
                         )
                         break
                     }
-                    // 先收割上一拍已完成的异步 commit:成功计数/进度及时推进。
-                    // 本地路径同时在下一张推理前执行有界背压，避免编码字节无限积压。
+                    // 先收割上一拍已完成的异步 commit：成功计数/进度及时推进。
+                    // 同时在下一张处理前执行有界背压，避免慢存储时编码字节无限积压。
                     drainCompletedCommits(
                         waitAll = false,
-                        maxRemaining = if (remoteRouting) Int.MAX_VALUE else localCommitCapacity - 1
+                        maxRemaining = commitCapacity - 1
                     )
 
                     if (!remoteRouting && processingSession == null) {
@@ -845,18 +851,12 @@ internal class ProcessingRunEngine(
                         )
                     }
 
-                    // 远程路径需要临时目录承载暂存文件；本地路径直写内存字节，不创建暂存目录。
-                    val outputFile = if (remoteRouting) {
-                        withContext(ioDispatcher) {
-                            batchOutputRepository.outputFileFor(outputDirectory = outputDirectory, input = item)
-                        }
-                    } else {
-                        batchOutputRepository.stagingFileFor(
-                            outputDirectory = outputDirectory,
-                            input = item,
-                            createDirectory = false
-                        )
-                    }
+                    // 远程与本地路径均直写内存字节，仅解析输出文件名，不创建暂存目录。
+                    val outputFile = batchOutputRepository.stagingFileFor(
+                        outputDirectory = outputDirectory,
+                        input = item,
+                        createDirectory = false
+                    )
 
                     val startedAt = System.currentTimeMillis()
                     val currentSession = processingSession
@@ -1023,6 +1023,9 @@ internal class ProcessingRunEngine(
                         val reason = result.exceptionOrNull()?.message
                             ?: stringProvider.getString(R.string.processing_error_unknown_processing)
                         val errText = stringProvider.getString(R.string.processing_error_pc_failed, reason)
+                        // 已推理完成的结果仍尽力提交完再退(成果不因 PC 故障
+                        // 丢弃);它们的成败同样进 failureDetails/checkpoint。
+                        drainCompletedCommits(waitAll = true)
                         recordItemFailure(
                             item = item,
                             outputFile = outputFile,
@@ -1035,19 +1038,46 @@ internal class ProcessingRunEngine(
                             "ProcessingViewModel",
                             "Remote processing failed for ${item.displayName}, aborting batch: $errText"
                         )
-                        // 已推理完成的结果仍尽力提交完再退(成果不因 PC 故障
-                        // 丢弃);它们的成败同样进 failureDetails/checkpoint。
-                        drainCompletedCommits(waitAll = true)
                         break
                     }
                     val elapsedMs = System.currentTimeMillis() - startedAt
                     var localFailedItem: ProcessingFailureDetail? = null
 
                     if (result.isSuccess) {
-                        if (remoteRouting) {
-                            // 远程路径:commit 异步入串行通道,与 PC 推理/
-                            // 收流重叠;记账延后到收割点(循环头/终态前)。
-                            val queued = QueuedCommit(
+                        // 校验后的编码字节直交有界异步串行提交通道，与下一张推理/
+                        // 收流重叠；提交完成或取消后立即释放字节数组引用。
+                        // 若未携带 encodedBytes（兼容旧的暂存文件回退路径），则走 commitOutput。
+                        val encodedBytes = result.getOrNull()?.encodedBytes
+                        val queued = if (encodedBytes != null) {
+                            val payloadRef = AtomicReference<ByteArray?>(encodedBytes)
+                            val releasedMessage = if (remoteRouting) {
+                                "Remote output payload released"
+                            } else {
+                                "Local output payload released"
+                            }
+                            QueuedCommit(
+                                item = item,
+                                outputFile = outputFile,
+                                elapsedMs = elapsedMs,
+                                releasePayload = { payloadRef.set(null) },
+                                job = async(ioDispatcher) {
+                                    try {
+                                        commitLimiter.withPermit {
+                                            val bytes = payloadRef.getAndSet(null)
+                                                ?: throw CancellationException(releasedMessage)
+                                            batchOutputRepository.commitOutputBytes(
+                                                outputDirectory = outputDirectory,
+                                                input = item,
+                                                encodedBytes = bytes
+                                            )
+                                        }
+                                    } finally {
+                                        payloadRef.set(null)
+                                    }
+                                }
+                            )
+                        } else {
+                            QueuedCommit(
                                 item = item,
                                 outputFile = outputFile,
                                 elapsedMs = elapsedMs,
@@ -1061,52 +1091,8 @@ internal class ProcessingRunEngine(
                                     }
                                 }
                             )
-                            pendingCommits.add(queued)
-                        } else {
-                            // 本地路径:校验后的编码字节直交有界异步串行提交通道,
-                            // 与下一张推理重叠;提交完成或取消后立即释放字节数组引用。
-                            val encodedBytes = result.getOrNull()?.encodedBytes
-                            val queued = if (encodedBytes != null) {
-                                val payloadRef = AtomicReference<ByteArray?>(encodedBytes)
-                                QueuedCommit(
-                                    item = item,
-                                    outputFile = outputFile,
-                                    elapsedMs = elapsedMs,
-                                    releasePayload = { payloadRef.set(null) },
-                                    job = async(ioDispatcher) {
-                                        try {
-                                            commitLimiter.withPermit {
-                                                val bytes = payloadRef.getAndSet(null)
-                                                    ?: throw CancellationException("Local output payload released")
-                                                batchOutputRepository.commitOutputBytes(
-                                                    outputDirectory = outputDirectory,
-                                                    input = item,
-                                                    encodedBytes = bytes
-                                                )
-                                            }
-                                        } finally {
-                                            payloadRef.set(null)
-                                        }
-                                    }
-                                )
-                            } else {
-                                QueuedCommit(
-                                    item = item,
-                                    outputFile = outputFile,
-                                    elapsedMs = elapsedMs,
-                                    job = async(ioDispatcher) {
-                                        commitLimiter.withPermit {
-                                            batchOutputRepository.commitOutput(
-                                                outputDirectory = outputDirectory,
-                                                input = item,
-                                                outputFile = outputFile
-                                            )
-                                        }
-                                    }
-                                )
-                            }
-                            pendingCommits.add(queued)
                         }
+                        pendingCommits.add(queued)
                     } else {
                         val errText = result.exceptionOrNull()?.message
                             ?: stringProvider.getString(R.string.processing_error_unknown_processing)
@@ -1766,9 +1752,10 @@ internal class ProcessingRunEngine(
         modelName: String,
         ahead: Boolean
     ): Result<CoordinatorClient.RemoteTask> {
-        val outputFile = batchOutputRepository.outputFileFor(
+        val outputFile = batchOutputRepository.stagingFileFor(
             outputDirectory = outputDirectory,
-            input = input
+            input = input,
+            createDirectory = false
         )
         val outputFormat = outputFormatFor(outputFile)
         val client = coordinatorClient!!
@@ -1855,5 +1842,6 @@ internal class ProcessingRunEngine(
         private const val DISTRIBUTED_TILE_SIZE = 0
         private const val DISTRIBUTED_TILE_OVERLAP = 16
         internal const val DEFAULT_MAX_IN_FLIGHT_LOCAL_COMMITS = 2
+        internal const val DEFAULT_MAX_IN_FLIGHT_REMOTE_COMMITS = DEFAULT_MAX_IN_FLIGHT_LOCAL_COMMITS
     }
 }
