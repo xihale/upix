@@ -42,14 +42,33 @@ export function mountQueue({ host, store, actions }) {
     title: t('queue.navHintTitle'),
     'aria-hidden': 'true',
   }, '[ ]');
+  const scrollEl = h('div', { class: 'q-scroll' }, list, addTile, addFolderTile);
   host.append(
-    h('div', { class: 'q-scroll' }, list, addTile, addFolderTile),
+    scrollEl,
     h('div', { class: 'q-actions' }, summary, navHint, clearBtn));
 
   const UNSET = Symbol('unset');
   const cache = new Map();
   const selectButtons = new Set();
+  const observedIds = new WeakMap();
   let currentTabTarget = null;
+  const thumbObserver = typeof globalThis.IntersectionObserver === 'function'
+    ? new globalThis.IntersectionObserver(
+      (entries) => {
+        const visibleIds = [];
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const id = observedIds.get(entry.target);
+          if (id != null) {
+            visibleIds.push(id);
+            thumbObserver.unobserve(entry.target);
+          }
+        }
+        if (visibleIds.length) actions.requestThumbnails?.(visibleIds);
+      },
+      { root: scrollEl, rootMargin: '0px 240px 0px 240px', threshold: 0.01 },
+    )
+    : null;
 
   function orderedSelectButtons() {
     return store.get().queue.map(item => cache.get(item.id)?.select).filter(Boolean);
@@ -117,6 +136,14 @@ export function mountQueue({ host, store, actions }) {
     select.tabIndex = -1;
     selectButtons.add(select);
     const el = h('li', { class: 'q-item' }, select, retry, rm, bar.el);
+    if (!item.thumbUrl && !item.thumbFailed) {
+      if (thumbObserver) {
+        observedIds.set(el, item.id);
+        thumbObserver.observe(el);
+      } else {
+        actions.requestThumbnails?.([item.id]);
+      }
+    }
     let lastItem = UNSET;
     let lastIsActive = UNSET;
     let lastRunning = UNSET;
@@ -132,6 +159,8 @@ export function mountQueue({ host, store, actions }) {
           || state.locale !== lastLocale;
       },
       dispose() {
+        thumbObserver?.unobserve(el);
+        observedIds.delete(el);
         selectButtons.delete(select);
         if (currentTabTarget === select) currentTabTarget = null;
       },
@@ -152,6 +181,7 @@ export function mountQueue({ host, store, actions }) {
         lastLocale = locale;
         const st = STATUS[next.status] ?? STATUS.queued;
         const stLabel = t(st.key);
+        if (next.thumbUrl || next.thumbFailed) thumbObserver?.unobserve(el);
         const thumbSrc = next.thumbUrl || (next.thumbFailed || next.thumbUrl === undefined ? next.url : '');
         if (thumbSrc) {
           if (thumb.dataset.src !== thumbSrc) { thumb.dataset.src = thumbSrc; thumb.src = thumbSrc; }
