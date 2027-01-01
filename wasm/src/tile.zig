@@ -4,6 +4,10 @@
 
 const std = @import("std");
 
+const Vec4 = @Vector(4, f32);
+const U8x4 = @Vector(4, u8);
+const U32x4 = @Vector(4, u32);
+
 pub const TileRegion = struct {
     x: u32,
     y: u32,
@@ -119,13 +123,41 @@ pub fn extractTileU8(
     if (out_f32.len < rw * rh * dst_c) return;
 
     const copy_c = @min(src_c, dst_c);
+    const inv255_v: Vec4 = @splat(inv255);
     for (0..rh) |y| {
         const src_idx = ((@as(usize, region.y) + y) * img_w + @as(usize, region.x)) * src_c;
         const dst_idx = y * rw * dst_c;
         if (src_c == dst_c) {
             const cw = rw * dst_c;
-            for (0..cw) |c| {
+            var c: usize = 0;
+            while (c + 4 <= cw) : (c += 4) {
+                const raw: U8x4 = image_data[src_idx + c ..][0..4].*;
+                const vf: Vec4 = @floatFromInt(@as(U32x4, raw));
+                out_f32[dst_idx + c ..][0..4].* = vf * inv255_v;
+            }
+            while (c < cw) : (c += 1) {
                 out_f32[dst_idx + c] = @as(f32, @floatFromInt(image_data[src_idx + c])) * inv255;
+            }
+        } else if (src_c == 4 and dst_c == 3) {
+            var x: usize = 0;
+            while (x + 4 <= rw) : (x += 4) {
+                const s = src_idx + x * 4;
+                const d = dst_idx + x * 3;
+                const p0: Vec4 = @as(Vec4, @floatFromInt(@as(U32x4, @as(U8x4, image_data[s..][0..4].*)))) * inv255_v;
+                const p1: Vec4 = @as(Vec4, @floatFromInt(@as(U32x4, @as(U8x4, image_data[s + 4 ..][0..4].*)))) * inv255_v;
+                const p2: Vec4 = @as(Vec4, @floatFromInt(@as(U32x4, @as(U8x4, image_data[s + 8 ..][0..4].*)))) * inv255_v;
+                const p3: Vec4 = @as(Vec4, @floatFromInt(@as(U32x4, @as(U8x4, image_data[s + 12 ..][0..4].*)))) * inv255_v;
+
+                out_f32[d..][0..4].* = @shuffle(f32, p0, p1, [4]i32{ 0, 1, 2, ~@as(i32, 0) });
+                out_f32[d + 4 ..][0..4].* = @shuffle(f32, p1, p2, [4]i32{ 1, 2, ~@as(i32, 0), ~@as(i32, 1) });
+                out_f32[d + 8 ..][0..4].* = @shuffle(f32, p2, p3, [4]i32{ 2, ~@as(i32, 0), ~@as(i32, 1), ~@as(i32, 2) });
+            }
+            while (x < rw) : (x += 1) {
+                const s = src_idx + x * 4;
+                const d = dst_idx + x * 3;
+                out_f32[d] = @as(f32, @floatFromInt(image_data[s])) * inv255;
+                out_f32[d + 1] = @as(f32, @floatFromInt(image_data[s + 1])) * inv255;
+                out_f32[d + 2] = @as(f32, @floatFromInt(image_data[s + 2])) * inv255;
             }
         } else {
             for (0..rw) |x| {
@@ -197,27 +229,29 @@ pub fn blendTileWithScratch(
     const has_bottom_neighbor = out_y + out_h < @as(u32, @intCast(out_img_h));
 
     if (scaled_overlap <= 0) {
+        const ones: Vec4 = @splat(1.0);
+        const row_floats = out_w_usize * ch_usize;
         for (0..out_h_usize) |y| {
             const row_pixel = (@as(usize, out_y) + y) * out_img_w + @as(usize, out_x);
-            const src_row = tile_data[y * out_w_usize * ch_usize .. (y + 1) * out_w_usize * ch_usize];
+            const src_row = tile_data[y * row_floats .. (y + 1) * row_floats];
             const dst_row = output_data[row_pixel * ch_usize .. (row_pixel + out_w_usize) * ch_usize];
             const w_row = weight_data[row_pixel .. row_pixel + out_w_usize];
-            if (ch_usize == 3) {
-                for (0..out_w_usize) |x| {
-                    const b = x * 3;
-                    dst_row[b] += src_row[b];
-                    dst_row[b + 1] += src_row[b + 1];
-                    dst_row[b + 2] += src_row[b + 2];
-                    w_row[x] += 1.0;
-                }
-            } else {
-                for (0..out_w_usize) |x| {
-                    const b = x * ch_usize;
-                    for (0..ch_usize) |c| {
-                        dst_row[b + c] += src_row[b + c];
-                    }
-                    w_row[x] += 1.0;
-                }
+            var i: usize = 0;
+            while (i + 4 <= row_floats) : (i += 4) {
+                const d: Vec4 = dst_row[i..][0..4].*;
+                const s: Vec4 = src_row[i..][0..4].*;
+                dst_row[i..][0..4].* = d + s;
+            }
+            while (i < row_floats) : (i += 1) {
+                dst_row[i] += src_row[i];
+            }
+            var x: usize = 0;
+            while (x + 4 <= out_w_usize) : (x += 4) {
+                const wv: Vec4 = w_row[x..][0..4].*;
+                w_row[x..][0..4].* = wv + ones;
+            }
+            while (x < out_w_usize) : (x += 1) {
+                w_row[x] += 1.0;
             }
         }
         return;
@@ -256,17 +290,53 @@ pub fn blendTileWithScratch(
 
     for (0..out_h_usize) |y| {
         const yw = y_weight[y];
+        const yw_v: Vec4 = @splat(yw);
         const row_pixel = (@as(usize, out_y) + y) * out_img_w + @as(usize, out_x);
         const src_row = tile_data[y * out_w_usize * ch_usize .. (y + 1) * out_w_usize * ch_usize];
         const dst_row = output_data[row_pixel * ch_usize .. (row_pixel + out_w_usize) * ch_usize];
         const w_row = weight_data[row_pixel .. row_pixel + out_w_usize];
         if (ch_usize == 3) {
-            for (0..out_w_usize) |x| {
+            var x: usize = 0;
+            while (x + 4 <= out_w_usize) : (x += 4) {
+                const xw: Vec4 = x_weight[x..][0..4].*;
+                const w: Vec4 = xw * yw_v;
+                w_row[x..][0..4].* = @as(Vec4, w_row[x..][0..4].*) + w;
+
+                const wv0 = @shuffle(f32, w, undefined, [4]i32{ 0, 0, 0, 1 });
+                const wv1 = @shuffle(f32, w, undefined, [4]i32{ 1, 1, 2, 2 });
+                const wv2 = @shuffle(f32, w, undefined, [4]i32{ 2, 3, 3, 3 });
+
+                const b = x * 3;
+                dst_row[b..][0..4].* = @as(Vec4, dst_row[b..][0..4].*) + @as(Vec4, src_row[b..][0..4].*) * wv0;
+                dst_row[b + 4 ..][0..4].* = @as(Vec4, dst_row[b + 4 ..][0..4].*) + @as(Vec4, src_row[b + 4 ..][0..4].*) * wv1;
+                dst_row[b + 8 ..][0..4].* = @as(Vec4, dst_row[b + 8 ..][0..4].*) + @as(Vec4, src_row[b + 8 ..][0..4].*) * wv2;
+            }
+            while (x < out_w_usize) : (x += 1) {
                 const weight = x_weight[x] * yw;
                 const b = x * 3;
                 dst_row[b] += src_row[b] * weight;
                 dst_row[b + 1] += src_row[b + 1] * weight;
                 dst_row[b + 2] += src_row[b + 2] * weight;
+                w_row[x] += weight;
+            }
+        } else if (ch_usize == 4) {
+            var x: usize = 0;
+            while (x + 4 <= out_w_usize) : (x += 4) {
+                const xw: Vec4 = x_weight[x..][0..4].*;
+                const w: Vec4 = xw * yw_v;
+                w_row[x..][0..4].* = @as(Vec4, w_row[x..][0..4].*) + w;
+                const b = x * 4;
+                inline for (0..4) |p| {
+                    const wp: Vec4 = @splat(w[p]);
+                    const off = b + p * 4;
+                    dst_row[off..][0..4].* = @as(Vec4, dst_row[off..][0..4].*) + @as(Vec4, src_row[off..][0..4].*) * wp;
+                }
+            }
+            while (x < out_w_usize) : (x += 1) {
+                const weight = x_weight[x] * yw;
+                const wp: Vec4 = @splat(weight);
+                const b = x * 4;
+                dst_row[b..][0..4].* = @as(Vec4, dst_row[b..][0..4].*) + @as(Vec4, src_row[b..][0..4].*) * wp;
                 w_row[x] += weight;
             }
         } else {
@@ -352,8 +422,37 @@ pub fn finalizeBlendU8(
 ) void {
     if (pixel_count == 0 or model_channels == 0 or out_channels == 0) return;
 
+    const eps_v: Vec4 = @splat(1e-6);
+    const one_v: Vec4 = @splat(1.0);
+    const zero_v: Vec4 = @splat(0.0);
+    const max_v: Vec4 = @splat(255.0);
+    const half_v: Vec4 = @splat(0.5);
+
     if (model_channels == 3 and out_channels == 3) {
-        for (0..pixel_count) |p| {
+        var p: usize = 0;
+        while (p + 4 <= pixel_count) : (p += 4) {
+            const wv: Vec4 = weights[p..][0..4].*;
+            const valid = wv > eps_v;
+            const safe_w = @select(f32, valid, wv, one_v);
+            const scale_v = @select(f32, valid, max_v / safe_w, zero_v);
+
+            const sv0 = @shuffle(f32, scale_v, undefined, [4]i32{ 0, 0, 0, 1 });
+            const sv1 = @shuffle(f32, scale_v, undefined, [4]i32{ 1, 1, 2, 2 });
+            const sv2 = @shuffle(f32, scale_v, undefined, [4]i32{ 2, 3, 3, 3 });
+
+            const b = p * 3;
+            const c0 = @min(@max(@as(Vec4, accum[b..][0..4].*) * sv0, zero_v), max_v) + half_v;
+            const c1 = @min(@max(@as(Vec4, accum[b + 4 ..][0..4].*) * sv1, zero_v), max_v) + half_v;
+            const c2 = @min(@max(@as(Vec4, accum[b + 8 ..][0..4].*) * sv2, zero_v), max_v) + half_v;
+
+            const q0: U8x4 = @truncate(@as(U32x4, @intFromFloat(c0)));
+            const q1: U8x4 = @truncate(@as(U32x4, @intFromFloat(c1)));
+            const q2: U8x4 = @truncate(@as(U32x4, @intFromFloat(c2)));
+            out_u8[b..][0..4].* = q0;
+            out_u8[b + 4 ..][0..4].* = q1;
+            out_u8[b + 8 ..][0..4].* = q2;
+        }
+        while (p < pixel_count) : (p += 1) {
             const w = weights[p];
             const scale: f32 = if (w > 1e-6) 255.0 / w else 0.0;
             const b = p * 3;
@@ -366,7 +465,30 @@ pub fn finalizeBlendU8(
 
     if (model_channels == 3 and out_channels == 4) {
         if (alpha_plane) |alpha| {
-            for (0..pixel_count) |p| {
+            var p: usize = 0;
+            while (p + 4 <= pixel_count) : (p += 4) {
+                const wv: Vec4 = weights[p..][0..4].*;
+                const valid = wv > eps_v;
+                const safe_w = @select(f32, valid, wv, one_v);
+                const scale_v = @select(f32, valid, max_v / safe_w, zero_v);
+
+                const sv0 = @shuffle(f32, scale_v, undefined, [4]i32{ 0, 0, 0, 1 });
+                const sv1 = @shuffle(f32, scale_v, undefined, [4]i32{ 1, 1, 2, 2 });
+                const sv2 = @shuffle(f32, scale_v, undefined, [4]i32{ 2, 3, 3, 3 });
+
+                const sb = p * 3;
+                const db = p * 4;
+                const q0: U8x4 = @truncate(@as(U32x4, @intFromFloat(@min(@max(@as(Vec4, accum[sb..][0..4].*) * sv0, zero_v), max_v) + half_v)));
+                const q1: U8x4 = @truncate(@as(U32x4, @intFromFloat(@min(@max(@as(Vec4, accum[sb + 4 ..][0..4].*) * sv1, zero_v), max_v) + half_v)));
+                const q2: U8x4 = @truncate(@as(U32x4, @intFromFloat(@min(@max(@as(Vec4, accum[sb + 8 ..][0..4].*) * sv2, zero_v), max_v) + half_v)));
+                const av: U8x4 = alpha[p..][0..4].*;
+
+                out_u8[db..][0..4].* = .{ q0[0], q0[1], q0[2], av[0] };
+                out_u8[db + 4 ..][0..4].* = .{ q0[3], q1[0], q1[1], av[1] };
+                out_u8[db + 8 ..][0..4].* = .{ q1[2], q1[3], q2[0], av[2] };
+                out_u8[db + 12 ..][0..4].* = .{ q2[1], q2[2], q2[3], av[3] };
+            }
+            while (p < pixel_count) : (p += 1) {
                 const w = weights[p];
                 const scale: f32 = if (w > 1e-6) 255.0 / w else 0.0;
                 const sb = p * 3;
@@ -377,7 +499,29 @@ pub fn finalizeBlendU8(
                 out_u8[db + 3] = alpha[p];
             }
         } else {
-            for (0..pixel_count) |p| {
+            var p: usize = 0;
+            while (p + 4 <= pixel_count) : (p += 4) {
+                const wv: Vec4 = weights[p..][0..4].*;
+                const valid = wv > eps_v;
+                const safe_w = @select(f32, valid, wv, one_v);
+                const scale_v = @select(f32, valid, max_v / safe_w, zero_v);
+
+                const sv0 = @shuffle(f32, scale_v, undefined, [4]i32{ 0, 0, 0, 1 });
+                const sv1 = @shuffle(f32, scale_v, undefined, [4]i32{ 1, 1, 2, 2 });
+                const sv2 = @shuffle(f32, scale_v, undefined, [4]i32{ 2, 3, 3, 3 });
+
+                const sb = p * 3;
+                const db = p * 4;
+                const q0: U8x4 = @truncate(@as(U32x4, @intFromFloat(@min(@max(@as(Vec4, accum[sb..][0..4].*) * sv0, zero_v), max_v) + half_v)));
+                const q1: U8x4 = @truncate(@as(U32x4, @intFromFloat(@min(@max(@as(Vec4, accum[sb + 4 ..][0..4].*) * sv1, zero_v), max_v) + half_v)));
+                const q2: U8x4 = @truncate(@as(U32x4, @intFromFloat(@min(@max(@as(Vec4, accum[sb + 8 ..][0..4].*) * sv2, zero_v), max_v) + half_v)));
+
+                out_u8[db..][0..4].* = .{ q0[0], q0[1], q0[2], 255 };
+                out_u8[db + 4 ..][0..4].* = .{ q0[3], q1[0], q1[1], 255 };
+                out_u8[db + 8 ..][0..4].* = .{ q1[2], q1[3], q2[0], 255 };
+                out_u8[db + 12 ..][0..4].* = .{ q2[1], q2[2], q2[3], 255 };
+            }
+            while (p < pixel_count) : (p += 1) {
                 const w = weights[p];
                 const scale: f32 = if (w > 1e-6) 255.0 / w else 0.0;
                 const sb = p * 3;
@@ -511,5 +655,210 @@ test "blendTile and finalizeBlendU8 reconstruct constant image with overlap" {
         try testing.expectEqual(@as(u8, 128), out_u8[p * 4 + 1]);
         try testing.expectEqual(@as(u8, 200), out_u8[p * 4 + 2]);
         try testing.expectEqual(@as(u8, 77), out_u8[p * 4 + 3]);
+    }
+}
+
+test "extractTileU8 SIMD matches scalar across aligned and odd widths" {
+    const testing = std.testing;
+    const widths = [_]u32{ 1, 2, 3, 4, 5, 7, 8, 13 };
+    const inv255: f32 = 1.0 / 255.0;
+
+    for (widths) |tw| {
+        const img_w: i32 = @intCast(tw + 3);
+        const img_h: usize = 3;
+        const img_w_u: usize = @intCast(img_w);
+
+        // Contiguous RGB (3 -> 3)
+        {
+            const img = try testing.allocator.alloc(u8, img_w_u * img_h * 3);
+            defer testing.allocator.free(img);
+            for (img, 0..) |*v, i| v.* = @intCast((i * 37 + 11) % 256);
+
+            const reg = TileRegion{ .x = 1, .y = 1, .width = tw, .height = 2, .overlap = 0 };
+            const out = try extractTileU8Alloc(testing.allocator, img, img_w, 3, 3, reg);
+            defer testing.allocator.free(out);
+
+            for (0..2) |y| {
+                for (0..@as(usize, tw) * 3) |c| {
+                    const src_i = ((1 + y) * img_w_u + 1) * 3 + c;
+                    const expected = @as(f32, @floatFromInt(img[src_i])) * inv255;
+                    try testing.expectEqual(expected, out[y * tw * 3 + c]);
+                }
+            }
+        }
+
+        // RGBA -> RGB (4 -> 3)
+        {
+            const img = try testing.allocator.alloc(u8, img_w_u * img_h * 4);
+            defer testing.allocator.free(img);
+            for (img, 0..) |*v, i| v.* = @intCast((i * 53 + 7) % 256);
+
+            const reg = TileRegion{ .x = 2, .y = 0, .width = tw, .height = 2, .overlap = 0 };
+            const out = try extractTileU8Alloc(testing.allocator, img, img_w, 4, 3, reg);
+            defer testing.allocator.free(out);
+
+            for (0..2) |y| {
+                for (0..@as(usize, tw)) |x| {
+                    const s = (y * img_w_u + (2 + x)) * 4;
+                    const d = (y * tw + x) * 3;
+                    for (0..3) |c| {
+                        const expected = @as(f32, @floatFromInt(img[s + c])) * inv255;
+                        try testing.expectEqual(expected, out[d + c]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "blendTileWithScratch SIMD matches scalar for 3ch and 4ch with zero and positive overlap" {
+    const testing = std.testing;
+    const widths = [_]u32{ 1, 3, 4, 5, 7, 11 };
+    const overlaps = [_]i32{ 0, 2 };
+    const channel_counts = [_]i32{ 3, 4 };
+
+    for (channel_counts) |ch| {
+        const ch_u: usize = @intCast(ch);
+        for (overlaps) |ov| {
+            for (widths) |tw| {
+                const out_w: i32 = @intCast(tw + 2);
+                const out_h: i32 = 5;
+                const out_px: usize = @intCast(out_w * out_h);
+                const reg = TileRegion{ .x = 1, .y = 1, .width = tw, .height = 3, .overlap = @intCast(ov) };
+
+                const tile = try testing.allocator.alloc(f32, @as(usize, tw) * 3 * ch_u);
+                defer testing.allocator.free(tile);
+                for (tile, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 29 + 5) % 256)) / 255.0;
+
+                const accum = try testing.allocator.alloc(f32, out_px * ch_u);
+                defer testing.allocator.free(accum);
+                @memset(accum, 0.25);
+                const weights = try testing.allocator.alloc(f32, out_px);
+                defer testing.allocator.free(weights);
+                @memset(weights, 0.5);
+
+                try blendTile(testing.allocator, tile, accum, weights, out_w, out_h, ch, reg, 1, ov);
+
+                // Compute scalar reference
+                const ref_accum = try testing.allocator.alloc(f32, out_px * ch_u);
+                defer testing.allocator.free(ref_accum);
+                @memset(ref_accum, 0.25);
+                const ref_weights = try testing.allocator.alloc(f32, out_px);
+                defer testing.allocator.free(ref_weights);
+                @memset(ref_weights, 0.5);
+
+                const ov_x: u32 = if (ov > 0) @min(@as(u32, @intCast(ov)), tw) else 0;
+                const ov_y: u32 = if (ov > 0) @min(@as(u32, @intCast(ov)), 3) else 0;
+                const inv_ov_x: f32 = if (ov_x > 0) 1.0 / @as(f32, @floatFromInt(ov_x)) else 0.0;
+                const inv_ov_y: f32 = if (ov_y > 0) 1.0 / @as(f32, @floatFromInt(ov_y)) else 0.0;
+
+                for (0..3) |y| {
+                    var wy: f32 = 1.0;
+                    if (ov_y > 0) {
+                        const yu: u32 = @intCast(y);
+                        if (yu < ov_y) {
+                            wy = @as(f32, @floatFromInt(yu + 1)) * inv_ov_y;
+                        } else if (yu >= 3 - ov_y) {
+                            wy = @as(f32, @floatFromInt(3 - yu)) * inv_ov_y;
+                        }
+                        wy = wy * wy;
+                    }
+                    for (0..tw) |x| {
+                        var wx: f32 = 1.0;
+                        if (ov_x > 0) {
+                            const xu: u32 = @intCast(x);
+                            if (xu < ov_x) {
+                                wx = @as(f32, @floatFromInt(xu + 1)) * inv_ov_x;
+                            } else if (xu >= tw - ov_x) {
+                                wx = @as(f32, @floatFromInt(tw - xu)) * inv_ov_x;
+                            }
+                            wx = wx * wx;
+                        }
+                        const w = if (ov <= 0) @as(f32, 1.0) else wx * wy;
+                        const dst_px = (1 + y) * @as(usize, @intCast(out_w)) + (1 + x);
+                        const src_b = (y * tw + x) * ch_u;
+                        const dst_b = dst_px * ch_u;
+                        for (0..ch_u) |c| {
+                            ref_accum[dst_b + c] += tile[src_b + c] * w;
+                        }
+                        ref_weights[dst_px] += w;
+                    }
+                }
+
+                for (ref_accum, accum) |r, a| {
+                    try testing.expectApproxEqAbs(r, a, 1e-6);
+                }
+                for (ref_weights, weights) |r, a| {
+                    try testing.expectApproxEqAbs(r, a, 1e-6);
+                }
+            }
+        }
+    }
+}
+
+test "finalizeBlendU8 SIMD matches scalar across odd pixel counts and clamping edges" {
+    const testing = std.testing;
+    const counts = [_]usize{ 1, 3, 4, 5, 7, 13 };
+
+    for (counts) |px| {
+        const accum = try testing.allocator.alloc(f32, px * 3);
+        defer testing.allocator.free(accum);
+        const weights = try testing.allocator.alloc(f32, px);
+        defer testing.allocator.free(weights);
+        const alpha = try testing.allocator.alloc(u8, px);
+        defer testing.allocator.free(alpha);
+
+        for (0..px) |p| {
+            // Exercise zero weight, normal weights, negative values, and >1.0 overflow.
+            weights[p] = if (p == 0) 0.0 else 0.5 + @as(f32, @floatFromInt(p % 5)) * 0.35;
+            accum[p * 3 + 0] = -0.25 * weights[p];
+            accum[p * 3 + 1] = (@as(f32, @floatFromInt((p * 47) % 256)) / 255.0) * weights[p];
+            accum[p * 3 + 2] = 1.4 * weights[p];
+            alpha[p] = @intCast((p * 31 + 17) % 256);
+        }
+
+        // 3 -> 3
+        {
+            const out = try testing.allocator.alloc(u8, px * 3);
+            defer testing.allocator.free(out);
+            finalizeBlendU8(accum, weights, null, out, px, 3, 3);
+            for (0..px) |p| {
+                const w = weights[p];
+                const scale: f32 = if (w > 1e-6) 255.0 / w else 0.0;
+                for (0..3) |c| {
+                    try testing.expectEqual(clamp255ToU8(accum[p * 3 + c] * scale), out[p * 3 + c]);
+                }
+            }
+        }
+
+        // 3 -> 4 with alpha plane
+        {
+            const out = try testing.allocator.alloc(u8, px * 4);
+            defer testing.allocator.free(out);
+            finalizeBlendU8(accum, weights, alpha, out, px, 3, 4);
+            for (0..px) |p| {
+                const w = weights[p];
+                const scale: f32 = if (w > 1e-6) 255.0 / w else 0.0;
+                for (0..3) |c| {
+                    try testing.expectEqual(clamp255ToU8(accum[p * 3 + c] * scale), out[p * 4 + c]);
+                }
+                try testing.expectEqual(alpha[p], out[p * 4 + 3]);
+            }
+        }
+
+        // 3 -> 4 without alpha plane (opaque 255)
+        {
+            const out = try testing.allocator.alloc(u8, px * 4);
+            defer testing.allocator.free(out);
+            finalizeBlendU8(accum, weights, null, out, px, 3, 4);
+            for (0..px) |p| {
+                const w = weights[p];
+                const scale: f32 = if (w > 1e-6) 255.0 / w else 0.0;
+                for (0..3) |c| {
+                    try testing.expectEqual(clamp255ToU8(accum[p * 3 + c] * scale), out[p * 4 + c]);
+                }
+                try testing.expectEqual(@as(u8, 255), out[p * 4 + 3]);
+            }
+        }
     }
 }

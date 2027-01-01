@@ -620,9 +620,47 @@ export class UpixWasmBridge {
       if (rc !== 0) throw new Error(this.readLastError());
       return new Float32Array(this.memory.buffer, tilePtr, outLen);
     };
+    const scaleChannel = (channelOffset, dstW, dstH) => {
+      if (disposed) {
+        throw new Error('Cannot scale channel on a disposed pinned image');
+      }
+      if (channelOffset < 0 || channelOffset >= srcChannels) {
+        throw new Error(`Invalid channel offset ${channelOffset} for srcChannels=${srcChannels}`);
+      }
+      if (typeof this.exports.upix_bicubic_scale_channel_u8 === 'function') {
+        const dstBytes = dstW * dstH;
+        const dstPtr = this.exports.upix_alloc(dstBytes) >>> 0;
+        if (!dstPtr) {
+          throw new Error(t('runtime.wasmAlphaScaleAllocFailed'));
+        }
+        try {
+          this.exports.upix_bicubic_scale_channel_u8(
+            alloc.ptr,
+            width,
+            height,
+            srcChannels,
+            channelOffset,
+            dstPtr,
+            dstW,
+            dstH,
+          );
+          return new Uint8Array(this.memory.buffer, dstPtr, dstBytes).slice();
+        } finally {
+          this.free(dstPtr, dstBytes);
+        }
+      }
+      const srcPx = width * height;
+      const channelIn = new Uint8Array(srcPx);
+      const srcView = new Uint8Array(this.memory.buffer, alloc.ptr, srcPx * srcChannels);
+      for (let i = 0; i < srcPx; i += 1) {
+        channelIn[i] = srcView[i * srcChannels + channelOffset];
+      }
+      return this.bicubicScaleU8(channelIn, width, height, dstW, dstH);
+    };
     return {
       extractTileView,
       extractTile: (region, dstChannels) => extractTileView(region, dstChannels).slice(),
+      scaleChannel,
       dispose: () => {
         if (!disposed) {
           disposed = true;

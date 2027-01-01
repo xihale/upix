@@ -3052,27 +3052,19 @@ pub fn processImageU8Single(
     var alpha_out: ?[]u8 = null;
     defer if (alpha_out) |a| allocator.free(a);
     if (alpha_split) {
-        const px_in = iw_u * ih_u;
-        const alpha_src = try allocator.alloc(u8, px_in);
-        defer allocator.free(alpha_src);
-        for (0..px_in) |i| {
-            alpha_src[i] = input_data[i * 4 + 3];
-        }
         const alpha_dst = try allocator.alloc(u8, out_px);
         errdefer allocator.free(alpha_dst);
-        if (scale == 1) {
-            @memcpy(alpha_dst, alpha_src);
-        } else {
-            try bicubic.bicubicScaleU8(
-                allocator,
-                alpha_src,
-                @intCast(input_width),
-                @intCast(input_height),
-                alpha_dst,
-                @intCast(out_w),
-                @intCast(out_h),
-            );
-        }
+        try bicubic.bicubicScaleChannelU8(
+            allocator,
+            input_data,
+            @intCast(input_width),
+            @intCast(input_height),
+            4,
+            3,
+            alpha_dst,
+            @intCast(out_w),
+            @intCast(out_h),
+        );
         alpha_out = alpha_dst;
     }
 
