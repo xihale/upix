@@ -20,6 +20,11 @@ AppState::AppState(std::string custom_prefs_path)
     initRuntime();
 }
 
+AppState::AppState(std::string custom_prefs_path, TestHooks hooks)
+    : prefs_path_(std::move(custom_prefs_path)), test_hooks_(std::move(hooks)) {
+    initRuntime();
+}
+
 void AppState::initRuntime() {
 #ifdef UPIX_VERSION
     snap_.version = UPIX_VERSION;
@@ -64,30 +69,7 @@ void AppState::initRuntime() {
         return;
     }
 
-    refreshModels();
-    refreshDaemonStatus();
-
-    const int initPort = snap_.host.port;
-    spawnWorker([this, initPort](std::shared_ptr<std::atomic<bool>> alive) {
-        try {
-            auto id = upix::IdentityKey::load_or_create(upix::default_identity_path());
-            auto card = upix::build_connection_card(static_cast<uint16_t>(initPort), id.public_key());
-            std::vector<TrustedDeviceItem> trusted;
-            {
-                std::lock_guard<std::mutex> tlk(trust_file_mtx_);
-                trusted = detail::loadTrustedDevicesFromDisk();
-            }
-            if (!alive->load(std::memory_order_acquire)) return;
-            post([this, fp = std::move(card.fingerprint), ips = std::move(card.addresses),
-                  trusted = std::move(trusted)]() mutable {
-                if (snap_.host.fingerprint.empty()) snap_.host.fingerprint = std::move(fp);
-                if (snap_.host.ips.empty()) detail::cowAssign(snap_.host.ips, std::move(ips));
-                if (snap_.host.trusted_devices.empty() && !snap_.host.running) {
-                    detail::cowAssign(snap_.host.trusted_devices, std::move(trusted));
-                }
-            });
-        } catch (...) {}
-    });
+    refreshLocalModelsImpl(true);
 }
 
 AppState::~AppState() {
@@ -412,6 +394,12 @@ std::string AppState::buildDiagnosticReport() const {
 void AppState::applyFixture(const std::string& state) {
     std::lock_guard<std::mutex> lk(mtx_);
     fake_mode_ = true;
+    remote_models_cache_.clear();
+    remote_models_cache_source_.reset();
+    remote_models_loaded_ = false;
+    remote_models_loading_ = false;
+    remote_models_ready_or_loading_.store(false, std::memory_order_release);
+    ++remote_fetch_gen_;
     const std::string keepLang = snap_.language;
     snap_ = Snapshot{};
     job_outputs_set_.clear();

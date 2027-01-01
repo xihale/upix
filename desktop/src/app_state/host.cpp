@@ -87,10 +87,25 @@ AppState::HostWorker::~HostWorker() {
     if (thread.joinable()) thread.join();
 }
 
+void AppState::ensureDaemonStatusLoaded() {
+    if (daemon_status_probe_started_.load(std::memory_order_acquire)) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (fake_mode_ || daemon_status_probe_started_.load(std::memory_order_relaxed)) {
+            return;
+        }
+        daemon_status_probe_started_.store(true, std::memory_order_release);
+    }
+    refreshDaemonStatus();
+}
+
 void AppState::refreshDaemonStatus() {
-    spawnWorker([this](std::shared_ptr<std::atomic<bool>> alive) {
+    auto prober = test_hooks_.probe_daemon;
+    spawnWorker([this, prober = std::move(prober)](std::shared_ptr<std::atomic<bool>> alive) {
         std::string sock = upix::default_serve_socket_path();
-        auto st = upix::serve_daemon_status(sock);
+        auto st = prober ? prober(sock) : upix::serve_daemon_status(sock);
         const bool ready = st.running && (!st.socket_missing || upix::daemon_endpoint_present(sock));
         if (!alive->load(std::memory_order_acquire)) return;
         post([this, ready, pid = static_cast<int>(st.pid), gpuId = st.gpu_id]() {
@@ -177,8 +192,49 @@ void AppState::toggleDaemon() {
     }
 }
 
+void AppState::ensureHostInfoLoaded() {
+    if (host_info_load_started_.load(std::memory_order_acquire)) {
+        return;
+    }
+    int initPort = 9527;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (fake_mode_ || host_info_load_started_.load(std::memory_order_relaxed)) {
+            return;
+        }
+        host_info_load_started_.store(true, std::memory_order_release);
+        initPort = snap_.host.port;
+    }
+    auto loader = test_hooks_.load_host_info;
+    spawnWorker([this, initPort, loader = std::move(loader)](std::shared_ptr<std::atomic<bool>> alive) {
+        try {
+            HostInfoResult info;
+            if (loader) {
+                info = loader(initPort);
+            } else {
+                auto id = upix::IdentityKey::load_or_create(upix::default_identity_path());
+                auto card = upix::build_connection_card(static_cast<uint16_t>(initPort), id.public_key());
+                info.fingerprint = std::move(card.fingerprint);
+                info.ips = std::move(card.addresses);
+                std::lock_guard<std::mutex> tlk(trust_file_mtx_);
+                info.trusted_devices = detail::loadTrustedDevicesFromDisk();
+            }
+            if (!alive->load(std::memory_order_acquire)) return;
+            post([this, fp = std::move(info.fingerprint), ips = std::move(info.ips),
+                  trusted = std::move(info.trusted_devices)]() mutable {
+                if (snap_.host.fingerprint.empty()) snap_.host.fingerprint = std::move(fp);
+                if (snap_.host.ips.empty()) detail::cowAssign(snap_.host.ips, std::move(ips));
+                if (snap_.host.trusted_devices.empty() && !snap_.host.running) {
+                    detail::cowAssign(snap_.host.trusted_devices, std::move(trusted));
+                }
+            });
+        } catch (...) {}
+    });
+}
+
 void AppState::hostStart() {
     if (host_worker_) return;
+    ensureHostInfoLoaded();
     int port = snapshotPtr()->host.port;
     host_worker_ = std::make_unique<HostWorker>();
     HostWorker* w = host_worker_.get();
