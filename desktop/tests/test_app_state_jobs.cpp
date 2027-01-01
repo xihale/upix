@@ -1887,6 +1887,7 @@ int main() {
         const fs::path gatePrefs = tmpRoot / "gpu_gate_prefs.json";
         upix::gui::AppState gateApp(gatePrefs.string());
         gateApp.setModel("GateModel-x2");
+        gateApp.setTileSize(64);
         gateApp.setCustomOutDir(gateOutDir.string());
         gateApp.setForce(true);
         gateApp.addPaths({gatePng.string()});
