@@ -577,7 +577,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8(const uint8_t* input_data, uint8_t* ou
                                     pad_info, model_prepadding_ > 0, t);
                                 auto extracted = detail::extract_tile_for_blend(
                                     *net_, vkdev_, cmd, vk_ctx, net_io, in_chw, region, pad_info, channels, out_width,
-                                    out_height, config.overlap, scale_factor_, t, kTtaWeightScale);
+                                    out_height, config.overlap, scale_factor_, t, kTtaWeightScale, &slot.keepalive);
                                 if (!extracted.has_value()) {
                                     return std::unexpected(extracted.error());
                                 }

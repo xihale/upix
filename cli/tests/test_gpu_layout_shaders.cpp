@@ -994,11 +994,16 @@ int main() {
         test_odd_cstep_fallbacks(vkdev, blob, staging, opt,
                                  chw_to_hwc.get(), chw_to_hwc_u8.get(), 5, 3, ch);
 
-        for (int t : {0, 1, 2, 4, 6}) {
+        for (int t : {0, 1, 2, 3, 4, 5, 6, 7}) {
             // Interior + partial right-edge workgroup (70 = 64 + 6)
             test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 20, 5, 3, 70, 11, ch, ch, false,
                                  t);
             test_crop_u8_to_chw(vkdev, blob, staging, opt, crop_u8_to_chw.get(), 130, 20, 5, 3, 70, 11, ch, false, t);
+            // Multi-workgroup even dst_w for both even and odd transforms (38 = 32 + 6)
+            test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 50, 5, 3, 70, 38, ch, ch, false,
+                                 t);
+            test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 50, 3, 1, 65, 38, ch, ch, false,
+                                 t);
             // Odd tile width fallback
             test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 20, 3, 1, 65, 9, ch, ch, false,
                                  t);
@@ -1023,9 +1028,17 @@ int main() {
         }
     }
 
-    for (int t : {0, 2, 4, 6}) {
-        // RGBA float source -> RGB CHW destination
+    for (int t : {1, 3, 5, 7}) {
+        // 2-channel odd-TTA transpose (even and odd widths)
+        test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 50, 5, 3, 70, 38, 2, 2, false, t);
+        test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 20, 3, 1, 65, 11, 2, 2, false, t);
+    }
+
+    for (int t : {0, 1, 2, 3, 4, 5, 6, 7}) {
+        // RGBA float source -> RGB CHW destination (even and odd widths)
         test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 20, 5, 3, 70, 11, 4, 3, false, t);
+        test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 50, 5, 3, 70, 38, 4, 3, false, t);
+        test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 20, 3, 1, 65, 12, 4, 3, false, t);
     }
     test_crop_u8_rgba_to_rgb_parity(vkdev, blob, staging, opt, crop_u8_to_chw.get());
     test_normalize_quantize_rgb_to_rgba_stride(vkdev, blob, staging, opt, norm_quant_pipe.get());

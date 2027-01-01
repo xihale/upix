@@ -513,8 +513,7 @@ layout (local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 layout (binding = 0) readonly buffer src_blob { float src_data[]; };
 layout (binding = 1) writeonly buffer dst_blob { uint dst_data[]; };
 )" UPIX_GLSL_CROP_PUSH_CONSTANTS UPIX_GLSL_MAP_COORD UPIX_GLSL_INV_DIHEDRAL UPIX_GLSL_CROP_INDEX_HELPERS R"(
-shared float crop_tile[32][33];
-shared float s_row[8][264];
+shared uint s_buf[2112];
 
 void main()
 {
@@ -523,34 +522,51 @@ void main()
     const int dst_h = swap_wh ? p.tile_w : p.tile_h;
     const int cstep_words = p.dst_cstep >> 1;
 
-    if (swap_wh && (dst_w & 1) == 0 && p.channels <= 4) {
+    if (swap_wh && (dst_w & 1) == 0 && p.channels >= 1 && p.channels <= 4) {
         const CropTransposeIndex ti = make_crop_transpose_index();
 
-        for (int c = 0; c < p.channels; ++c) {
-            for (int i = 0; i < 32; i += 8) {
-                const int dx_local = ti.ly + i;
-                const int dx = ti.dx_base + dx_local;
-                if (dx < dst_w && ti.dy_in < dst_h) {
-                    const int ty = ti.flip_ty ? (p.tile_h - 1 - dx) : dx;
-                    const int sy = map_coord(ty, p.tile_y, p.src_h);
-                    crop_tile[ti.dy_local_in][dx_local] =
-                        src_data[(sy * p.src_w + ti.sx_in) * p.src_channels + c];
+        for (int i = 0; i < 32; i += 8) {
+            const int dx_local = ti.ly + i;
+            const int dx = ti.dx_base + dx_local;
+            if (dx < dst_w && ti.dy_in < dst_h) {
+                const int ty = ti.flip_ty ? (p.tile_h - 1 - dx) : dx;
+                const int sy = map_coord(ty, p.tile_y, p.src_h);
+                const int base = (sy * p.src_w + ti.sx_in) * p.src_channels;
+                const int idx0 = ti.dy_local_in * 33 + dx_local;
+                const float c0 = src_data[base];
+                const float c1 = (p.channels > 1) ? src_data[base + 1] : 0.0;
+                s_buf[idx0] = packHalf2x16(vec2(c0, c1));
+                if (p.channels > 2) {
+                    const float c2 = src_data[base + 2];
+                    const float c3 = (p.channels > 3) ? src_data[base + 3] : 0.0;
+                    s_buf[1056 + idx0] = packHalf2x16(vec2(c2, c3));
                 }
             }
-            barrier();
+        }
+        barrier();
 
-            for (int i = 0; i < 32; i += 16) {
-                const int dy_local = i + ti.ly * 2 + ti.dy_half;
-                const int dy = ti.dy_base + dy_local;
-                const int dx0 = ti.dx_base + ti.pair_x * 2;
-                if (dy < dst_h && dx0 < dst_w) {
-                    const float v0 = crop_tile[dy_local][ti.pair_x * 2];
-                    const float v1 = crop_tile[dy_local][ti.pair_x * 2 + 1];
-                    const int word_base = (dy * dst_w + dx0) >> 1;
-                    dst_data[c * cstep_words + word_base] = packHalf2x16(vec2(v0, v1));
+        for (int i = 0; i < 32; i += 16) {
+            const int dy_local = i + ti.ly * 2 + ti.dy_half;
+            const int dy = ti.dy_base + dy_local;
+            const int dx0 = ti.dx_base + ti.pair_x * 2;
+            if (dy < dst_h && dx0 < dst_w) {
+                const int word_base = (dy * dst_w + dx0) >> 1;
+                const int idx0 = dy_local * 33 + ti.pair_x * 2;
+                const uint p0_01 = s_buf[idx0];
+                const uint p1_01 = s_buf[idx0 + 1];
+                dst_data[word_base] = (p0_01 & 0xFFFFu) | ((p1_01 & 0xFFFFu) << 16);
+                if (p.channels > 1) {
+                    dst_data[cstep_words + word_base] = (p0_01 >> 16) | (p1_01 & 0xFFFF0000u);
+                }
+                if (p.channels > 2) {
+                    const uint p0_23 = s_buf[1056 + idx0];
+                    const uint p1_23 = s_buf[1056 + idx0 + 1];
+                    dst_data[2 * cstep_words + word_base] = (p0_23 & 0xFFFFu) | ((p1_23 & 0xFFFFu) << 16);
+                    if (p.channels > 3) {
+                        dst_data[3 * cstep_words + word_base] = (p0_23 >> 16) | (p1_23 & 0xFFFF0000u);
+                    }
                 }
             }
-            barrier();
         }
         return;
     }
@@ -568,6 +584,7 @@ void main()
             const int ly = int(gl_LocalInvocationID.y);
             const int dy = int(gl_GlobalInvocationID.y);
             const bool flip_y = (p.transform_id == 2 || p.transform_id == 6);
+            const int row_off = ly * 264;
 
             if (dy < dst_h) {
                 const int ty = flip_y ? (dst_h - 1 - dy) : dy;
@@ -579,13 +596,15 @@ void main()
                         for (int chunk = 0; chunk < 3; ++chunk) {
                             const int col = chunk * 32 + lx;
                             const int f = h_idx * 96 + col;
-                            s_row[ly][h_idx * 97 + col] = (f < row_floats) ? src_data[row_float_start + f] : 0.0;
+                            s_buf[row_off + h_idx * 97 + col] =
+                                floatBitsToUint((f < row_floats) ? src_data[row_float_start + f] : 0.0);
                         }
                     }
                 } else {
                     for (int chunk = 0; chunk < 8; ++chunk) {
                         const int f = chunk * 32 + lx;
-                        s_row[ly][chunk * 33 + lx] = (f < row_floats) ? src_data[row_float_start + f] : 0.0;
+                        s_buf[row_off + chunk * 33 + lx] =
+                            floatBitsToUint((f < row_floats) ? src_data[row_float_start + f] : 0.0);
                     }
                 }
             }
@@ -597,19 +616,19 @@ void main()
                 const int word_base = (dy * dst_w + x0) >> 1;
                 if (p.src_channels == 3) {
                     const int hw = rel_px >> 5;
-                    const int s_base = hw * 97 + (rel_px & 31) * 3;
+                    const int s_base = row_off + hw * 97 + (rel_px & 31) * 3;
                     for (int c = 0; c < p.channels; ++c) {
-                        const float vA = s_row[ly][s_base + c];
-                        const float vB = s_row[ly][s_base + 3 + c];
+                        const float vA = uintBitsToFloat(s_buf[s_base + c]);
+                        const float vB = uintBitsToFloat(s_buf[s_base + 3 + c]);
                         dst_data[c * cstep_words + word_base] =
                             flip_x ? packHalf2x16(vec2(vB, vA)) : packHalf2x16(vec2(vA, vB));
                     }
                 } else {
                     const int f0 = rel_px * 4;
-                    const int s_base = f0 + (f0 >> 5);
+                    const int s_base = row_off + f0 + (f0 >> 5);
                     for (int c = 0; c < p.channels; ++c) {
-                        const float vA = s_row[ly][s_base + c];
-                        const float vB = s_row[ly][s_base + 4 + c];
+                        const float vA = uintBitsToFloat(s_buf[s_base + c]);
+                        const float vB = uintBitsToFloat(s_buf[s_base + 4 + c]);
                         dst_data[c * cstep_words + word_base] =
                             flip_x ? packHalf2x16(vec2(vB, vA)) : packHalf2x16(vec2(vA, vB));
                     }
@@ -1639,7 +1658,9 @@ void main()
                     }
                 }
             }
-            barrier();
+            if (c + 1 < p.channels) {
+                barrier();
+            }
         }
         return;
     }

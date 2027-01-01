@@ -908,7 +908,7 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                             auto extracted = detail::extract_tile_for_blend(
                                 *net_, vkdev_, cmd, slot_vk_ctx[slot_idx], net_io, in_chw, region, pad_info,
                                 state.task->channels, state.out_width, state.out_height, state.task->config.overlap,
-                                scale_factor_, t, kTtaWeightScale);
+                                scale_factor_, t, kTtaWeightScale, &cs.keepalive);
                             if (!extracted.has_value()) {
                                 return fail_with_drain(extracted.error());
                             }
