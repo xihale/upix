@@ -803,19 +803,62 @@ void test_vulkan_float_stream(const char* self_exe) {
         std::vector<float> ref_a(out1_elems, -1.0f);
         std::vector<float> ref_b(out1_elems, -1.0f);
 
-        // Steady-state same-size sync process() tiles reuse slot 0's output
-        // staging VkMat and skip per-tile end_budgeted_blob_pass / trim.
+        // Steady-state same-size sync process() alternates across slots 0 and 1,
+        // reusing each slot's warm input staging, device HWC/CHW, output HWC,
+        // and output staging VkMats while skipping per-tile blob trim.
         CHECK(eng->process(in_a.data(), ref_a.data(), w1, h1, c1, cancel).has_value());
+        const void* sync_in_stg_0 = impl->float_stream_reusable_in_staging_ptr(0);
+        const void* sync_in_hwc_0 = impl->float_stream_reusable_in_hwc_data(0);
+        const void* sync_in_chw_0 = impl->float_stream_reusable_in_chw_data(0);
+        const void* sync_out_hwc_0 = impl->float_stream_reusable_out_hwc_data(0);
         const void* sync_ptr1 = impl->float_stream_reusable_out_staging_ptr(0);
+        CHECK(sync_in_stg_0 != nullptr);
+        CHECK(sync_in_hwc_0 != nullptr);
+        CHECK(sync_in_chw_0 != nullptr);
+        CHECK(sync_out_hwc_0 != nullptr);
         CHECK(sync_ptr1 != nullptr);
         CHECK(impl->float_stream_blob_pass_active(0));
 
+        // Second sync process() executes on slot 1 while slot 0 remains warm.
         CHECK(eng->process(in_b.data(), ref_b.data(), w1, h1, c1, cancel).has_value());
-        const void* sync_ptr2 = impl->float_stream_reusable_out_staging_ptr(0);
-        CHECK(sync_ptr2 == sync_ptr1);
+        const void* sync_in_stg_1 = impl->float_stream_reusable_in_staging_ptr(1);
+        const void* sync_in_hwc_1 = impl->float_stream_reusable_in_hwc_data(1);
+        const void* sync_in_chw_1 = impl->float_stream_reusable_in_chw_data(1);
+        const void* sync_out_hwc_1 = impl->float_stream_reusable_out_hwc_data(1);
+        const void* sync_out_stg_1 = impl->float_stream_reusable_out_staging_ptr(1);
+        CHECK(sync_in_stg_1 != nullptr);
+        CHECK(sync_in_hwc_1 != nullptr);
+        CHECK(sync_in_chw_1 != nullptr);
+        CHECK(sync_out_hwc_1 != nullptr);
+        CHECK(sync_out_stg_1 != nullptr);
+        CHECK(impl->float_stream_blob_pass_active(1));
+        CHECK(impl->float_stream_reusable_out_staging_ptr(0) == sync_ptr1);
         CHECK(impl->float_stream_blob_pass_active(0));
 
-        // Dimension change triggers full blob trimming and staging cleanup.
+        // Third and fourth sync process() calls wrap back to slots 0 and 1,
+        // reusing all cached staging and device buffers in place with bit-exact parity.
+        std::vector<float> sync_repeat_a(out1_elems, -1.0f);
+        std::vector<float> sync_repeat_b(out1_elems, -1.0f);
+        CHECK(eng->process(in_a.data(), sync_repeat_a.data(), w1, h1, c1, cancel).has_value());
+        CHECK(impl->float_stream_reusable_in_staging_ptr(0) == sync_in_stg_0);
+        CHECK(impl->float_stream_reusable_in_hwc_data(0) == sync_in_hwc_0);
+        CHECK(impl->float_stream_reusable_in_chw_data(0) == sync_in_chw_0);
+        CHECK(impl->float_stream_reusable_out_hwc_data(0) == sync_out_hwc_0);
+        CHECK(impl->float_stream_reusable_out_staging_ptr(0) == sync_ptr1);
+        CHECK(impl->float_stream_blob_pass_active(0));
+        CHECK(std::memcmp(sync_repeat_a.data(), ref_a.data(), out1_elems * sizeof(float)) == 0);
+
+        CHECK(eng->process(in_b.data(), sync_repeat_b.data(), w1, h1, c1, cancel).has_value());
+        CHECK(impl->float_stream_reusable_in_staging_ptr(1) == sync_in_stg_1);
+        CHECK(impl->float_stream_reusable_in_hwc_data(1) == sync_in_hwc_1);
+        CHECK(impl->float_stream_reusable_in_chw_data(1) == sync_in_chw_1);
+        CHECK(impl->float_stream_reusable_out_hwc_data(1) == sync_out_hwc_1);
+        CHECK(impl->float_stream_reusable_out_staging_ptr(1) == sync_out_stg_1);
+        CHECK(impl->float_stream_blob_pass_active(1));
+        CHECK(std::memcmp(sync_repeat_b.data(), ref_b.data(), out1_elems * sizeof(float)) == 0);
+
+        // Dimension change on slot 0 triggers full blob trimming and clears
+        // cached device mats while retaining the new-dimension staging buffers.
         const int w2 = 32;
         const int h2 = 32;
         const int c2 = 3;
@@ -824,38 +867,70 @@ void test_vulkan_float_stream(const char* self_exe) {
         auto in_c = make_tile_input(w2, h2, c2, 2);
         std::vector<float> out_c(out2_elems, -1.0f);
         CHECK(eng->process(in_c.data(), out_c.data(), w2, h2, c2, cancel).has_value());
+        CHECK(impl->float_stream_reusable_in_staging_ptr(0) != nullptr);
         CHECK(impl->float_stream_reusable_out_staging_ptr(0) != nullptr);
+        CHECK(impl->float_stream_reusable_in_hwc_data(0) == nullptr);
+        CHECK(impl->float_stream_reusable_in_chw_data(0) == nullptr);
+        CHECK(impl->float_stream_reusable_out_hwc_data(0) == nullptr);
         CHECK(!impl->float_stream_blob_pass_active(0));
 
-        // Flush clears retained staging and ends active blob passes on all slots.
+        // Flush clears retained staging and device mats and ends active blob passes on all slots.
         CHECK(eng->flush_float_stream().has_value());
-        CHECK(impl->float_stream_reusable_out_staging_ptr(0) == nullptr);
-        CHECK(impl->float_stream_reusable_out_staging_ptr(1) == nullptr);
-        CHECK(!impl->float_stream_blob_pass_active(0));
-        CHECK(!impl->float_stream_blob_pass_active(1));
+        for (size_t s = 0; s < 2; ++s) {
+            CHECK(impl->float_stream_reusable_in_staging_ptr(s) == nullptr);
+            CHECK(impl->float_stream_reusable_in_hwc_data(s) == nullptr);
+            CHECK(impl->float_stream_reusable_in_chw_data(s) == nullptr);
+            CHECK(impl->float_stream_reusable_out_hwc_data(s) == nullptr);
+            CHECK(impl->float_stream_reusable_out_staging_ptr(s) == nullptr);
+            CHECK(!impl->float_stream_blob_pass_active(s));
+        }
 
         // Two-slot async steady-state: verify bit-for-bit parity vs sync
-        // process() and persistent per-slot staging reuse without flushing.
+        // process() and persistent per-slot staging/device buffer reuse without flushing.
         std::vector<std::vector<float>> async_outs(4, std::vector<float>(out1_elems, -1.0f));
         CHECK(eng->submit_float_async(in_a.data(), async_outs[0].data(), w1, h1, c1, cancel).has_value());
         CHECK(eng->submit_float_async(in_b.data(), async_outs[1].data(), w1, h1, c1, cancel).has_value());
         CHECK(eng->await_next_float().has_value());
+        const void* async_slot0_in_stg = impl->float_stream_reusable_in_staging_ptr(0);
+        const void* async_slot0_in_hwc = impl->float_stream_reusable_in_hwc_data(0);
+        const void* async_slot0_in_chw = impl->float_stream_reusable_in_chw_data(0);
+        const void* async_slot0_out_hwc = impl->float_stream_reusable_out_hwc_data(0);
         const void* async_slot0_ptr1 = impl->float_stream_reusable_out_staging_ptr(0);
+        CHECK(async_slot0_in_stg != nullptr);
+        CHECK(async_slot0_in_hwc != nullptr);
+        CHECK(async_slot0_in_chw != nullptr);
+        CHECK(async_slot0_out_hwc != nullptr);
         CHECK(async_slot0_ptr1 != nullptr);
         CHECK(impl->float_stream_blob_pass_active(0));
 
         CHECK(eng->submit_float_async(in_a.data(), async_outs[2].data(), w1, h1, c1, cancel).has_value());
         CHECK(eng->await_next_float().has_value());
+        const void* async_slot1_in_stg = impl->float_stream_reusable_in_staging_ptr(1);
+        const void* async_slot1_in_hwc = impl->float_stream_reusable_in_hwc_data(1);
+        const void* async_slot1_in_chw = impl->float_stream_reusable_in_chw_data(1);
+        const void* async_slot1_out_hwc = impl->float_stream_reusable_out_hwc_data(1);
         const void* async_slot1_ptr1 = impl->float_stream_reusable_out_staging_ptr(1);
+        CHECK(async_slot1_in_stg != nullptr);
+        CHECK(async_slot1_in_hwc != nullptr);
+        CHECK(async_slot1_in_chw != nullptr);
+        CHECK(async_slot1_out_hwc != nullptr);
         CHECK(async_slot1_ptr1 != nullptr);
         CHECK(impl->float_stream_blob_pass_active(1));
 
         CHECK(eng->submit_float_async(in_b.data(), async_outs[3].data(), w1, h1, c1, cancel).has_value());
         CHECK(eng->await_next_float().has_value());
+        CHECK(impl->float_stream_reusable_in_staging_ptr(0) == async_slot0_in_stg);
+        CHECK(impl->float_stream_reusable_in_hwc_data(0) == async_slot0_in_hwc);
+        CHECK(impl->float_stream_reusable_in_chw_data(0) == async_slot0_in_chw);
+        CHECK(impl->float_stream_reusable_out_hwc_data(0) == async_slot0_out_hwc);
         CHECK(impl->float_stream_reusable_out_staging_ptr(0) == async_slot0_ptr1);
         CHECK(impl->float_stream_blob_pass_active(0));
 
         CHECK(eng->await_next_float().has_value());
+        CHECK(impl->float_stream_reusable_in_staging_ptr(1) == async_slot1_in_stg);
+        CHECK(impl->float_stream_reusable_in_hwc_data(1) == async_slot1_in_hwc);
+        CHECK(impl->float_stream_reusable_in_chw_data(1) == async_slot1_in_chw);
+        CHECK(impl->float_stream_reusable_out_hwc_data(1) == async_slot1_out_hwc);
         CHECK(impl->float_stream_reusable_out_staging_ptr(1) == async_slot1_ptr1);
         CHECK(impl->float_stream_blob_pass_active(1));
 
@@ -865,14 +940,27 @@ void test_vulkan_float_stream(const char* self_exe) {
         CHECK(std::memcmp(async_outs[2].data(), ref_a.data(), out1_elems * sizeof(float)) == 0);
         CHECK(std::memcmp(async_outs[3].data(), ref_b.data(), out1_elems * sizeof(float)) == 0);
 
+        // Interleaving sync process() after an in-flight submit_float_async()
+        // drains the async queue in FIFO order before executing synchronously.
+        std::vector<float> async_interleave_out(out1_elems, -1.0f);
+        std::vector<float> sync_interleave_out(out1_elems, -1.0f);
+        CHECK(eng->submit_float_async(in_a.data(), async_interleave_out.data(), w1, h1, c1, cancel).has_value());
+        CHECK(eng->process(in_b.data(), sync_interleave_out.data(), w1, h1, c1, cancel).has_value());
+        CHECK(std::memcmp(async_interleave_out.data(), ref_a.data(), out1_elems * sizeof(float)) == 0);
+        CHECK(std::memcmp(sync_interleave_out.data(), ref_b.data(), out1_elems * sizeof(float)) == 0);
+
         // flush_float_stream() cleans up both slots even when inflight == 0.
         CHECK(eng->flush_float_stream().has_value());
-        CHECK(impl->float_stream_reusable_out_staging_ptr(0) == nullptr);
-        CHECK(impl->float_stream_reusable_out_staging_ptr(1) == nullptr);
-        CHECK(!impl->float_stream_blob_pass_active(0));
-        CHECK(!impl->float_stream_blob_pass_active(1));
+        for (size_t s = 0; s < 2; ++s) {
+            CHECK(impl->float_stream_reusable_in_staging_ptr(s) == nullptr);
+            CHECK(impl->float_stream_reusable_in_hwc_data(s) == nullptr);
+            CHECK(impl->float_stream_reusable_in_chw_data(s) == nullptr);
+            CHECK(impl->float_stream_reusable_out_hwc_data(s) == nullptr);
+            CHECK(impl->float_stream_reusable_out_staging_ptr(s) == nullptr);
+            CHECK(!impl->float_stream_blob_pass_active(s));
+        }
 
-        // UPIX_GPU_STAGING_BUDGET_MB=0 disables reusable staging retention.
+        // UPIX_GPU_STAGING_BUDGET_MB=0 disables reusable input and output staging retention.
         {
             ScopedEnv save_staging("UPIX_GPU_STAGING_BUDGET_MB");
             set_env_var("UPIX_GPU_STAGING_BUDGET_MB", "0");
@@ -880,6 +968,7 @@ void test_vulkan_float_stream(const char* self_exe) {
 
             std::vector<float> no_retain_out(out1_elems, -1.0f);
             CHECK(eng->process(in_a.data(), no_retain_out.data(), w1, h1, c1, cancel).has_value());
+            CHECK(impl->float_stream_reusable_in_staging_ptr(0) == nullptr);
             CHECK(impl->float_stream_reusable_out_staging_ptr(0) == nullptr);
             CHECK(std::memcmp(no_retain_out.data(), ref_a.data(), out1_elems * sizeof(float)) == 0);
 

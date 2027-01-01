@@ -734,7 +734,8 @@ bool stage_raw_input(ncnn::VkCompute& cmd,
                      size_t elemsize,
                      ncnn::Option& opt,
                      ncnn::VkMat& dst,
-                     std::vector<ncnn::VkMat>& keepalive);
+                     std::vector<ncnn::VkMat>& keepalive,
+                     ncnn::VkMat* reusable_staging = nullptr);
 
 bool stage_u8_input(ncnn::VkCompute& cmd,
                     ncnn::VkAllocator* staging_vkallocator,
@@ -746,7 +747,8 @@ bool stage_u8_input(ncnn::VkCompute& cmd,
 
 bool stage_raw_input_for_device(ncnn::VkCompute* cmd, ncnn::VkAllocator* staging_vkallocator, const void* bytes,
                                 size_t total_bytes, size_t elemsize, ncnn::Option& opt, ncnn::VkMat& dst,
-                                std::vector<ncnn::VkMat>* keepalive, bool use_direct_staging);
+                                std::vector<ncnn::VkMat>* keepalive, bool use_direct_staging,
+                                ncnn::VkMat* reusable_staging = nullptr);
 
 bool stage_u8_input_for_device(ncnn::VkCompute* cmd, ncnn::VkAllocator* staging_vkallocator, const uint8_t* bytes,
                                size_t total, ncnn::Option& opt, ncnn::VkMat& dst, std::vector<ncnn::VkMat>* keepalive,

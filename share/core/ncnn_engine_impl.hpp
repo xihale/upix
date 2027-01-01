@@ -139,6 +139,8 @@ struct RecordedWholeImagePass {
     bool dims_changed = false;
     size_t stage_total = 0;
     size_t out_total = 0;
+    uint64_t staging_ns = 0;
+    uint64_t record_ns = 0;
 };
 
 struct FloatTileRuntimeState;
@@ -317,6 +319,10 @@ public:
     const void* cpu_padded_scratch_data() const noexcept;
 #if NCNN_VULKAN
     // Diagnostic/test accessors for float-stream slot state.
+    const void* float_stream_reusable_in_staging_ptr(size_t slot_idx) const noexcept;
+    const void* float_stream_reusable_in_hwc_data(size_t slot_idx) const noexcept;
+    const void* float_stream_reusable_in_chw_data(size_t slot_idx) const noexcept;
+    const void* float_stream_reusable_out_hwc_data(size_t slot_idx) const noexcept;
     const void* float_stream_reusable_out_staging_ptr(size_t slot_idx) const noexcept;
     bool float_stream_blob_pass_active(size_t slot_idx) const noexcept;
 #endif
