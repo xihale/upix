@@ -92,13 +92,13 @@ public:
 
     // Decode with the longest edge capped at `max_dim` (`<= 0` = no cap, i.e.
     // identical to load()/load_from_memory()). Never upscales: a source that
-    // already fits decodes at full size. JPEG honours the cap in the decoder
-    // itself (libjpeg DCT scale factors 1/2, 1/4, 1/8) so the full-resolution
-    // buffer never materializes — a 50 MP photo decodes into 1/8 the area for
-    // a thumbnail instead of being decoded whole and then thrown away. The
-    // other formats decode normally and are box-downsampled afterwards
-    // (downscale_image). For thumbnail/preview paths this is the cheap entry
-    // point; full-resolution processing keeps using load().
+    // already fits decodes at full size. JPEG (libjpeg DCT scale factors 1/2,
+    // 1/4, 1/8) and static WebP (libwebp decode-time scaling) honour the cap
+    // in the decoder itself so the full-resolution buffer never materializes.
+    // Other formats (and animated WebP frame 0 fallback) decode normally and
+    // are box-downsampled afterwards (downscale_image). For thumbnail/preview
+    // paths this is the cheap entry point; full-resolution processing keeps
+    // using load().
     static auto load_scaled(const std::filesystem::path& path, int max_dim) -> std::expected<Image, ImageError>;
     static auto load_from_memory_scaled(const std::string& format, const std::vector<uint8_t>& data,
                                         int max_dim) -> std::expected<Image, ImageError>;

@@ -18,7 +18,6 @@ import io.upix.nativelib.NCNNEngine
 import io.upix.nativelib.PeerCapabilities
 import io.upix.nativelib.NativeWorker
 import java.io.File
-import java.io.FileOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -576,24 +575,15 @@ class CoordinatorClient internal constructor(
             return AwaitOutcome(null, reason, taskRejected, userCanceled)
         }
 
-        /** 把 PC 返回的编码字节写盘并组装结果（纯本地 IO，可与其他事并行）。 */
+        /** 校验 PC 返回的编码字节尺寸并组装内存结果，避免写暂存文件。 */
         fun persist(encodedOutput: ByteArray, outputFile: File): Result<NativeProcessResult> {
             val outputBounds = decodeEncodedImageBounds(encodedOutput)
                 ?: return Result.failure(
                     IllegalStateException(localizedGetString(R.string.remote_error_output_not_decodable))
                 )
-            val writeResult = writeOutputBytes(outputFile, encodedOutput)
-            if (writeResult.isFailure) {
-                return Result.failure(
-                    writeResult.exceptionOrNull()
-                        ?: IllegalStateException(
-                            localizedGetString(R.string.remote_error_persist_output_failed)
-                        )
-                )
-            }
             logRepository.info(
                 "CoordinatorClient",
-                "Remote processed ${input.displayName} -> ${outputFile.absolutePath}"
+                "Remote processed ${input.displayName} (${outputBounds.first}x${outputBounds.second}, ${encodedOutput.size} bytes)"
             )
             return Result.success(
                 NativeProcessResult(
@@ -602,6 +592,7 @@ class CoordinatorClient internal constructor(
                     inputHeight = inputBounds.second,
                     outputWidth = outputBounds.first,
                     outputHeight = outputBounds.second,
+                    encodedBytes = encodedOutput,
                 )
             )
         }
@@ -1047,21 +1038,6 @@ class CoordinatorClient internal constructor(
         _connected.value = false
         PeerCapabilities.reset()
         logRepository.info("CoordinatorClient", "Disconnected from ${endpoint.host}:${endpoint.port}")
-    }
-
-    private fun writeOutputBytes(file: File, encodedBytes: ByteArray): Result<Unit> {
-        return runCatching {
-            val parent = file.parentFile
-            if (parent != null && !parent.exists() && !parent.mkdirs()) {
-                throw IllegalStateException(
-                    localizedGetString(R.string.remote_error_create_output_dir, parent.absolutePath)
-                )
-            }
-            FileOutputStream(file, false).use { outputStream ->
-                outputStream.write(encodedBytes)
-                outputStream.flush()
-            }
-        }
     }
 
     private data class ConnectedEndpoint(

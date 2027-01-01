@@ -85,11 +85,37 @@ struct VkAllocScope {
     auto operator=(const VkAllocScope&) -> VkAllocScope& = delete;
 };
 
+bool reuse_phase_timing_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* raw = std::getenv("UPIX_GPU_FLOAT_PHASE_TIMING");
+        return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+    }();
+    return enabled;
+}
+
+struct ReusePhaseTiming {
+    uint64_t tiles = 0;
+    uint64_t staging_ns = 0;
+    uint64_t record_ns = 0;
+    uint64_t fence_wait_ns = 0;
+    uint64_t output_copy_ns = 0;
+    uint64_t reset_ns = 0;
+
+    void reset() noexcept {
+        tiles = 0;
+        staging_ns = 0;
+        record_ns = 0;
+        fence_wait_ns = 0;
+        output_copy_ns = 0;
+        reset_ns = 0;
+    }
+};
+
 // Per-thread ncnn state for Mode B. Owns the net (one per worker, like the
 // production concurrency path), the two pre/post pipelines, the reused
-// VkCompute, and the allocators. The VkCompute is the ONE thing this test is
-// about: it is constructed once and reset() between tiles instead of being
-// destructed and reconstructed.
+// VkCompute, the allocators, and warm per-context staging/device VkMats.
+// Reusable VkMats are declared AFTER alloc so they are destroyed before
+// ~VkAllocScope() reclaims the allocators.
 struct ReuseContext {
     std::unique_ptr<ncnn::Net> net;
     ncnn::VulkanDevice* vkdev = nullptr;
@@ -97,9 +123,15 @@ struct ReuseContext {
     std::unique_ptr<ncnn::Pipeline> postproc;  // CHW -> HWC
     std::unique_ptr<VkAllocScope> alloc;
     std::unique_ptr<ncnn::VkCompute> cmd;  // reused across tiles via reset()
+    ncnn::VkMat reusable_in_staging;
+    ncnn::VkMat reusable_in_hwc;
+    ncnn::VkMat reusable_in_chw;
+    ncnn::VkMat reusable_out_hwc;
+    ncnn::VkMat reusable_out_staging;
     ncnn::Option opt;
     int input_idx = -1;
     int output_idx = -1;
+    ReusePhaseTiming phase_timing;
 };
 
 // Build a self-contained ncnn::Net on the same Vulkan device the engine would
@@ -213,10 +245,9 @@ auto build_reuse_context(const TestConfig& cfg) -> std::unique_ptr<ReuseContext>
     return ctx;
 }
 
-// One Mode B forward on a tile, recording into ctx->cmd. This is a verbatim
-// transcription of process_vulkan_with_gpu_layout's record sequence (lines
-// 3380-3490 of ncnn_engine.cpp) — only the container (cmd) is reused. Returns
-// 0 on success, non-zero ncnn error code on failure.
+// One Mode B forward on a tile, recording into ctx->cmd and reusing warm
+// staging and device buffers with decoupled device-to-staging output readback.
+// Returns 0 on success, non-zero ncnn error code on failure.
 auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
                    int width, int height, int channels, int scale) -> int {
     ncnn::VkAllocator* blob_vkallocator = ctx.alloc->blob;
@@ -236,26 +267,47 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
         static_cast<size_t>(channels);
 
     ncnn::VkCompute& cmd = *ctx.cmd;
+    auto reset_on_error = [&]() {
+        ctx.reusable_in_staging = ncnn::VkMat();
+        ctx.reusable_in_hwc = ncnn::VkMat();
+        ctx.reusable_in_chw = ncnn::VkMat();
+        ctx.reusable_out_hwc = ncnn::VkMat();
+        ctx.reusable_out_staging = ncnn::VkMat();
+        cmd.reset();
+    };
+
+    const bool phase_timing = reuse_phase_timing_enabled();
+    const auto stage_start = phase_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     std::vector<ncnn::VkMat> float_upload_staging;
-    ncnn::VkMat in_gpu_hwc;
     if (!detail::stage_raw_input(cmd, staging_vkallocator,
                                  input, in_total * sizeof(float), 4u,
-                                 opt, in_gpu_hwc, float_upload_staging)) {
-        cmd.reset();
+                                 opt, ctx.reusable_in_hwc, float_upload_staging,
+                                 &ctx.reusable_in_staging)) {
+        reset_on_error();
         return -1;
     }
 
+    const auto record_start = phase_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
     const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
-    ncnn::VkMat in_gpu_chw;
-    in_gpu_chw.create(width, height, channels, in_elemsize, 1, blob_vkallocator);
-    if (in_gpu_chw.empty()) {
-        cmd.reset();
+    const bool reuse_in_chw = !ctx.reusable_in_chw.empty() && ctx.reusable_in_chw.data != nullptr &&
+                              ctx.reusable_in_chw.dims == 3 && ctx.reusable_in_chw.w == width &&
+                              ctx.reusable_in_chw.h == height && ctx.reusable_in_chw.c == channels &&
+                              ctx.reusable_in_chw.elemsize == in_elemsize && ctx.reusable_in_chw.elempack == 1 &&
+                              ctx.reusable_in_chw.allocator == blob_vkallocator &&
+                              (ctx.reusable_in_chw.refcount == nullptr || *ctx.reusable_in_chw.refcount == 1);
+    if (!reuse_in_chw) {
+        ctx.reusable_in_chw = ncnn::VkMat();
+        ctx.reusable_in_chw.create(width, height, channels, in_elemsize, 1, blob_vkallocator);
+    }
+    if (ctx.reusable_in_chw.empty() || ctx.reusable_in_chw.data == nullptr) {
+        reset_on_error();
         return -1;
     }
 
     detail::record_hwc_to_chw(cmd, ctx.preproc.get(),
-                              in_gpu_hwc, in_gpu_chw, width, height, channels);
+                              ctx.reusable_in_hwc, ctx.reusable_in_chw, width, height, channels);
 
     ncnn::Extractor ex = ctx.net->create_extractor();
     ex.set_light_mode(true);
@@ -265,12 +317,12 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
 
     int ret = 0;
     if (ctx.input_idx >= 0) {
-        ret = ex.input(ctx.input_idx, in_gpu_chw);
+        ret = ex.input(ctx.input_idx, ctx.reusable_in_chw);
     } else {
-        ret = ex.input("data", in_gpu_chw);
+        ret = ex.input("data", ctx.reusable_in_chw);
     }
     if (ret != 0) {
-        cmd.reset();
+        reset_on_error();
         return ret;
     }
 
@@ -282,41 +334,97 @@ auto reuse_forward(ReuseContext& ctx, const float* input, float* output,
         if (ret != 0) ret = ex.extract("out", out_gpu, cmd);
     }
     if (ret != 0) {
-        cmd.reset();
+        reset_on_error();
         return ret;
     }
 
+    std::vector<ncnn::VkMat> device_keepalive;
     if (out_gpu.elempack != 1) {
         ncnn::VkMat out_unpacked;
         ctx.vkdev->convert_packing(out_gpu, out_unpacked, 1, cmd, opt);
         if (out_unpacked.data == nullptr) {
-            cmd.reset();
+            reset_on_error();
             return -1;
         }
-        out_gpu = out_unpacked;
+        device_keepalive.push_back(std::move(out_gpu));
+        out_gpu = std::move(out_unpacked);
     }
 
-    ncnn::VkMat out_gpu_hwc;
-    out_gpu_hwc.create(static_cast<int>(out_total), 4u, blob_vkallocator);
-    if (out_gpu_hwc.empty()) {
-        cmd.reset();
+    const bool reuse_out_hwc = !ctx.reusable_out_hwc.empty() && ctx.reusable_out_hwc.data != nullptr &&
+                               ctx.reusable_out_hwc.dims == 1 &&
+                               ctx.reusable_out_hwc.w == static_cast<int>(out_total) &&
+                               ctx.reusable_out_hwc.elemsize == 4u && ctx.reusable_out_hwc.elempack == 1 &&
+                               ctx.reusable_out_hwc.allocator == blob_vkallocator &&
+                               (ctx.reusable_out_hwc.refcount == nullptr || *ctx.reusable_out_hwc.refcount == 1);
+    if (!reuse_out_hwc) {
+        ctx.reusable_out_hwc = ncnn::VkMat();
+        ctx.reusable_out_hwc.create(static_cast<int>(out_total), 4u, 1, blob_vkallocator);
+    }
+    if (ctx.reusable_out_hwc.empty() || ctx.reusable_out_hwc.data == nullptr) {
+        reset_on_error();
         return -1;
     }
 
     detail::record_chw_to_hwc(cmd, ctx.postproc.get(),
-                              out_gpu, out_gpu_hwc, out_width, out_height, channels);
+                              out_gpu, ctx.reusable_out_hwc, out_width, out_height, channels);
 
-    ncnn::Mat out_cpu = detail::flat_1d_mat(out_total, output);
-    cmd.record_clone(out_gpu_hwc, out_cpu, opt);
-    if (out_cpu.data != static_cast<void*>(output)) {
-        cmd.reset();
+    const bool reuse_out_staging =
+        !ctx.reusable_out_staging.empty() && ctx.reusable_out_staging.data != nullptr &&
+        ctx.reusable_out_staging.mapped_ptr() != nullptr && ctx.reusable_out_staging.dims == 1 &&
+        ctx.reusable_out_staging.w == static_cast<int>(out_total) && ctx.reusable_out_staging.elemsize == 4u &&
+        ctx.reusable_out_staging.elempack == 1 && ctx.reusable_out_staging.allocator == staging_vkallocator &&
+        (ctx.reusable_out_staging.refcount == nullptr || *ctx.reusable_out_staging.refcount == 1);
+    if (!reuse_out_staging) {
+        ctx.reusable_out_staging = ncnn::VkMat();
+        ctx.reusable_out_staging.create(static_cast<int>(out_total), 4u, 1, staging_vkallocator);
+    }
+    if (ctx.reusable_out_staging.empty() || ctx.reusable_out_staging.data == nullptr ||
+        ctx.reusable_out_staging.mapped_ptr() == nullptr) {
+        reset_on_error();
         return -1;
     }
 
+    ncnn::Option opt_staging = opt;
+    opt_staging.blob_vkallocator = staging_vkallocator;
+    cmd.record_clone(ctx.reusable_out_hwc, ctx.reusable_out_staging, opt_staging);
+    if (ctx.reusable_out_staging.empty() || ctx.reusable_out_staging.data == nullptr ||
+        ctx.reusable_out_staging.mapped_ptr() == nullptr) {
+        reset_on_error();
+        return -1;
+    }
+
+    const auto fence_start = phase_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ret = cmd.submit_and_wait();
+    const auto copy_start = phase_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (ret == 0) {
+        ctx.reusable_out_staging.allocator->invalidate(ctx.reusable_out_staging.data);
+        std::memcpy(output, ctx.reusable_out_staging.mapped_ptr(), out_total * sizeof(float));
+        ctx.reusable_out_staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
+        ctx.reusable_out_staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+    }
+    const auto reset_start = phase_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    device_keepalive.clear();
+    out_gpu = ncnn::VkMat();
+    if (ret != 0) {
+        reset_on_error();
+        return ret;
+    }
     // reset() the command buffer for the next tile instead of destruct/reconstruct.
-    // This is the single optimization lever under test.
     cmd.reset();
+    if (phase_timing) {
+        const auto reset_end = std::chrono::steady_clock::now();
+        ctx.phase_timing.tiles += 1;
+        ctx.phase_timing.staging_ns +=
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(record_start - stage_start).count());
+        ctx.phase_timing.record_ns +=
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(fence_start - record_start).count());
+        ctx.phase_timing.fence_wait_ns +=
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(copy_start - fence_start).count());
+        ctx.phase_timing.output_copy_ns +=
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(reset_start - copy_start).count());
+        ctx.phase_timing.reset_ns +=
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(reset_end - reset_start).count());
+    }
     return ret;
 }
 
@@ -661,6 +769,9 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     engines.clear();
 
     // ================ PHASE B: reuse (one VkCompute per thread, reset() between) ================
+    for (auto& ctx : contexts) {
+        ctx->phase_timing.reset();
+    }
     std::print("\n── phase B: VkCompute reuse (cmd.reset() per tile) ──\n");
     PhaseSummary sb = run_phase(cfg, concurrency, rep, nvml, has_nvml,
         [&](std::stop_token stop, int idx, WorkerStats& st) {
@@ -669,6 +780,27 @@ auto GpuReuseTest::run(const TestConfig& cfg, Reporter& rep) -> int {
     std::print("  tiles/sec : {:.2f}\n", sb.tiles_per_s);
     std::print("  latency   : avg {:.3f} ms | p50 {:.3f} ms | p99 {:.3f} ms\n",
                sb.ms_avg, sb.ms_p50, sb.ms_p99);
+    if (reuse_phase_timing_enabled()) {
+        ReusePhaseTiming total;
+        for (const auto& ctx : contexts) {
+            total.tiles += ctx->phase_timing.tiles;
+            total.staging_ns += ctx->phase_timing.staging_ns;
+            total.record_ns += ctx->phase_timing.record_ns;
+            total.fence_wait_ns += ctx->phase_timing.fence_wait_ns;
+            total.output_copy_ns += ctx->phase_timing.output_copy_ns;
+            total.reset_ns += ctx->phase_timing.reset_ns;
+        }
+        if (total.tiles > 0) {
+            const double denom = static_cast<double>(total.tiles) * 1e6;
+            std::print("  phases    : staging {:.3f} ms | record {:.3f} ms | fence {:.3f} ms | "
+                       "copy {:.3f} ms | reset {:.3f} ms\n",
+                       static_cast<double>(total.staging_ns) / denom,
+                       static_cast<double>(total.record_ns) / denom,
+                       static_cast<double>(total.fence_wait_ns) / denom,
+                       static_cast<double>(total.output_copy_ns) / denom,
+                       static_cast<double>(total.reset_ns) / denom);
+        }
+    }
     if (has_nvml) {
         std::print("  GPU util  : avg {:.1f}% | p50 {:.1f}% | peak {:.1f}%\n",
                    sb.gpu_util_avg, sb.gpu_util_p50, sb.gpu_util_peak);

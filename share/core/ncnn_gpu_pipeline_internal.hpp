@@ -741,7 +741,8 @@ bool stage_raw_input(ncnn::VkCompute& cmd,
                      size_t elemsize,
                      ncnn::Option& opt,
                      ncnn::VkMat& dst,
-                     std::vector<ncnn::VkMat>& keepalive);
+                     std::vector<ncnn::VkMat>& keepalive,
+                     ncnn::VkMat* reusable_staging = nullptr);
 
 bool stage_u8_input(ncnn::VkCompute& cmd,
                     ncnn::VkAllocator* staging_vkallocator,
@@ -753,13 +754,18 @@ bool stage_u8_input(ncnn::VkCompute& cmd,
 
 bool stage_raw_input_for_device(ncnn::VkCompute* cmd, ncnn::VkAllocator* staging_vkallocator, const void* bytes,
                                 size_t total_bytes, size_t elemsize, ncnn::Option& opt, ncnn::VkMat& dst,
-                                std::vector<ncnn::VkMat>* keepalive, bool use_direct_staging);
+                                std::vector<ncnn::VkMat>* keepalive, bool use_direct_staging,
+                                ncnn::VkMat* reusable_staging = nullptr);
 
 bool stage_u8_input_for_device(ncnn::VkCompute* cmd, ncnn::VkAllocator* staging_vkallocator, const uint8_t* bytes,
                                size_t total, ncnn::Option& opt, ncnn::VkMat& dst, std::vector<ncnn::VkMat>* keepalive,
                                bool use_direct_staging);
 
 ncnn::Mat record_u8_download(ncnn::VkCompute& cmd, const ncnn::VkMat& gpu_u8, ncnn::Option& opt);
+
+auto record_u8_download_staging(ncnn::VkCompute& cmd, const ncnn::VkMat& gpu_u8, ncnn::VkAllocator* staging_vkallocator,
+                                const ncnn::Option& opt, std::string_view alloc_label,
+                                std::string_view map_error_message) -> std::expected<ncnn::VkMat, EngineError>;
 
 size_t full_output_gpu_bytes(size_t out_width, size_t out_height, int channels,
                              bool with_u8_staging);

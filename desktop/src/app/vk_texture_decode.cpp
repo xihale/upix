@@ -35,23 +35,9 @@ std::string animatedFormatForPath(const std::string& path) {
     return {};
 }
 
-} // namespace
-
-DecodedAnimPreview decodeAnimatedPreview(const std::string& path, int maxDim) {
-    const std::string fmt = animatedFormatForPath(path);
-    if (fmt.empty()) return {};
-
-    std::error_code ec;
-    const auto fsize = fs::file_size(path, ec);
-    if (ec || fsize == 0 || fsize > kMaxAnimPreviewFileBytes) return {};
-
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) return {};
-    std::vector<uint8_t> bytes(static_cast<size_t>(fsize));
-    if (!ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
-        return {};
-    }
-
+DecodedAnimPreview decodeAnimatedPreviewFromMemory(const std::string& fmt,
+                                                   const std::vector<uint8_t>& bytes,
+                                                   int maxDim) {
     const upix::AnimationInfo info = upix::probe_animation(fmt, bytes);
     if (!info.is_animated || info.frame_count <= 1 || info.width <= 0 || info.height <= 0) {
         return {};
@@ -90,6 +76,40 @@ DecodedAnimPreview decodeAnimatedPreview(const std::string& path, int maxDim) {
     return out;
 }
 
+} // namespace
+
+DecodedStageImage decodeStageImage(const std::string& path, int maxDim) {
+    DecodedStageImage out;
+    const std::string fmt = animatedFormatForPath(path);
+    if (fmt.empty()) {
+        out.rgba = decodeCappedRgba(path, maxDim);
+        return out;
+    }
+
+    std::error_code ec;
+    const auto fsize = fs::file_size(path, ec);
+    if (ec || fsize > kMaxAnimPreviewFileBytes) {
+        out.rgba = decodeCappedRgba(path, maxDim);
+        return out;
+    }
+    if (fsize == 0) {
+        return out;
+    }
+
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return out;
+    std::vector<uint8_t> bytes(static_cast<size_t>(fsize));
+    if (!ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+        return out;
+    }
+
+    out.anim = decodeAnimatedPreviewFromMemory(fmt, bytes, maxDim);
+    if (!out.anim.valid()) {
+        out.rgba = decodeCappedRgbaFromMemory(fmt, bytes, maxDim);
+    }
+    return out;
+}
+
 struct AsyncDecodeManager::Impl {
     void ensureWorkerLocked() {
         if (worker.joinable()) return;
@@ -119,9 +139,10 @@ struct AsyncDecodeManager::Impl {
             RgbaImage img;
             DecodedAnimPreview anim;
             if (req.kind != DecodeRequest::Kind::Thumb) {
-                anim = decodeAnimatedPreview(req.path, req.maxDim);
-            }
-            if (!anim.valid()) {
+                DecodedStageImage stage = decodeStageImage(req.path, req.maxDim);
+                img = std::move(stage.rgba);
+                anim = std::move(stage.anim);
+            } else {
                 img = decodeCappedRgba(req.path, req.maxDim);
             }
             const bool ok = anim.valid() || img.valid();

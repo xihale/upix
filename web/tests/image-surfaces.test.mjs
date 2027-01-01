@@ -536,7 +536,7 @@ test('queue thumbnails bind to 96px thumbUrl with decoding=async, ignore full-re
     assert.ok(remaining.length >= 2);
     actions.clearQueue();
     for (const item of remaining) {
-      assert.ok(revokedUrls.includes(item.url));
+      if (item.url) assert.ok(revokedUrls.includes(item.url));
       if (item.thumbUrl) assert.ok(revokedUrls.includes(item.thumbUrl));
     }
     assert.equal(store.get().queue.length, 0);

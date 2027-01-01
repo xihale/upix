@@ -49,6 +49,61 @@ uint8_t quantize_f16_to_u8(uint16_t h) {
     return static_cast<uint8_t>(std::clamp(static_cast<int>(std::floor(v + 0.5f)), 0, 255));
 }
 
+void test_clear_acc_weight(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* blob, const ncnn::Option& opt,
+                           const ncnn::Pipeline* clear_pipe, int acc_elems, int weight_elems) {
+    constexpr int kGuardElems = 16;
+    const int acc_cap = std::max(acc_elems, 0) + kGuardElems;
+    const int weight_cap = std::max(weight_elems, 0) + kGuardElems;
+
+    std::vector<float> acc_init(static_cast<size_t>(acc_cap));
+    for (int i = 0; i < acc_cap; ++i) {
+        acc_init[static_cast<size_t>(i)] = 123.5f + static_cast<float>(i % 97);
+    }
+    std::vector<float> weight_init(static_cast<size_t>(weight_cap));
+    for (int i = 0; i < weight_cap; ++i) {
+        weight_init[static_cast<size_t>(i)] = -77.25f - static_cast<float>(i % 89);
+    }
+
+    ncnn::VkCompute cmd(vkdev);
+    ncnn::Option local_opt = opt;
+    ncnn::Mat acc_cpu(acc_cap, acc_init.data(), 4u, 1);
+    ncnn::Mat weight_cpu(weight_cap, weight_init.data(), 4u, 1);
+
+    ncnn::VkMat acc_gpu;
+    ncnn::VkMat weight_gpu;
+    cmd.record_clone(acc_cpu, acc_gpu, local_opt);
+    cmd.record_clone(weight_cpu, weight_gpu, local_opt);
+    CHECK(!acc_gpu.empty() && !weight_gpu.empty());
+
+    detail::record_clear_acc_weight(cmd, clear_pipe, acc_gpu, acc_elems, weight_gpu, weight_elems);
+
+    ncnn::Mat acc_dl;
+    ncnn::Mat weight_dl;
+    cmd.record_clone(acc_gpu, acc_dl, local_opt);
+    cmd.record_clone(weight_gpu, weight_dl, local_opt);
+    CHECK(cmd.submit_and_wait() == 0);
+    CHECK(acc_dl.data != nullptr && weight_dl.data != nullptr);
+
+    const auto* got_acc = static_cast<const float*>(acc_dl.data);
+    for (int i = 0; i < acc_cap; ++i) {
+        if (i < acc_elems) {
+            CHECK(got_acc[i] == 0.0f);
+        } else {
+            CHECK(got_acc[i] == acc_init[static_cast<size_t>(i)]);
+        }
+    }
+
+    const auto* got_weight = static_cast<const float*>(weight_dl.data);
+    for (int i = 0; i < weight_cap; ++i) {
+        if (i < weight_elems) {
+            CHECK(got_weight[i] == 0.0f);
+        } else {
+            CHECK(got_weight[i] == weight_init[static_cast<size_t>(i)]);
+        }
+    }
+    (void)blob;
+}
+
 void test_float_roundtrip(ncnn::VulkanDevice* vkdev,
                           ncnn::VkAllocator* blob,
                           ncnn::VkAllocator* staging,
@@ -675,7 +730,8 @@ void test_blend_tile(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* blob, const n
 
 void test_normalize_and_quantize(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* blob, ncnn::VkAllocator* staging,
                                  const ncnn::Option& opt, const ncnn::Pipeline* norm_pipe,
-                                 const ncnn::Pipeline* norm_quant_pipe, int total_pixels, int ch) {
+                                 const ncnn::Pipeline* norm_to_dst_pipe, const ncnn::Pipeline* norm_quant_pipe,
+                                 int total_pixels, int ch) {
     const size_t total_floats = static_cast<size_t>(total_pixels) * static_cast<size_t>(ch);
     std::vector<float> src(total_floats);
     std::vector<float> weights(static_cast<size_t>(total_pixels));
@@ -720,6 +776,21 @@ void test_normalize_and_quantize(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* b
         cmd.record_pipeline(norm_pipe, bindings, constants, dispatcher);
     }
 
+    ncnn::VkMat out_to_dst_staging;
+    out_to_dst_staging.create(static_cast<int>(total_floats), 4u, 1, staging);
+    CHECK(!out_to_dst_staging.empty() && out_to_dst_staging.mapped_ptr() != nullptr);
+    {
+        std::vector<ncnn::VkMat> bindings = {src_quant_gpu, w_gpu, out_to_dst_staging};
+        std::vector<ncnn::vk_constant_type> constants(2);
+        constants[0].i = total_pixels;
+        constants[1].i = ch;
+        ncnn::VkMat dispatcher;
+        dispatcher.w = total_pixels;
+        dispatcher.h = 1;
+        dispatcher.c = 1;
+        cmd.record_pipeline(norm_to_dst_pipe, bindings, constants, dispatcher);
+    }
+
     ncnn::VkMat out_u8;
     out_u8.create(static_cast<int>((total_floats + 3u) / 4u), 4u, blob);
     CHECK(!out_u8.empty());
@@ -731,8 +802,10 @@ void test_normalize_and_quantize(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* b
     ncnn::Mat u8_dl = detail::record_u8_download(cmd, out_u8, local_opt);
     CHECK(cmd.submit_and_wait() == 0);
     CHECK(norm_dl.data != nullptr && u8_dl.data != nullptr);
+    out_to_dst_staging.allocator->invalidate(out_to_dst_staging.data);
 
     const auto* got_norm = static_cast<const float*>(norm_dl.data);
+    const auto* got_norm_to_dst = static_cast<const float*>(out_to_dst_staging.mapped_ptr());
     const auto* got_u8 = static_cast<const uint8_t*>(u8_dl.data);
     for (int px = 0; px < total_pixels; ++px) {
         const float w = weights[static_cast<size_t>(px)];
@@ -740,10 +813,12 @@ void test_normalize_and_quantize(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* b
             const size_t idx = static_cast<size_t>(px) * static_cast<size_t>(ch) + static_cast<size_t>(c);
             if (w <= 1e-6f) {
                 CHECK(got_norm[idx] == 0.0f);
+                CHECK(got_norm_to_dst[idx] == 0.0f);
                 CHECK(got_u8[idx] == 0u);
             } else {
                 const float want_f = src[idx] / w;
                 CHECK(std::fabs(got_norm[idx] - want_f) <= 1e-5f);
+                CHECK(std::fabs(got_norm_to_dst[idx] - want_f) <= 1e-5f);
                 const float scaled = std::clamp(src[idx] * (255.0f / w), 0.0f, 255.0f);
                 const uint8_t want_u8 =
                     static_cast<uint8_t>(std::clamp(static_cast<int>(std::floor(scaled + 0.5f)), 0, 255));
@@ -901,6 +976,8 @@ int main() {
         detail::acquire_custom_pipeline(vkdev, opt, detail::CustomShader::BlendTile, detail::kBlendTileComp, 32, 8, 1);
     auto norm_pipe = detail::acquire_custom_pipeline(vkdev, opt, detail::CustomShader::NormalizeByWeight,
                                                      detail::kNormalizeByWeightComp, 256, 1, 1);
+    auto norm_to_dst_pipe = detail::acquire_custom_pipeline(vkdev, opt, detail::CustomShader::NormalizeByWeightToDst,
+                                                            detail::kNormalizeByWeightToDstComp, 256, 1, 1);
     auto norm_quant_pipe = detail::acquire_custom_pipeline(vkdev, opt, detail::CustomShader::NormalizeQuantizeByWeight,
                                                            detail::kNormalizeQuantizeByWeightComp, 256, 1, 1);
     CHECK(hwc_to_chw != nullptr);
@@ -912,13 +989,22 @@ int main() {
     CHECK(clear_pipe != nullptr);
     CHECK(blend_pipe != nullptr);
     CHECK(norm_pipe != nullptr);
+    CHECK(norm_to_dst_pipe != nullptr);
     CHECK(norm_quant_pipe != nullptr);
 
     test_stage_input_for_device(vkdev, blob, staging, opt, hwc_to_chw.get(), hwc_u8_to_chw.get());
 
+    const std::pair<int, int> clear_cases[] = {
+        {0, 0},     {0, 1},     {1, 0},     {0, 257},  {257, 0},  {1, 1},      {3, 3},       {3, 5},       {5, 3},
+        {255, 256}, {256, 257}, {257, 255}, {1025, 1}, {1, 1025}, {1025, 257}, {5109, 1703}, {1703, 5109},
+    };
+    for (auto [acc_elems, weight_elems] : clear_cases) {
+        test_clear_acc_weight(vkdev, blob, opt, clear_pipe.get(), acc_elems, weight_elems);
+    }
+
     const std::pair<int, int> dims[] = {
         {1, 1}, {2, 1}, {3, 1}, {4, 1}, {5, 1},
-        {5, 3}, {8, 4}, {257, 17}, {512, 512},
+        {5, 3}, {8, 4}, {257, 17}, {511, 1}, {512, 1}, {513, 1}, {512, 512},
     };
 
     for (int ch : {1, 3, 4}) {
@@ -931,11 +1017,16 @@ int main() {
         test_odd_cstep_fallbacks(vkdev, blob, staging, opt,
                                  chw_to_hwc.get(), chw_to_hwc_u8.get(), 5, 3, ch);
 
-        for (int t : {0, 1, 2, 4, 6}) {
+        for (int t : {0, 1, 2, 3, 4, 5, 6, 7}) {
             // Interior + partial right-edge workgroup (70 = 64 + 6)
             test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 20, 5, 3, 70, 11, ch, ch, false,
                                  t);
             test_crop_u8_to_chw(vkdev, blob, staging, opt, crop_u8_to_chw.get(), 130, 20, 5, 3, 70, 11, ch, false, t);
+            // Multi-workgroup even dst_w for both even and odd transforms (38 = 32 + 6)
+            test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 50, 5, 3, 70, 38, ch, ch, false,
+                                 t);
+            test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 50, 3, 1, 65, 38, ch, ch, false,
+                                 t);
             // Odd tile width fallback
             test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 20, 3, 1, 65, 9, ch, ch, false,
                                  t);
@@ -955,14 +1046,22 @@ int main() {
         }
 
         for (int total_pixels : {1, 2, 3, 4, 5, 17, 255, 256, 257, 1023, 1024, 1025, 1300}) {
-            test_normalize_and_quantize(vkdev, blob, staging, opt, norm_pipe.get(), norm_quant_pipe.get(), total_pixels,
-                                        ch);
+            test_normalize_and_quantize(vkdev, blob, staging, opt, norm_pipe.get(), norm_to_dst_pipe.get(),
+                                        norm_quant_pipe.get(), total_pixels, ch);
         }
     }
 
-    for (int t : {0, 2, 4, 6}) {
-        // RGBA float source -> RGB CHW destination
+    for (int t : {1, 3, 5, 7}) {
+        // 2-channel odd-TTA transpose (even and odd widths)
+        test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 50, 5, 3, 70, 38, 2, 2, false, t);
+        test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 20, 3, 1, 65, 11, 2, 2, false, t);
+    }
+
+    for (int t : {0, 1, 2, 3, 4, 5, 6, 7}) {
+        // RGBA float source -> RGB CHW destination (even and odd widths)
         test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 20, 5, 3, 70, 11, 4, 3, false, t);
+        test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 50, 5, 3, 70, 38, 4, 3, false, t);
+        test_crop_f32_to_chw(vkdev, blob, staging, opt, crop_f32_to_chw.get(), 130, 20, 3, 1, 65, 12, 4, 3, false, t);
     }
     test_crop_u8_rgba_to_rgb_parity(vkdev, blob, staging, opt, crop_u8_to_chw.get());
     test_normalize_quantize_rgb_to_rgba_stride(vkdev, blob, staging, opt, norm_quant_pipe.get());
@@ -976,6 +1075,7 @@ int main() {
     clear_pipe.reset();
     blend_pipe.reset();
     norm_pipe.reset();
+    norm_to_dst_pipe.reset();
     norm_quant_pipe.reset();
     vkdev->reclaim_blob_allocator(blob);
     vkdev->reclaim_staging_allocator(staging);

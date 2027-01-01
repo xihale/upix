@@ -254,6 +254,84 @@ test('pinImageU8 with srcChannels=4 and dstChannels=3 produces identical normali
   assert.equal(live.size, 0);
 });
 
+test('pinImageU8 scaleChannel scales RGBA alpha directly in WASM without extra source copy, handles OOM, and falls back to legacy export', () => {
+  // 1. Direct upix_bicubic_scale_channel_u8 path
+  const channelCalls = [];
+  const { bridge, memory, allocs, live } = createMockWasmBridge({
+    extraExports: {
+      upix_bicubic_scale_channel_u8(srcPtr, srcW, srcH, srcStride, chOff, dstPtr, dstW, dstH) {
+        channelCalls.push({ srcPtr, srcW, srcH, srcStride, chOff, dstPtr, dstW, dstH });
+        const src = new Uint8Array(memory.buffer, srcPtr, srcW * srcH * srcStride);
+        const dst = new Uint8Array(memory.buffer, dstPtr, dstW * dstH);
+        for (let i = 0; i < dst.length; i += 1) {
+          dst[i] = src[(i % (srcW * srcH)) * srcStride + chOff];
+        }
+      },
+    },
+  });
+
+  const rgba = new Uint8Array([
+    10, 20, 30, 111,
+    40, 50, 60, 222,
+    70, 80, 90, 55,
+    100, 110, 120, 99,
+  ]);
+  const pinned = bridge.pinImageU8(rgba, 2, 2, 4);
+  assert.equal(allocs.length, 1);
+
+  const scaled = pinned.scaleChannel(3, 4, 2);
+  assert.equal(channelCalls.length, 1);
+  assert.equal(channelCalls[0].srcPtr, allocs[0][0]);
+  assert.equal(channelCalls[0].srcStride, 4);
+  assert.equal(channelCalls[0].chOff, 3);
+  assert.equal(channelCalls[0].dstW, 4);
+  assert.equal(channelCalls[0].dstH, 2);
+  assert.equal(scaled.length, 8);
+  assert.deepEqual(Array.from(scaled.subarray(0, 4)), [111, 222, 55, 99]);
+  assert.equal(allocs.length, 2, 'only destination alpha buffer should be allocated');
+  assert.equal(live.size, 1, 'destination alpha buffer must be freed after copy');
+
+  pinned.dispose();
+  assert.equal(live.size, 0);
+
+  // 2. OOM on dst allocation frees cleanly and throws wasmAlphaScaleAllocFailed
+  const oomMock = createMockWasmBridge({
+    failAllocCalls: new Set([2]),
+    extraExports: {
+      upix_bicubic_scale_channel_u8() {
+        assert.fail('must not invoke WASM when dst alloc fails');
+      },
+    },
+  });
+  const oomPinned = oomMock.bridge.pinImageU8(rgba, 2, 2, 4);
+  assert.throws(
+    () => oomPinned.scaleChannel(3, 4, 4),
+    (err) => err.message === t('runtime.wasmAlphaScaleAllocFailed'),
+  );
+  oomPinned.dispose();
+  assert.equal(oomMock.live.size, 0);
+
+  // 3. Legacy fallback when upix_bicubic_scale_channel_u8 is absent
+  let legacyCalls = 0;
+  const legacyMock = createMockWasmBridge({
+    extraExports: {
+      upix_bicubic_scale_u8(srcPtr, srcW, srcH, dstPtr, dstW, dstH) {
+        legacyCalls += 1;
+        const src = new Uint8Array(legacyMock.memory.buffer, srcPtr, srcW * srcH);
+        const dst = new Uint8Array(legacyMock.memory.buffer, dstPtr, dstW * dstH);
+        dst.fill(src[0]);
+      },
+    },
+  });
+  const legacyPinned = legacyMock.bridge.pinImageU8(rgba, 2, 2, 4);
+  const legacyOut = legacyPinned.scaleChannel(3, 4, 4);
+  assert.equal(legacyCalls, 1);
+  assert.equal(legacyOut.length, 16);
+  assert.equal(legacyOut[0], 111);
+  legacyPinned.dispose();
+  assert.equal(legacyMock.live.size, 0);
+});
+
 test('createBlendSession grows tile scratch, recovers from OOM without double-free, and disposes idempotently', () => {
   const blendCalls = [];
   // Alloc 1: accum, Alloc 2: weight, Alloc 3: first tile (16B), Alloc 4: growth OOM (64B), Alloc 5: recovery (32B)

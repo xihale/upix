@@ -521,6 +521,36 @@ pub export fn upix_bicubic_scale_u8(
     bicubic.bicubicScaleU8(allocator, sp[0..src_len], src_w, src_h, dp[0..dst_len], dst_w, dst_h) catch return;
 }
 
+pub export fn upix_bicubic_scale_channel_u8(
+    src_ptr: ?[*]const u8,
+    src_w: u32,
+    src_h: u32,
+    src_stride: u32,
+    channel_offset: u32,
+    dst_ptr: ?[*]u8,
+    dst_w: u32,
+    dst_h: u32,
+) void {
+    const sp = src_ptr orelse return;
+    const dp = dst_ptr orelse return;
+    if (src_w == 0 or src_h == 0 or dst_w == 0 or dst_h == 0) return;
+    if (src_stride == 0 or channel_offset >= src_stride) return;
+    const src_px = std.math.mul(usize, @as(usize, src_w), @as(usize, src_h)) catch return;
+    const src_len = std.math.mul(usize, src_px, @as(usize, src_stride)) catch return;
+    const dst_len = std.math.mul(usize, @as(usize, dst_w), @as(usize, dst_h)) catch return;
+    bicubic.bicubicScaleChannelU8(
+        allocator,
+        sp[0..src_len],
+        src_w,
+        src_h,
+        src_stride,
+        channel_offset,
+        dp[0..dst_len],
+        dst_w,
+        dst_h,
+    ) catch return;
+}
+
 pub export fn upix_resize_image_u8(
     src_ptr: ?[*]const u8,
     src_len: usize,

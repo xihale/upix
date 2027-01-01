@@ -326,12 +326,10 @@
     <string name="remote_error_pc_unreachable">PC unreachable</string>
     <string name="remote_error_session_closed">PC session is closed</string>
     <string name="remote_error_output_not_decodable">Remote output is not decodable</string>
-    <string name="remote_error_persist_output_failed">Failed to save remote output</string>
     <string name="remote_error_avif_decode_unsupported">PC does not support AVIF decoding. Enable AVIF support on your PC and try again.</string>
     <string name="remote_error_read_input_failed">Failed to read image input: %1$s</string>
     <string name="remote_error_input_not_decodable">Input is not a decodable image: %1$s</string>
     <string name="remote_error_upload_failed">Upload failed</string>
-    <string name="remote_error_create_output_dir">Failed to create output directory: %1$s</string>
 
     <!-- Settings screen -->
     <string name="settings_section_general">General</string>

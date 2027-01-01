@@ -560,19 +560,10 @@ int cmd_process(const args::Process& a) {
 
         const auto process_start_time = std::chrono::steady_clock::now();
         auto anim_res = upix::upscale_animated_from_memory(
-            input_ext,
-            input_bytes,
-            out_format,
-            input_path,
-            *engine,
-            config,
-            tile_config,
-            model_input_channels,
-            sr_xmp,
-            [&](const upix::ProcessingProgress& progress) {
-                report_progress(progress, process_start_time);
-            },
-            g_cancel_requested);
+            input_ext, input_bytes, out_format, input_path, *engine, config, tile_config, model_input_channels, sr_xmp,
+            [&](const upix::ProcessingProgress& progress) { report_progress(progress, process_start_time); },
+            g_cancel_requested,
+            /*max_total_pixels=*/0, cli_cancel_stop_token());
         if (!anim_res.has_value()) {
             LOG_ERROR("Engine", "Animated processing failed: {}", anim_res.error().message);
             return 1;

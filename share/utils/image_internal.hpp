@@ -221,7 +221,7 @@ auto load_jpeg(std::span<const uint8_t> buffer, int max_dim = 0) -> std::expecte
 auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp, const EncoderOptions& opts,
                          const ImageMetadata& metadata = {}) -> std::expected<std::vector<uint8_t>, ImageError>;
 
-auto load_webp(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError>;
+auto load_webp(std::span<const uint8_t> buffer, int max_dim = 0) -> std::expected<Image, ImageError>;
 
 auto save_bmp_to_memory(const Image& image) -> std::expected<std::vector<uint8_t>, ImageError>;
 

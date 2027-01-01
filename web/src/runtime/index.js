@@ -843,22 +843,13 @@ class UpixRuntime {
     const supportsAlphaOut = resolvedFormat !== 'jpeg';
     const outChannels = srcChannels === 4 && supportsAlphaOut ? 4 : modelChannels;
 
-    let alphaScaled = null;
-    if (srcChannels === 4 && outChannels === 4) {
-      const pxCount = inW * inH;
-      const alphaIn = new Uint8Array(pxCount);
-      for (let i = 0; i < pxCount; i += 1) {
-        alphaIn[i] = decoded.pixels[i * 4 + 3];
-      }
-      alphaScaled = this.wasm.bicubicScaleU8(alphaIn, inW, inH, outW, outH);
-    }
-
     const pinnedInput = this.wasm.pinImageU8(decoded.pixels, inW, inH, decoded.pixelChannels ?? srcChannels);
 
     // `pinnedInput` now owns the only needed copy (inside WASM linear memory).
     // Drop the JS-side decoded pixels: they would otherwise stay reachable for
     // the entire tiled run (e.g. 48MB for a 12MP RGBA source).
     decoded.pixels = null;
+    let alphaScaled = null;
     let currentTileSize = tileSize > 0 ? tileSize : chooseAutoTileSize(backendUsed, modelPayload.name);
     let finalPixelsU8;
     let deviceName;
@@ -866,6 +857,9 @@ class UpixRuntime {
     let fallbackFrom = '';
 
     try {
+      if (srcChannels === 4 && outChannels === 4) {
+        alphaScaled = pinnedInput.scaleChannel(3, outW, outH);
+      }
       while (true) {
         if (signal && signal.aborted) {
           throw new DOMException(t('common.cancelled'), 'AbortError');

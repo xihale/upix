@@ -573,7 +573,8 @@ auto BatchRunner::infer_prepared_task(PreparedTask&& prepared, Engine& eng, Infe
                 }
                 callbacks.on_progress(prog, static_cast<int>(eta));
             },
-            cancel);
+            cancel,
+            /*max_total_pixels=*/0, stop_token);
         if (!anim_res.has_value()) {
             const bool retryable = anim_res.error().transient_gpu;
             const bool stalled = anim_res.error().submit_stalled;

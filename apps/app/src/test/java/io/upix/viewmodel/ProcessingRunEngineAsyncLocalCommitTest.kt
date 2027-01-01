@@ -18,6 +18,7 @@ import io.upix.data.repository.ProcessingCheckpointRepository
 import io.upix.data.repository.ProcessingCheckpointStore
 import io.upix.data.repository.ProcessingQueueSnapshot
 import io.upix.data.repository.ProcessingQueueStore
+import io.upix.data.repository.ReadyOutputPair
 import io.upix.data.repository.ResolvedImageInput
 import io.upix.util.StringProvider
 import java.io.File
@@ -367,6 +368,144 @@ class ProcessingRunEngineAsyncLocalCommitTest {
             )
         }
 
+    @Test
+    fun finalizeCompletedRun_skipsReadyOutputPairsWhenCommittedOutputsCoverAllImages() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputs = listOf("fresh_1.png", "fresh_2.png", "fresh_3.png").map { name ->
+                ResolvedImageInput(uri = Uri.parse("content://images/$name"), displayName = name)
+            }
+            val outputRoot = tempFolder.newFolder("fresh_reuse_out")
+            val outputStore = RecordingDirectOutputStore(
+                outputRoot = outputRoot,
+                commitUriPrefix = "content://media/external/images/media/"
+            )
+            val processingStore = DirectBytesProcessingStore(payloadSize = 1024)
+            val viewModel = makeViewModel(
+                inputs = inputs,
+                outputStore = outputStore,
+                checkpointStore = InMemoryCheckpointStore(),
+                processingStore = processingStore
+            )
+
+            viewModel.startProcessing(
+                imagePath = "content://source/fresh_reuse",
+                modelName = TEST_MODEL_NAME,
+                distributedMode = false
+            )
+            waitUntilIdle(viewModel) { !viewModel.isProcessingJobActive() }
+
+            assertEquals(ProcessingStatus.COMPLETED, viewModel.uiState.value.task?.status)
+            assertEquals(0, outputStore.readyOutputPairsCalls.get())
+
+            val expectedOutputs = inputs.map { "content://media/external/images/media/${it.displayName}" }
+            val expectedComparePairs = inputs.associate { input ->
+                "content://media/external/images/media/${input.displayName}" to input.uri.toString()
+            }
+            val outcome = viewModel.uiState.value.lastRunOutcome
+            assertNotNull(outcome)
+            assertEquals(expectedOutputs, outcome!!.outputUris)
+            assertEquals(expectedComparePairs, outcome.outputInputUris)
+            assertEquals(expectedOutputs.first(), outcome.outputUri)
+            assertEquals(inputs.first().uri.toString(), outcome.inputUri)
+        }
+
+    @Test
+    fun finalizeCompletedRun_resumedAndAllPreExistingRunsPopulateAllOutputsAndComparePairs() =
+        runTest(mainDispatcherRule.testDispatcher) {
+            val inputs = listOf("item_1.png", "item_2.png", "item_3.png").map { name ->
+                ResolvedImageInput(uri = Uri.parse("content://images/$name"), displayName = name)
+            }
+
+            // Case 1: Resumed run where item_1.png already existed before the run.
+            val resumedRoot = tempFolder.newFolder("resumed_out")
+            val preExistingUri1 = "content://media/external/images/media/101"
+            val resumedOutputStore = RecordingDirectOutputStore(
+                outputRoot = resumedRoot,
+                preExistingOutputsByName = mapOf("item_1.png" to preExistingUri1)
+            )
+            val resumedViewModel = makeViewModel(
+                inputs = inputs,
+                outputStore = resumedOutputStore,
+                checkpointStore = InMemoryCheckpointStore(),
+                processingStore = DirectBytesProcessingStore(payloadSize = 1024)
+            )
+
+            resumedViewModel.startProcessing(
+                imagePath = "content://source/resumed",
+                modelName = TEST_MODEL_NAME,
+                distributedMode = false
+            )
+            waitUntilIdle(resumedViewModel) { !resumedViewModel.isProcessingJobActive() }
+
+            assertEquals(ProcessingStatus.COMPLETED, resumedViewModel.uiState.value.task?.status)
+            assertEquals(listOf("item_2.png", "item_3.png"), resumedOutputStore.committedNames)
+            assertEquals(1, resumedOutputStore.readyOutputPairsCalls.get())
+
+            val expectedResumedOutputs = listOf(
+                preExistingUri1,
+                File(resumedRoot, "item_2.png").absolutePath,
+                File(resumedRoot, "item_3.png").absolutePath
+            )
+            val expectedResumedComparePairs = mapOf(
+                preExistingUri1 to "content://images/item_1.png",
+                File(resumedRoot, "item_2.png").absolutePath to "content://images/item_2.png",
+                File(resumedRoot, "item_3.png").absolutePath to "content://images/item_3.png"
+            )
+            val resumedOutcome = resumedViewModel.uiState.value.lastRunOutcome
+            assertNotNull(resumedOutcome)
+            assertEquals(expectedResumedOutputs, resumedOutcome!!.outputUris)
+            assertEquals(expectedResumedComparePairs, resumedOutcome.outputInputUris)
+
+            // Case 2: All-pre-existing run where every image already has a ready output.
+            val allExistingRoot = tempFolder.newFolder("all_existing_out")
+            val preExistingAll = mapOf(
+                "item_1.png" to "content://media/external/images/media/201",
+                "item_2.png" to "content://media/external/images/media/202",
+                "item_3.png" to "content://media/external/images/media/203"
+            )
+            val allExistingOutputStore = RecordingDirectOutputStore(
+                outputRoot = allExistingRoot,
+                preExistingOutputsByName = preExistingAll
+            )
+            val allExistingProcessingStore = DirectBytesProcessingStore(payloadSize = 1024)
+            val allExistingViewModel = makeViewModel(
+                inputs = inputs,
+                outputStore = allExistingOutputStore,
+                checkpointStore = InMemoryCheckpointStore(),
+                processingStore = allExistingProcessingStore
+            )
+
+            allExistingViewModel.startProcessing(
+                imagePath = "content://source/all_existing",
+                modelName = TEST_MODEL_NAME,
+                distributedMode = false
+            )
+            waitUntilIdle(allExistingViewModel) { !allExistingViewModel.isProcessingJobActive() }
+
+            assertEquals(ProcessingStatus.COMPLETED, allExistingViewModel.uiState.value.task?.status)
+            assertEquals(0, allExistingProcessingStore.processToBytesCalls.get())
+            assertEquals(1, allExistingOutputStore.readyOutputPairsCalls.get())
+
+            val allExistingOutcome = allExistingViewModel.uiState.value.lastRunOutcome
+            assertNotNull(allExistingOutcome)
+            assertEquals(
+                listOf(
+                    "content://media/external/images/media/201",
+                    "content://media/external/images/media/202",
+                    "content://media/external/images/media/203"
+                ),
+                allExistingOutcome!!.outputUris
+            )
+            assertEquals(
+                mapOf(
+                    "content://media/external/images/media/201" to "content://images/item_1.png",
+                    "content://media/external/images/media/202" to "content://images/item_2.png",
+                    "content://media/external/images/media/203" to "content://images/item_3.png"
+                ),
+                allExistingOutcome.outputInputUris
+            )
+        }
+
     private fun waitForLatch(latch: CountDownLatch) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
         while (latch.count > 0 && System.nanoTime() < deadline) {
@@ -441,14 +580,20 @@ class ProcessingRunEngineAsyncLocalCommitTest {
         private val writeToDisk: Boolean = false,
         private val commitDelayMs: Long = 0L,
         private val bytesWrittenCounter: AtomicLong? = null,
+        private val preExistingOutputsByName: Map<String, String> = emptyMap(),
+        private val commitUriPrefix: String? = null,
         private val onCommitBytesStart: ((ResolvedImageInput) -> Unit)? = null,
         private val onCommitBytesEnd: ((ResolvedImageInput) -> Unit)? = null
     ) : BatchOutputStore {
         val fileCommitCalls = AtomicInteger(0)
         val bytesCommitCalls = AtomicInteger(0)
+        val readyOutputPairsCalls = AtomicInteger(0)
         val activeCommits = AtomicInteger(0)
         val peakConcurrentCommits = AtomicInteger(0)
         val committedNames: MutableList<String> = Collections.synchronizedList(mutableListOf())
+        private val outputsByName = java.util.concurrent.ConcurrentHashMap<String, String>().apply {
+            putAll(preExistingOutputsByName)
+        }
 
         override fun prepareOutputDirectory(
             source: String,
@@ -473,8 +618,23 @@ class ProcessingRunEngineAsyncLocalCommitTest {
         override fun outputFileFor(outputDirectory: BatchOutputDirectory, input: ResolvedImageInput): File =
             File(outputRoot, input.displayName)
 
-        override fun isOutputReady(outputDirectory: BatchOutputDirectory, input: ResolvedImageInput): Boolean = false
-        override fun firstReadyOutputUri(outputDirectory: BatchOutputDirectory, inputs: List<ResolvedImageInput>): String? = null
+        override fun isOutputReady(outputDirectory: BatchOutputDirectory, input: ResolvedImageInput): Boolean =
+            outputsByName.containsKey(input.displayName)
+
+        override fun firstReadyOutputUri(outputDirectory: BatchOutputDirectory, inputs: List<ResolvedImageInput>): String? =
+            inputs.firstNotNullOfOrNull { outputsByName[it.displayName] }
+
+        override fun readyOutputPairs(
+            outputDirectory: BatchOutputDirectory,
+            inputs: List<ResolvedImageInput>
+        ): List<ReadyOutputPair> {
+            readyOutputPairsCalls.incrementAndGet()
+            return inputs.mapNotNull { input ->
+                val outUri = outputsByName[input.displayName] ?: return@mapNotNull null
+                ReadyOutputPair(inputUri = input.uri.toString(), outputUri = outUri)
+            }
+        }
+
         override fun hasBackup(input: ResolvedImageInput): Boolean = false
         override fun restoreBackup(input: ResolvedImageInput): Result<Unit> = Result.success(Unit)
         override fun discardOutputFile(outputFile: File) = Unit
@@ -505,10 +665,12 @@ class ProcessingRunEngineAsyncLocalCommitTest {
                     target.writeBytes(encodedBytes)
                 }
                 bytesWrittenCounter?.addAndGet(encodedBytes.size.toLong())
+                val destination = commitUriPrefix?.let { "$it${input.displayName}" } ?: target.absolutePath
                 bytesCommitCalls.incrementAndGet()
                 committedNames.add(input.displayName)
+                outputsByName[input.displayName] = destination
                 onCommitBytesEnd?.invoke(input)
-                return Result.success(target.absolutePath)
+                return Result.success(destination)
             } finally {
                 activeCommits.decrementAndGet()
             }

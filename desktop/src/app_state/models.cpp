@@ -87,21 +87,24 @@ void AppState::setModelSource(const std::string& src) {
         if (snap_.model_source == normalized) return;
         snap_.model_source = normalized;
         auto_dl_default_attempted_ = false;
+        remote_models_cache_.clear();
+        remote_models_cache_source_.reset();
+        remote_models_loaded_ = false;
+        remote_models_loading_ = false;
+        remote_models_ready_or_loading_.store(false, std::memory_order_release);
+        ++remote_fetch_gen_;
         scheduleSavePrefs();
         publishLocked();
     }
-    refreshModels();
+    refreshRemoteModels();
 }
 
-void AppState::refreshModels() {
-    upix::ModelSource src = upix::default_model_source();
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        if (auto parsed = upix::parse_model_source(snap_.model_source)) {
-            src = *parsed;
-        }
-    }
-    spawnWorker([this, src](std::shared_ptr<std::atomic<bool>>) {
+void AppState::refreshLocalModels() {
+    refreshLocalModelsImpl(false);
+}
+
+void AppState::refreshLocalModelsImpl(bool checkAutoDownload) {
+    spawnWorker([this, checkAutoDownload](std::shared_ptr<std::atomic<bool>> alive) {
         const std::string dir = upix::default_models_dir();
         std::vector<ModelItem> inst;
         {
@@ -118,18 +121,73 @@ void AppState::refreshModels() {
                 }
             }
         }
-        post([this, dir, inst = std::move(inst)]() mutable {
+        if (!alive->load(std::memory_order_acquire)) return;
+        post([this, dir, inst = std::move(inst), checkAutoDownload]() mutable {
             snap_.models_dir = dir;
             detail::cowAssign(snap_.installed, std::move(inst));
             rebuildModelGroups();
+            if (checkAutoDownload && !fake_mode_ && !auto_dl_default_attempted_ &&
+                snap_.model == Snapshot::kDefaultModel && snap_.downloading.empty()) {
+                const bool installed = std::any_of(
+                    snap_.installed.begin(), snap_.installed.end(),
+                    [](const ModelItem& m) { return m.name == Snapshot::kDefaultModel; });
+                if (!installed) {
+                    ensureRemoteModelsLoaded();
+                }
+            }
         });
+    });
+}
 
-        auto cat = upix::fetch_remote_models_or_catalog("", src);
+void AppState::ensureRemoteModelsLoaded() {
+    if (remote_models_ready_or_loading_.load(std::memory_order_acquire)) {
+        return;
+    }
+    upix::ModelSource src = upix::default_model_source();
+    std::uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (fake_mode_ || remote_models_loading_ || remote_models_loaded_) {
+            return;
+        }
+        if (auto parsed = upix::parse_model_source(snap_.model_source)) {
+            src = *parsed;
+        }
+        remote_models_loading_ = true;
+        remote_models_ready_or_loading_.store(true, std::memory_order_release);
+        gen = ++remote_fetch_gen_;
+    }
+    startRemoteModelsFetch(src, gen);
+}
+
+void AppState::refreshRemoteModels() {
+    upix::ModelSource src = upix::default_model_source();
+    std::uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (fake_mode_) {
+            return;
+        }
+        if (auto parsed = upix::parse_model_source(snap_.model_source)) {
+            src = *parsed;
+        }
+        remote_models_loading_ = true;
+        remote_models_ready_or_loading_.store(true, std::memory_order_release);
+        gen = ++remote_fetch_gen_;
+    }
+    startRemoteModelsFetch(src, gen);
+}
+
+void AppState::startRemoteModelsFetch(upix::ModelSource src, std::uint64_t gen) {
+    auto fetcher = test_hooks_.fetch_remote_catalog;
+    spawnWorker([this, src, gen, fetcher = std::move(fetcher)](std::shared_ptr<std::atomic<bool>> alive) {
+        auto cat = fetcher ? fetcher(src) : upix::fetch_remote_models_or_catalog("", src);
         std::string err = cat.fallback_error.value_or("");
+        const bool liveCatalog = !cat.fallback_error.has_value();
         std::optional<upix::RemoteModel> autoTarget;
-        if (!cat.fallback_error) {
+        if (liveCatalog) {
             for (const auto& m : cat.models) {
-                if (m.name == Snapshot::kDefaultModel) {
+                if (m.name == Snapshot::kDefaultModel && !m.sha256.empty()) {
                     autoTarget = m;
                     break;
                 }
@@ -146,8 +204,25 @@ void AppState::refreshModels() {
                 std::string(meta.scene), meta.recommended, true
             });
         }
-        post([this, rem = std::move(rem), err = std::move(err),
+        if (!alive->load(std::memory_order_acquire)) return;
+        post([this, src, gen, liveCatalog, cachedModels = std::move(cat.models),
+              rem = std::move(rem), err = std::move(err),
               autoTarget = std::move(autoTarget)]() mutable {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (fake_mode_ || gen != remote_fetch_gen_) {
+                    return;
+                }
+                remote_models_loading_ = false;
+                remote_models_loaded_ = true;
+                if (liveCatalog) {
+                    remote_models_cache_ = std::move(cachedModels);
+                    remote_models_cache_source_ = src;
+                } else {
+                    remote_models_cache_.clear();
+                    remote_models_cache_source_.reset();
+                }
+            }
             snap_.remote_error = std::move(err);
             detail::cowAssign(snap_.remote, std::move(rem));
             rebuildModelGroups();
@@ -165,6 +240,11 @@ void AppState::refreshModels() {
     });
 }
 
+void AppState::refreshModels() {
+    refreshLocalModels();
+    refreshRemoteModels();
+}
+
 void AppState::importModels(const std::vector<std::string>& paths) {
     if (paths.empty()) return;
     {
@@ -177,7 +257,7 @@ void AppState::importModels(const std::vector<std::string>& paths) {
         post([this, res]() {
             if (res.ok) {
                 snap_.models_status.clear();
-                refreshModels();
+                refreshLocalModels();
             } else {
                 snap_.models_status = res.error.empty()
                     ? upix::i18n::tr(upix::i18n::Key::ModelsImportFailed)
@@ -189,7 +269,25 @@ void AppState::importModels(const std::vector<std::string>& paths) {
 }
 
 void AppState::downloadModel(const std::string& name) {
-    startModelDownload(name, std::nullopt);
+    std::optional<upix::RemoteModel> cached;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        upix::ModelSource src = upix::default_model_source();
+        if (auto parsed = upix::parse_model_source(snap_.model_source)) {
+            src = *parsed;
+        }
+        if (remote_models_cache_source_ == src) {
+            for (const auto& m : remote_models_cache_) {
+                if (m.name == name) {
+                    if (!m.sha256.empty()) {
+                        cached = m;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    startModelDownload(name, std::move(cached));
 }
 
 void AppState::cancelModelDownload() {
@@ -233,8 +331,12 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
         snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadingFmt, name);
         publishLocked();
     }
+    auto fetchRemoteModels = test_hooks_.fetch_remote_models;
+    auto downloadModelFn = test_hooks_.download_model;
     spawnWorker([this, name, src, cancelFlag, shutdownCancel,
-                 prefetched = std::move(prefetched)](std::shared_ptr<std::atomic<bool>>) {
+                 prefetched = std::move(prefetched),
+                 fetchRemoteModels = std::move(fetchRemoteModels),
+                 downloadModelFn = std::move(downloadModelFn)](std::shared_ptr<std::atomic<bool>>) {
         auto isCancelled = [cancelFlag, shutdownCancel]() {
             return cancelFlag->load(std::memory_order_acquire) ||
                    shutdownCancel->load(std::memory_order_acquire);
@@ -252,9 +354,11 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
             return;
         }
         std::optional<upix::RemoteModel> resolved = prefetched;
-        if (!resolved) {
+        if (!resolved || resolved->sha256.empty()) {
+            resolved.reset();
             std::string err;
-            auto remote = upix::fetch_remote_models("", src, err);
+            auto remote = fetchRemoteModels ? fetchRemoteModels(src, err)
+                                            : upix::fetch_remote_models("", src, err);
             if (remote) {
                 for (const auto& m : *remote) {
                     if (m.name == name) { resolved = m; break; }
@@ -287,17 +391,19 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
             return;
         }
         auto progressCoalescer = std::make_shared<detail::DownloadProgressCoalescer>();
-        auto res = upix::download_model(*resolved, upix::default_models_dir(),
-            [this, name, cancelFlag, progressCoalescer](const upix::DownloadProgress& p) {
-                if (cancelFlag->load(std::memory_order_acquire)) return;
-                if (!progressCoalescer->submit(p.downloaded, p.total)) return;
-                post([this, name, cancelFlag, progressCoalescer]() {
-                    const int pct = progressCoalescer->consume();
-                    detail::applyDownloadProgress(
-                        snap_, name, pct, cancelFlag->load(std::memory_order_acquire));
-                });
-            },
-            src, upix::UrlPolicy::HttpsOnly, isCancelled);
+        auto onProgress = [this, name, cancelFlag, progressCoalescer](const upix::DownloadProgress& p) {
+            if (cancelFlag->load(std::memory_order_acquire)) return;
+            if (!progressCoalescer->submit(p.downloaded, p.total)) return;
+            post([this, name, cancelFlag, progressCoalescer]() {
+                const int pct = progressCoalescer->consume();
+                detail::applyDownloadProgress(
+                    snap_, name, pct, cancelFlag->load(std::memory_order_acquire));
+            });
+        };
+        auto res = downloadModelFn
+            ? downloadModelFn(*resolved, upix::default_models_dir(), onProgress, src, isCancelled)
+            : upix::download_model(*resolved, upix::default_models_dir(), onProgress,
+                                   src, upix::UrlPolicy::HttpsOnly, isCancelled);
         post([this, name, res, cancelFlag]() {
             if (download_cancel_ == cancelFlag) {
                 download_cancel_.reset();
@@ -311,7 +417,7 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
                     resetJobState(false);
                     resetFailedInputsLocked();
                 }
-                refreshModels();
+                refreshLocalModels();
             } else if (res.cancelled || cancelFlag->load(std::memory_order_acquire)) {
                 snap_.models_status = upix::i18n::fmt(upix::i18n::Key::ModelsDownloadCancelledFmt, name);
             } else {
@@ -325,6 +431,9 @@ void AppState::startModelDownload(const std::string& name, std::optional<upix::R
 void AppState::removeModel(const std::string& name) {
     {
         std::lock_guard<std::mutex> lk(mtx_);
+        if (name == Snapshot::kDefaultModel) {
+            auto_dl_default_attempted_ = true;
+        }
         snap_.models_status.clear();
         publishLocked();
     }
@@ -335,7 +444,7 @@ void AppState::removeModel(const std::string& name) {
         fs::remove(fs::path(dir) / (name + ".bin"), ec);
         if (!alive->load(std::memory_order_acquire)) return;
         post([this]() {
-            refreshModels();
+            refreshLocalModels();
         });
     });
 }
