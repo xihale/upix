@@ -1,17 +1,44 @@
 // WASM (CPU) SIMD128 multi-Worker tile backend (`WasmCpuBackend`).
 
 import { supportsWasmSimd128 } from '../wasm-bridge.js';
-import { WorkerRpcSlot } from '../worker-rpc-slot.js';
+import { WorkerRpcSlot, createAbortError } from '../worker-rpc-slot.js';
 import { getLocale, t } from '../../i18n/index.js';
 import {
   MAX_WASM_WORKERS,
   defaultThreadCount,
   formatWasmDeviceName,
   memoryBudgetedThreadCount,
+  resolveWasmMemoryBudgetBytes,
   systemThreadMax,
 } from './probe.js';
 
 export { MAX_WASM_WORKERS, defaultThreadCount, memoryBudgetedThreadCount, systemThreadMax };
+
+const MODEL_LOAD_STAGING_BUDGET_DIVISOR = 16;
+
+export function resolveModelLoadConcurrency(
+  modelBytes = 0,
+  {
+    deviceMemory = (typeof navigator !== 'undefined' ? navigator.deviceMemory : undefined),
+    memoryBudgetBytes = undefined,
+    maxConcurrency = MAX_WASM_WORKERS,
+  } = {},
+) {
+  const cap = Math.max(1, Math.min(Math.floor(Number(maxConcurrency) || 1), MAX_WASM_WORKERS));
+  const parsedModelBytes = Number(modelBytes);
+  if (!Number.isFinite(parsedModelBytes) || parsedModelBytes <= 0) {
+    return cap;
+  }
+  const parsedBudget = Number(memoryBudgetBytes);
+  const budget = Number.isFinite(parsedBudget) && parsedBudget > 0
+    ? parsedBudget
+    : resolveWasmMemoryBudgetBytes(deviceMemory);
+  const stagingBudgetBytes = Math.floor(budget / MODEL_LOAD_STAGING_BUDGET_DIVISOR);
+  if (parsedModelBytes >= stagingBudgetBytes) {
+    return 1;
+  }
+  return Math.max(1, Math.min(cap, Math.floor(stagingBudgetBytes / parsedModelBytes)));
+}
 
 function resolveRequestedThreads(threads, modelBytes = 0) {
   if (threads === 'auto' || threads === 0 || threads == null) {
@@ -51,10 +78,27 @@ export class WasmCpuBackend {
     });
   }
 
-  async ensurePool(desiredThreads) {
+  trimPool(target) {
+    const clampedTarget = Math.max(0, Math.floor(Number(target) || 0));
+    if (clampedTarget >= this.slots.length) return 0;
+    const surplus = this.slots.splice(clampedTarget);
+    for (const slot of surplus) {
+      slot.terminate();
+    }
+    return surplus.length;
+  }
+
+  async ensurePool(desiredThreads, maxPoolThreads = desiredThreads) {
     if (!this.workersSupported) return;
-    const target = Math.max(1, Math.min(desiredThreads || defaultThreadCount(), MAX_WASM_WORKERS));
-    const needed = target - this.slots.length;
+    const minTarget = Math.max(1, Math.min(desiredThreads || defaultThreadCount(), MAX_WASM_WORKERS));
+    const maxTarget = Math.max(
+      minTarget,
+      Math.min(maxPoolThreads || minTarget, MAX_WASM_WORKERS),
+    );
+    if (this.slots.length > maxTarget) {
+      this.trimPool(maxTarget);
+    }
+    const needed = minTarget - this.slots.length;
     if (needed <= 0) return;
 
     const generation = this.poolGeneration;
@@ -107,49 +151,106 @@ export class WasmCpuBackend {
     this.pendingSlots.clear();
   }
 
-  async prepareModel(modelPayload, desiredThreads) {
-    const modelBytes = modelPayload?.binBytes?.byteLength || 0;
-    const requestedThreads = desiredThreads || defaultThreadCount(modelBytes);
-    await this.ensurePool(requestedThreads);
-    const activeCount = Math.min(
-      this.slots.length,
-      Math.max(1, Math.min(requestedThreads, MAX_WASM_WORKERS)),
-    );
-
-    if (activeCount > 0) {
-      const generation = this.poolGeneration;
-      const activeSlots = this.slots.slice(0, activeCount);
-      const locale = getLocale();
-      for (const slot of activeSlots) {
-        if (this.poolGeneration !== generation) break;
-        if (slot.loadedModelName === modelPayload.name) continue;
-        const binCopy = modelPayload.binBytes.slice().buffer;
-        await slot.request(
-          {
-            type: 'load_model',
-            locale,
-            modelName: modelPayload.name,
-            paramText: modelPayload.paramText,
-            binBuffer: binCopy,
-          },
-          [binCopy],
-        );
-        slot.loadedModelName = modelPayload.name;
-      }
-      return activeSlots;
+  async prepareModel(modelPayload, desiredThreads, activeThreads = desiredThreads, signal = null) {
+    if (signal?.aborted) {
+      throw createAbortError();
     }
 
-    // Fallback when Workers are unavailable
-    if (!this.fallbackSession || this.fallbackSession.name !== modelPayload.name) {
-      if (this.fallbackSession) this.fallbackSession.loaded.dispose();
-      const loaded = this.hostBridge.loadModel(
-        modelPayload.name,
-        modelPayload.paramText,
-        modelPayload.binBytes,
+    const onAbort = signal ? () => { this.terminateAll(); } : null;
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    try {
+      const modelBytes = modelPayload?.binBytes?.byteLength || 0;
+      const poolThreads = Math.max(
+        1,
+        Math.min(desiredThreads || defaultThreadCount(modelBytes), MAX_WASM_WORKERS),
       );
-      this.fallbackSession = { name: modelPayload.name, loaded };
+      const targetActive = Math.max(
+        1,
+        Math.min(activeThreads || poolThreads, poolThreads),
+      );
+
+      const initialGeneration = this.poolGeneration;
+      await this.ensurePool(targetActive, poolThreads);
+      if (signal?.aborted || (this.workersSupported && this.poolGeneration !== initialGeneration)) {
+        throw createAbortError();
+      }
+
+      const activeCount = Math.min(this.slots.length, targetActive);
+
+      if (activeCount > 0) {
+        const generation = this.poolGeneration;
+        const activeSlots = this.slots.slice(0, activeCount);
+        const slotsToLoad = activeSlots.filter((slot) => slot.loadedModelName !== modelPayload.name);
+        if (slotsToLoad.length > 0) {
+          const locale = getLocale();
+          const concurrency = Math.min(
+            slotsToLoad.length,
+            resolveModelLoadConcurrency(modelBytes),
+          );
+          let nextSlotIndex = 0;
+          let loadFailed = false;
+          const loadWorker = async () => {
+            while (!loadFailed) {
+              if (signal?.aborted || this.poolGeneration !== generation) {
+                loadFailed = true;
+                throw createAbortError();
+              }
+              const idx = nextSlotIndex;
+              if (idx >= slotsToLoad.length) break;
+              nextSlotIndex += 1;
+              const slot = slotsToLoad[idx];
+              if (slot.loadedModelName === modelPayload.name) continue;
+              const binCopy = modelPayload.binBytes.slice().buffer;
+              try {
+                await slot.request(
+                  {
+                    type: 'load_model',
+                    locale,
+                    modelName: modelPayload.name,
+                    paramText: modelPayload.paramText,
+                    binBuffer: binCopy,
+                  },
+                  [binCopy],
+                );
+              } catch (err) {
+                loadFailed = true;
+                throw err;
+              }
+              if (signal?.aborted || this.poolGeneration !== generation) {
+                loadFailed = true;
+                throw createAbortError();
+              }
+              slot.loadedModelName = modelPayload.name;
+            }
+          };
+
+          await Promise.all(Array.from({ length: concurrency }, () => loadWorker()));
+        }
+        if (signal?.aborted || this.poolGeneration !== generation) {
+          throw createAbortError();
+        }
+        return activeSlots;
+      }
+
+      // Fallback when Workers are unavailable
+      if (!this.fallbackSession || this.fallbackSession.name !== modelPayload.name) {
+        if (this.fallbackSession) this.fallbackSession.loaded.dispose();
+        const loaded = this.hostBridge.loadModel(
+          modelPayload.name,
+          modelPayload.paramText,
+          modelPayload.binBytes,
+        );
+        this.fallbackSession = { name: modelPayload.name, loaded };
+      }
+      return [];
+    } finally {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
     }
-    return [];
   }
 
   /**
@@ -165,50 +266,48 @@ export class WasmCpuBackend {
     signal,
     onTileDone,
   }) {
-    const modelBytes = modelPayload?.binBytes?.byteLength || 0;
-    const activeThreads = Math.max(
-      1,
-      Math.min(resolveRequestedThreads(threads, modelBytes), regions.length),
-    );
-    const activeSlots = await this.prepareModel(modelPayload, activeThreads);
-
-    if (activeSlots.length === 0) {
-      // Single-thread cooperative fallback
-      for (let i = 0; i < regions.length; i += 1) {
-        if (signal && signal.aborted) {
-          throw new DOMException(t('common.cancelled'), 'AbortError');
-        }
-        const region = regions[i];
-        const tileIn = extractTile(region, channels);
-        const t0 = performance.now();
-        const tileOut = this.hostBridge.inferTileCpu(
-          this.fallbackSession.loaded.handle,
-          tileIn,
-          region.width,
-          region.height,
-          channels,
-          scale,
-        );
-        const elapsedMs = performance.now() - t0;
-        onTileDone(i, region, tileOut, elapsedMs);
-        // Yield so UI can paint progress bar
-        await new Promise((r) => setTimeout(r, 0));
-      }
-      return { deviceName: this.getDeviceName(1) };
-    }
-
-    let nextIndex = 0;
     let aborted = false;
     const onAbort = () => {
       aborted = true;
       this.terminateAll();
     };
     if (signal) {
-      if (signal.aborted) throw new DOMException(t('common.cancelled'), 'AbortError');
+      if (signal.aborted) throw createAbortError();
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
     try {
+      const modelBytes = modelPayload?.binBytes?.byteLength || 0;
+      const poolThreads = resolveRequestedThreads(threads, modelBytes);
+      const activeThreads = Math.max(1, Math.min(poolThreads, regions.length));
+      const activeSlots = await this.prepareModel(modelPayload, poolThreads, activeThreads, signal);
+
+      if (activeSlots.length === 0) {
+        // Single-thread cooperative fallback
+        for (let i = 0; i < regions.length; i += 1) {
+          if (signal && signal.aborted) {
+            throw new DOMException(t('common.cancelled'), 'AbortError');
+          }
+          const region = regions[i];
+          const tileIn = extractTile(region, channels);
+          const t0 = performance.now();
+          const tileOut = this.hostBridge.inferTileCpu(
+            this.fallbackSession.loaded.handle,
+            tileIn,
+            region.width,
+            region.height,
+            channels,
+            scale,
+          );
+          const elapsedMs = performance.now() - t0;
+          onTileDone(i, region, tileOut, elapsedMs);
+          // Yield so UI can paint progress bar
+          await new Promise((r) => setTimeout(r, 0));
+        }
+        return { deviceName: this.getDeviceName(1) };
+      }
+
+      let nextIndex = 0;
       const workerLoop = async (slot) => {
         while (!aborted) {
           const idx = nextIndex;
