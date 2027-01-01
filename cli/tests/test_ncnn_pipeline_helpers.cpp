@@ -174,6 +174,32 @@ int test_extract_tile_hwc_float() {
         CHECK(out[br + 0] == 12.0f && out[br + 1] == 1.0f && out[br + 2] == 2.0f);
     }
 
+    // 4. Strided 4-channel RGBA source -> 3-channel RGB tile (drops alpha per tile).
+    {
+        std::vector<float> rgba(static_cast<size_t>(W * H * 4));
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const size_t s = static_cast<size_t>((y * W + x) * 3);
+                const size_t d = static_cast<size_t>((y * W + x) * 4);
+                rgba[d + 0] = img[s + 0];
+                rgba[d + 1] = img[s + 1];
+                rgba[d + 2] = img[s + 2];
+                rgba[d + 3] = 0.75f;
+            }
+        }
+        upix::detail::TilePadInfo pad{};
+        pad.net_tile_x = -1;
+        pad.net_tile_y = -1;
+        pad.net_in_w = 6;
+        pad.net_in_h = 5;
+        const auto ref_rep = upix::detail::extract_tile_hwc(img.data(), W, H, C, pad, true);
+        const auto strided_rep = upix::detail::extract_tile_hwc(rgba.data(), W, H, C, pad, true, /*src_channels=*/4);
+        CHECK(strided_rep == ref_rep);
+        const auto ref_mir = upix::detail::extract_tile_hwc(img.data(), W, H, C, pad, false);
+        const auto strided_mir = upix::detail::extract_tile_hwc(rgba.data(), W, H, C, pad, false, /*src_channels=*/4);
+        CHECK(strided_mir == ref_mir);
+    }
+
     return 0;
 }
 
@@ -580,6 +606,50 @@ int test_run_prefetched_tile_batches() {
     CHECK(!err_res.has_value());
     CHECK(err_res.error().code == 210);
     CHECK(calls == 1);
+
+    // Strided src_channels=4 -> channels=3 extraction via run_prefetched_tile_batches.
+    {
+        std::vector<float> rgba(static_cast<size_t>(W * H * 4));
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const size_t idx = static_cast<size_t>((y * W + x) * 4);
+                rgba[idx + 0] = static_cast<float>(x) / 8.0f;
+                rgba[idx + 1] = static_cast<float>(y) / 8.0f;
+                rgba[idx + 2] = 0.25f;
+                rgba[idx + 3] = 0.99f;
+            }
+        }
+        size_t tiles_checked = 0;
+        bool all_pixels_ok = true;
+        auto strided_res = upix::detail::run_prefetched_tile_batches<float>(
+            rgba.data(), W, H, C, regions, cfg, 2, 0, cancel,
+            [&](const upix::detail::BatchWork<float>& batch) -> std::expected<void, upix::EngineError> {
+                for (size_t idx = 0; idx < batch.input_buffers.size(); ++idx) {
+                    const auto& reg = regions[batch.begin + idx];
+                    const auto& buf = batch.input_buffers[idx];
+                    if (buf.size() != static_cast<size_t>(reg.width * reg.height * C)) {
+                        all_pixels_ok = false;
+                        return {};
+                    }
+                    for (int ty = 0; ty < static_cast<int>(reg.height); ++ty) {
+                        for (int tx = 0; tx < static_cast<int>(reg.width); ++tx) {
+                            const size_t p = static_cast<size_t>((ty * static_cast<int>(reg.width) + tx) * C);
+                            if (buf[p + 0] != static_cast<float>(static_cast<int>(reg.x) + tx) / 8.0f ||
+                                buf[p + 1] != static_cast<float>(static_cast<int>(reg.y) + ty) / 8.0f ||
+                                buf[p + 2] != 0.25f) {
+                                all_pixels_ok = false;
+                            }
+                        }
+                    }
+                    tiles_checked++;
+                }
+                return {};
+            },
+            /*src_channels=*/4);
+        CHECK(strided_res.has_value());
+        CHECK(all_pixels_ok);
+        CHECK(tiles_checked == regions.size());
+    }
 
     return 0;
 }

@@ -89,7 +89,7 @@ public:
     auto process_tiles_gpu(const float*, float*, int, int, int, const std::vector<TileRegion>&, const TileConfig&,
                            std::function<void(const ProcessingProgress&)>,
                            const std::atomic<bool>&,
-                           RowBandSinkF32 = {}) -> std::expected<void, EngineError> override {
+                           RowBandSinkF32 = {}, int = 0) -> std::expected<void, EngineError> override {
         gpu_fast_path_calls++;
         return std::unexpected(EngineError{1, "GPU fast path should be bypassed under TTA"});
     }

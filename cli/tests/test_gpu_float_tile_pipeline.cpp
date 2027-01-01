@@ -396,6 +396,106 @@ void test_vulkan_float_tile_band_ring(const char* self_exe) {
         std::println("3b. RowBandSinkF32 band ordering and buffered parity: OK");
     }
 
+    // 4c. 4-channel float input (input_channels = 4, channels = 3) across GPU
+    //     crop (standard + TTA) and CPU-crop fallback against CPU reference.
+    {
+        constexpr int kW = 64;
+        constexpr int kH = 50;
+        const auto rgba_in = make_float_image(kW, kH, 4, 31);
+        std::vector<float> rgb_in(static_cast<size_t>(kW) * static_cast<size_t>(kH) * 3u);
+        for (size_t i = 0; i < static_cast<size_t>(kW) * static_cast<size_t>(kH); ++i) {
+            rgb_in[i * 3u + 0] = rgba_in[i * 4u + 0];
+            rgb_in[i * 3u + 1] = rgba_in[i * 4u + 1];
+            rgb_in[i * 3u + 2] = rgba_in[i * 4u + 2];
+        }
+        const int out_w = kW * kScale;
+        const int out_h = kH * kScale;
+        const size_t out_rgb_elems = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 3u;
+
+        // Invalid input_channels < channels must be rejected.
+        {
+            TileConfig cfg{32, 8, 1};
+            const auto regions = TileProcessor{}.compute_tile_layout(kW, kH, cfg);
+            std::vector<float> dummy(out_rgb_elems, 0.0f);
+            auto bad = gpu_engine->process_tiles_gpu(
+                rgba_in.data(), dummy.data(), kW, kH, 3, regions, cfg, {}, no_cancel, {}, /*input_channels=*/2);
+            CHECK(!bad.has_value());
+            CHECK(bad.error().code == 202);
+        }
+
+        for (bool tta_mode : {false, true}) {
+            TileConfig cfg{32, 8, 1};
+            cfg.tta_mode = tta_mode;
+            const auto regions = TileProcessor{}.compute_tile_layout(kW, kH, cfg);
+
+            std::vector<float> cpu_ref(out_rgb_elems, 0.0f);
+            CHECK(TileProcessor{}
+                      .process_image(rgb_in.data(), cpu_ref.data(), kW, kH, 3, *cpu_engine, cfg, {}, no_cancel)
+                      .has_value());
+
+            std::vector<float> gpu_out_rgba_in(out_rgb_elems, -1.0f);
+            CHECK(gpu_engine
+                      ->process_tiles_gpu(rgba_in.data(), gpu_out_rgba_in.data(), kW, kH, 3, regions, cfg, {},
+                                          no_cancel, {}, /*input_channels=*/4)
+                      .has_value());
+
+            std::vector<float> gpu_out_rgb_in(out_rgb_elems, -2.0f);
+            CHECK(gpu_engine
+                      ->process_tiles_gpu(rgb_in.data(), gpu_out_rgb_in.data(), kW, kH, 3, regions, cfg, {}, no_cancel)
+                      .has_value());
+
+            const float diff_cpu = max_abs_diff_f32_interior(gpu_out_rgba_in, cpu_ref, out_w, out_h, 3, 4);
+            const float diff_gpu = max_abs_diff_f32(gpu_out_rgba_in, gpu_out_rgb_in);
+            std::println("  float4->rgb3 GPU crop tta={} interiorCpuDiff={:.6f} gpuRgbDiff={:.6f}",
+                         tta_mode ? "on" : "off", diff_cpu, diff_gpu);
+            CHECK(diff_cpu < 0.01f);
+            CHECK(diff_gpu < 1e-5f);
+        }
+
+        // CPU-crop fallback path with input_channels = 4, channels = 3.
+        {
+            ScopedEnv force_cpu_crop("UPIX_TEST_FORCE_FLOAT_CPU_CROP");
+            set_env_var("UPIX_TEST_FORCE_FLOAT_CPU_CROP", "1");
+
+            TileConfig cfg{32, 8, 1};
+            const auto regions = TileProcessor{}.compute_tile_layout(kW, kH, cfg);
+
+            std::vector<float> cpu_ref(out_rgb_elems, 0.0f);
+            CHECK(TileProcessor{}
+                      .process_image(rgb_in.data(), cpu_ref.data(), kW, kH, 3, *cpu_engine, cfg, {}, no_cancel)
+                      .has_value());
+
+            std::vector<float> gpu_cpu_crop_out(out_rgb_elems, -1.0f);
+            CHECK(gpu_engine
+                      ->process_tiles_gpu(rgba_in.data(), gpu_cpu_crop_out.data(), kW, kH, 3, regions, cfg, {},
+                                          no_cancel, {}, /*input_channels=*/4)
+                      .has_value());
+
+            const float diff_cpu = max_abs_diff_f32_interior(gpu_cpu_crop_out, cpu_ref, out_w, out_h, 3, 4);
+            std::println("  float4->rgb3 CPU-crop fallback interiorCpuDiff={:.6f}", diff_cpu);
+            CHECK(diff_cpu < 0.01f);
+        }
+
+        // End-to-end TileProcessor::process_image with 4-channel float RGBA on
+        // 3-channel Vulkan model matches CPU reference.
+        {
+            TileConfig cfg{32, 8, 1};
+            const size_t out_rgba_elems = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4u;
+            std::vector<float> cpu_rgba_ref(out_rgba_elems, 0.0f);
+            std::vector<float> gpu_rgba_out(out_rgba_elems, -1.0f);
+            CHECK(TileProcessor{}
+                      .process_image(rgba_in.data(), cpu_rgba_ref.data(), kW, kH, 4, *cpu_engine, cfg, {}, no_cancel)
+                      .has_value());
+            CHECK(TileProcessor{}
+                      .process_image(rgba_in.data(), gpu_rgba_out.data(), kW, kH, 4, *gpu_engine, cfg, {}, no_cancel)
+                      .has_value());
+            const float diff = max_abs_diff_f32_interior(gpu_rgba_out, cpu_rgba_ref, out_w, out_h, 4, 4);
+            std::println("  TileProcessor::process_image float4 RGBA interiorCpuDiff={:.6f}", diff);
+            CHECK(diff < 0.01f);
+        }
+        std::println("3c. float4 input_channels=4 (GPU crop standard/TTA, CPU-crop fallback, TileProcessor): OK");
+    }
+
     gpu_engine->unload_model();
 
 #if !defined(_WIN32)

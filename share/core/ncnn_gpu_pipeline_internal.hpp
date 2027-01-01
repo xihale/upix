@@ -86,7 +86,9 @@ void extract_tile_hwc(const T* input_data,
                       int channels,
                       const TilePadInfo& pad_info,
                       bool replicate,
-                      std::vector<T>& tile_input) {
+                      std::vector<T>& tile_input,
+                      int src_channels = 0) {
+    const int effective_src_ch = (src_channels > 0) ? src_channels : channels;
     tile_input.resize(
         static_cast<size_t>(pad_info.net_in_w) *
         static_cast<size_t>(pad_info.net_in_h) * static_cast<size_t>(channels));
@@ -103,7 +105,7 @@ void extract_tile_hwc(const T* input_data,
             const size_t src_idx =
                 (static_cast<size_t>(src_y) * static_cast<size_t>(input_width) +
                  static_cast<size_t>(src_x)) *
-                static_cast<size_t>(channels);
+                static_cast<size_t>(effective_src_ch);
             const size_t dst_idx =
                 (static_cast<size_t>(y) * static_cast<size_t>(pad_info.net_in_w) +
                  static_cast<size_t>(x)) *
@@ -122,10 +124,11 @@ std::vector<T> extract_tile_hwc(const T* input_data,
                                 int input_height,
                                 int channels,
                                 const TilePadInfo& pad_info,
-                                bool replicate) {
+                                bool replicate,
+                                int src_channels = 0) {
     std::vector<T> tile_input;
     extract_tile_hwc(input_data, input_width, input_height, channels, pad_info, replicate,
-                     tile_input);
+                     tile_input, src_channels);
     return tile_input;
 }
 
@@ -148,7 +151,8 @@ auto build_tile_batch(const T* input_data,
                       int scale_factor,
                       int model_prepadding,
                       const std::atomic<bool>& cancel_flag,
-                      BatchWork<T>&& reuse_batch)
+                      BatchWork<T>&& reuse_batch,
+                      int src_channels = 0)
     -> std::optional<BatchWork<T>> {
     if (start_idx >= regions.size() || cancel_flag) {
         return std::nullopt;
@@ -172,7 +176,7 @@ auto build_tile_batch(const T* input_data,
             return std::nullopt;
         }
         extract_tile_hwc(input_data, input_width, input_height, channels,
-                         pad_info, replicate, batch.input_buffers[idx]);
+                         pad_info, replicate, batch.input_buffers[idx], src_channels);
     }
 
     return batch;
@@ -189,11 +193,12 @@ auto build_tile_batch(const T* input_data,
                       int overlap,
                       int scale_factor,
                       int model_prepadding,
-                      const std::atomic<bool>& cancel_flag)
+                      const std::atomic<bool>& cancel_flag,
+                      int src_channels = 0)
     -> std::optional<BatchWork<T>> {
     return build_tile_batch(input_data, input_width, input_height, channels, regions,
                             start_idx, tiles_per_cmd, overlap, scale_factor,
-                            model_prepadding, cancel_flag, BatchWork<T>{});
+                            model_prepadding, cancel_flag, BatchWork<T>{}, src_channels);
 }
 
 // Persistent single-worker batch prefetcher: lazily spawns one std::jthread
@@ -561,11 +566,13 @@ template <typename T, typename ProcessBatchFn>
 auto run_prefetched_tile_batches(const T* input_data, int input_width, int input_height, int channels,
                                  const std::vector<TileRegion>& regions, const TileConfig& config, int scale_factor,
                                  int model_prepadding, const std::atomic<bool>& cancel_flag,
-                                 ProcessBatchFn&& process_batch) -> std::expected<void, EngineError> {
+                                 ProcessBatchFn&& process_batch,
+                                 int src_channels = 0) -> std::expected<void, EngineError> {
     const size_t tiles_per_cmd = static_cast<size_t>(std::max(1, config.batch_size));
     auto build_batch = [&](size_t start_idx, BatchWork<T>&& storage) {
         return build_tile_batch(input_data, input_width, input_height, channels, regions, start_idx, tiles_per_cmd,
-                                config.overlap, scale_factor, model_prepadding, cancel_flag, std::move(storage));
+                                config.overlap, scale_factor, model_prepadding, cancel_flag, std::move(storage),
+                                src_channels);
     };
     // Declare spare_batch before prefetch so ~BatchPrefetch() joins before spare_batch is destroyed.
     BatchWork<T> spare_batch;

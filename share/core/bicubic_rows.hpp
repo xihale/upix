@@ -89,6 +89,30 @@ public:
     // Produce output rows [dst_y0, dst_y0 + rows) into `dst`.
     void scale_rows(Sample* dst, size_t dst_row_pitch, size_t dst_pixel_stride,
                     uint32_t dst_y0, uint32_t rows) const {
+        scale_rows_impl(dst, dst_row_pitch, dst_pixel_stride, dst_y0, rows,
+                        [](float val) noexcept -> Sample {
+                            constexpr float kMaxVal = std::is_same_v<Sample, uint8_t> ? 255.0f : 1.0f;
+                            return static_cast<Sample>(std::clamp(val, 0.0f, kMaxVal));
+                        });
+    }
+
+    // Produce output rows [dst_y0, dst_y0 + rows) quantized directly to uint16_t
+    // using the same clamp + rounding formula as quantize_f32_to_u16.
+    void scale_rows_u16(uint16_t* dst, size_t dst_row_pitch, size_t dst_pixel_stride,
+                        uint32_t dst_y0, uint32_t rows) const
+        requires std::is_same_v<Sample, float>
+    {
+        scale_rows_impl(dst, dst_row_pitch, dst_pixel_stride, dst_y0, rows,
+                        [](float val) noexcept -> uint16_t {
+                            const float v = (val > 0.0f) ? (val < 1.0f ? val : 1.0f) : 0.0f;
+                            return static_cast<uint16_t>(v * 65535.0f + 0.5f);
+                        });
+    }
+
+private:
+    template <typename DstSample, typename ConvertFn>
+    void scale_rows_impl(DstSample* dst, size_t dst_row_pitch, size_t dst_pixel_stride,
+                         uint32_t dst_y0, uint32_t rows, ConvertFn&& convert) const {
         if (!valid_ || dst == nullptr || rows == 0 || dst_y0 >= dst_h_) {
             return;
         }
@@ -102,8 +126,8 @@ public:
 
             for (uint32_t local_y = 0; local_y < row_count; ++local_y) {
                 const uint32_t dy = dst_y0 + local_begin + local_y;
-                Sample* drow = dst + static_cast<size_t>(local_begin + local_y) *
-                                         dst_row_pitch;
+                DstSample* drow = dst + static_cast<size_t>(local_begin + local_y) *
+                                            dst_row_pitch;
 
                 const float sy = (static_cast<float>(dy) + 0.5f) * scale_y_ - 0.5f;
                 const int sy0 = static_cast<int>(std::floor(sy));
@@ -122,14 +146,14 @@ public:
                 // The kernel has negative lobes, so weight_sum can collapse to
                 // (near) zero on degenerate size pairs; clamp to black instead of NaN/inf.
                 if (std::abs(wysum) <= 1e-6f) {
-                    if constexpr (std::is_same_v<Sample, uint8_t>) {
+                    if constexpr (std::is_same_v<DstSample, uint8_t>) {
                         if (dst_pixel_stride == 1) {
                             std::memset(drow, 0, dst_w_sz);
                             continue;
                         }
                     }
                     for (size_t dx = 0; dx < dst_w_sz; ++dx) {
-                        drow[dx * dst_pixel_stride] = Sample{0};
+                        drow[dx * dst_pixel_stride] = DstSample{0};
                     }
                     continue;
                 }
@@ -161,11 +185,9 @@ public:
                 const float* r2 = row_cache.data() + (static_cast<size_t>(cys[2]) & 3u) * dst_w_sz;
                 const float* r3 = row_cache.data() + (static_cast<size_t>(cys[3]) & 3u) * dst_w_sz;
 
-                constexpr float kMaxVal = std::is_same_v<Sample, uint8_t> ? 255.0f : 1.0f;
                 for (size_t dx = 0; dx < dst_w_sz; ++dx) {
                     const float val = r0[dx] * wy0 + r1[dx] * wy1 + r2[dx] * wy2 + r3[dx] * wy3;
-                    drow[dx * dst_pixel_stride] =
-                        static_cast<Sample>(std::clamp(val, 0.0f, kMaxVal));
+                    drow[dx * dst_pixel_stride] = convert(val);
                 }
             }
         };
@@ -190,7 +212,6 @@ public:
         process_rows(0, rows);
     }
 
-private:
     struct HTap {
         size_t c0, c1, c2, c3;
         float w0, w1, w2, w3;
