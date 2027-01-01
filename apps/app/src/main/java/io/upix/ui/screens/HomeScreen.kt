@@ -105,6 +105,7 @@ import io.upix.viewmodel.ModelsUiState
 import io.upix.viewmodel.PairedPreviewUris
 import io.upix.viewmodel.ProcessingUiState
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -318,24 +319,33 @@ fun HomeScreen(
             }
         }
     }
+    val effectiveRemotePc = state.useRemote && connectionState == ConnectionState.CONNECTED
+    val mayFlattenAnimation = willFlattenAnimation(
+        isAnimated = true,
+        useRemotePc = effectiveRemotePc,
+        requested = state.outputImageFormat
+    )
+    val animationProbeCache = remember { ConcurrentHashMap<String, Boolean>() }
     val hasAnimatedInput by produceState(
         initialValue = false,
         key1 = selectedInputs,
-        key2 = state.processNestedFolders
+        key2 = state.processNestedFolders,
+        key3 = mayFlattenAnimation
     ) {
-        value = if (selectedInputs.isEmpty()) {
+        value = if (selectedInputs.isEmpty() || !mayFlattenAnimation) {
+            pruneAnimationProbeCache(animationProbeCache, selectedInputs)
             false
         } else {
             withContext(Dispatchers.IO) {
                 hasAnyAnimatedInput(
                     context = context,
                     rawSources = selectedInputs,
-                    processNestedFolders = state.processNestedFolders
+                    processNestedFolders = state.processNestedFolders,
+                    probeCache = animationProbeCache
                 )
             }
         }
     }
-    val effectiveRemotePc = state.useRemote && connectionState == ConnectionState.CONNECTED
     val showAnimatedFlattenWarning = willFlattenAnimation(
         isAnimated = hasAnimatedInput,
         useRemotePc = effectiveRemotePc,
@@ -1100,64 +1110,131 @@ internal fun hasAnyAnimatedInput(
     context: Context,
     rawSources: List<String>,
     processNestedFolders: Boolean = false,
-    maxFolderFilesToProbe: Int = MAX_ANIMATION_PROBE_FILES_PER_FOLDER
+    maxFolderFilesToProbe: Int = MAX_ANIMATION_PROBE_FILES_PER_FOLDER,
+    probeCache: MutableMap<String, Boolean>? = null
 ): Boolean {
     val probeLimit = maxFolderFilesToProbe.coerceAtLeast(0)
-    for (rawSource in rawSources) {
-        val source = rawSource.trim()
-        if (source.isEmpty()) continue
+    val normalizedSources = rawSources.mapNotNull { it.trim().takeIf(String::isNotEmpty) }
+    if (probeCache != null) {
+        pruneNormalizedAnimationProbeCache(probeCache, normalizedSources)
+    }
+    for (source in normalizedSources) {
         if (source.contains("/tree/")) {
-            if (probeLimit > 0 && hasAnimatedInTreeFolder(
-                    context = context,
-                    treeUri = source.toUri(),
-                    processNestedFolders = processNestedFolders,
-                    maxFiles = probeLimit
-                )
-            ) {
-                return true
+            if (probeLimit <= 0) continue
+            val cacheKey = animationProbeFolderCacheKey(source, processNestedFolders)
+            val isAnimated = probeCache?.get(cacheKey) ?: hasAnimatedInTreeFolder(
+                context = context,
+                treeUri = source.toUri(),
+                processNestedFolders = processNestedFolders,
+                maxFiles = probeLimit
+            ).also { result ->
+                probeCache?.put(cacheKey, result)
             }
+            if (isAnimated) return true
+            continue
+        }
+        val cachedDirectResult = probeCache?.get(source)
+        if (cachedDirectResult != null) {
+            if (cachedDirectResult) return true
             continue
         }
         val localDir = resolveLocalDirectory(source)
         if (localDir != null) {
-            if (probeLimit > 0 && hasAnimatedInLocalFolder(
-                    directory = localDir,
-                    processNestedFolders = processNestedFolders,
-                    maxFiles = probeLimit
-                )
-            ) {
-                return true
+            if (probeLimit <= 0) continue
+            val cacheKey = animationProbeFolderCacheKey(source, processNestedFolders)
+            val isAnimated = probeCache?.get(cacheKey) ?: hasAnimatedInLocalFolder(
+                directory = localDir,
+                processNestedFolders = processNestedFolders,
+                maxFiles = probeLimit
+            ).also { result ->
+                probeCache?.put(cacheKey, result)
             }
+            if (isAnimated) return true
             continue
         }
-        val isAnimated = runCatching {
-            val stream = when {
-                source.startsWith("/") -> {
-                    val file = File(source)
-                    if (file.isFile) file.inputStream() else null
-                }
-                else -> {
-                    val uri = source.toUri()
-                    when (uri.scheme?.lowercase()) {
-                        null -> {
-                            val file = File(source)
-                            if (file.isFile) file.inputStream() else null
-                        }
-                        "file" -> {
-                            val path = uri.path ?: return@runCatching false
-                            val file = File(path)
-                            if (file.isFile) file.inputStream() else null
-                        }
-                        else -> context.contentResolver.openInputStream(uri)
-                    }
-                }
-            } ?: return@runCatching false
-            stream.use { probeAnimationStream(it).isAnimated }
-        }.getOrDefault(false)
+        val isAnimated = probeDirectFileAnimation(context = context, source = source).also { result ->
+            probeCache?.put(source, result)
+        }
         if (isAnimated) return true
     }
     return false
 }
+
+private fun animationProbeFolderCacheKey(source: String, processNestedFolders: Boolean): String =
+    "$source|nested=$processNestedFolders"
+
+private fun pruneAnimationProbeCache(
+    probeCache: MutableMap<String, Boolean>,
+    rawSources: List<String>
+) {
+    if (probeCache.isEmpty()) return
+    val normalizedSources = rawSources.mapNotNull { it.trim().takeIf(String::isNotEmpty) }
+    pruneNormalizedAnimationProbeCache(probeCache, normalizedSources)
+}
+
+private fun pruneNormalizedAnimationProbeCache(
+    probeCache: MutableMap<String, Boolean>,
+    normalizedSources: List<String>
+) {
+    if (probeCache.isEmpty()) return
+    if (normalizedSources.isEmpty()) {
+        probeCache.clear()
+        return
+    }
+    val activeKeys = HashSet<String>(normalizedSources.size * 3)
+    for (source in normalizedSources) {
+        activeKeys.add(source)
+        activeKeys.add(animationProbeFolderCacheKey(source, processNestedFolders = false))
+        activeKeys.add(animationProbeFolderCacheKey(source, processNestedFolders = true))
+    }
+    probeCache.keys.retainAll(activeKeys)
+}
+
+private fun probeDirectFileAnimation(
+    context: Context,
+    source: String
+): Boolean = runCatching {
+    val stream = when {
+        source.startsWith("/") -> {
+            val file = File(source)
+            if (file.isFile && mayBeAnimatedFormat(mimeType = null, displayName = file.name)) {
+                file.inputStream()
+            } else {
+                null
+            }
+        }
+        else -> {
+            val uri = source.toUri()
+            when (uri.scheme?.lowercase()) {
+                null -> {
+                    val file = File(source)
+                    if (file.isFile && mayBeAnimatedFormat(mimeType = null, displayName = file.name)) {
+                        file.inputStream()
+                    } else {
+                        null
+                    }
+                }
+                "file" -> {
+                    val path = uri.path ?: return@runCatching false
+                    val file = File(path)
+                    if (file.isFile && mayBeAnimatedFormat(mimeType = null, displayName = file.name)) {
+                        file.inputStream()
+                    } else {
+                        null
+                    }
+                }
+                else -> {
+                    val mimeType = context.contentResolver.getType(uri)
+                    if (!mayBeAnimatedFormat(mimeType = mimeType, displayName = uri.lastPathSegment)) {
+                        return@runCatching false
+                    }
+                    context.contentResolver.openInputStream(uri)
+                }
+            }
+        }
+    } ?: return@runCatching false
+    stream.use { probeAnimationStream(it).isAnimated }
+}.getOrDefault(false)
 
 private fun resolveLocalDirectory(source: String): File? {
     val file = when {
@@ -1180,7 +1257,8 @@ private fun mayBeAnimatedFormat(mimeType: String?, displayName: String?): Boolea
         if (normalizedMime == "image/gif" || normalizedMime == "image/webp") return true
         if (normalizedMime.startsWith("image/")) return false
     }
-    val ext = displayName?.substringAfterLast('.', "")?.lowercase()
+    val fileName = displayName?.substringAfterLast('/')
+    val ext = fileName?.substringAfterLast('.', "")?.lowercase()
     return ext == "gif" || ext == "webp" || ext.isNullOrEmpty()
 }
 

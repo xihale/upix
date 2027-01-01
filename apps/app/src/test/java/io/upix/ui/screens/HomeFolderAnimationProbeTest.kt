@@ -6,7 +6,11 @@ import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
 import android.provider.DocumentsContract
+import io.upix.data.repository.OutputImageFormat
+import io.upix.data.repository.willFlattenAnimation
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -258,5 +262,350 @@ class HomeFolderAnimationProbeTest {
                 maxFolderFilesToProbe = 4
             )
         )
+    }
+
+    private fun registerFakeMimeProvider(
+        authority: String,
+        mimeByUri: Map<Uri, String?>
+    ) {
+        val context = RuntimeEnvironment.getApplication()
+        val provider = object : ContentProvider() {
+            override fun onCreate(): Boolean = true
+            override fun query(
+                uri: Uri,
+                projection: Array<out String>?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+                sortOrder: String?
+            ): Cursor? = null
+
+            override fun getType(uri: Uri): String? = mimeByUri[uri]
+            override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+            override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+            override fun update(
+                uri: Uri,
+                values: ContentValues?,
+                selection: String?,
+                selectionArgs: Array<out String>?
+            ): Int = 0
+        }
+        provider.attachInfo(context, null)
+        ShadowContentResolver.registerProviderInternal(authority, provider)
+    }
+
+    @Test
+    fun directStaticLocalFilesSkipProbingWhileAnimatedAndExtensionlessProbe() {
+        val context = RuntimeEnvironment.getApplication()
+        val tempDir = File(context.cacheDir, "anim-probe-direct-local-${System.nanoTime()}").apply {
+            mkdirs()
+        }
+        try {
+            // Write animated GIF bytes under static extensions to prove mayBeAnimatedFormat skips stream open.
+            val fakePng = File(tempDir, "photo.png").apply { writeBytes(animatedGifBytes()) }
+            val fakeJpg = File(tempDir, "photo.jpg").apply { writeBytes(animatedGifBytes()) }
+            val realGif = File(tempDir, "loop.gif").apply { writeBytes(animatedGifBytes()) }
+            val extensionless = File(tempDir, "blob_no_ext").apply { writeBytes(animatedWebpBytes()) }
+
+            assertFalse(
+                hasAnyAnimatedInput(
+                    context = context,
+                    rawSources = listOf(fakePng.absolutePath, fakeJpg.toURI().toString())
+                )
+            )
+            assertTrue(
+                hasAnyAnimatedInput(
+                    context = context,
+                    rawSources = listOf(fakePng.absolutePath, realGif.absolutePath)
+                )
+            )
+            assertTrue(
+                hasAnyAnimatedInput(
+                    context = context,
+                    rawSources = listOf(extensionless.absolutePath)
+                )
+            )
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun directStaticContentUriSkipsStreamOpenAndOpaqueContentUriFallsBackToStreamProbe() {
+        val context = RuntimeEnvironment.getApplication()
+        val authority = "io.upix.test.direct.content"
+        val staticJpegUri = Uri.parse("content://$authority/media/101")
+        val opaqueNullMimeUri = Uri.parse("content://$authority/media/102")
+        val opaqueOctetMimeUri = Uri.parse("content://$authority/media/103")
+
+        registerFakeMimeProvider(
+            authority = authority,
+            mimeByUri = mapOf(
+                staticJpegUri to "image/jpeg",
+                opaqueNullMimeUri to null,
+                opaqueOctetMimeUri to "application/octet-stream"
+            )
+        )
+
+        val staticReads = AtomicInteger(0)
+        val opaqueNullReads = AtomicInteger(0)
+        val opaqueOctetReads = AtomicInteger(0)
+        val resolverShadow = shadowOf(context.contentResolver)
+        resolverShadow.registerInputStream(
+            staticJpegUri,
+            object : ByteArrayInputStream(animatedGifBytes()) {
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    staticReads.incrementAndGet()
+                    return super.read(b, off, len)
+                }
+            }
+        )
+        resolverShadow.registerInputStream(
+            opaqueNullMimeUri,
+            object : ByteArrayInputStream(animatedGifBytes()) {
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    opaqueNullReads.incrementAndGet()
+                    return super.read(b, off, len)
+                }
+            }
+        )
+        resolverShadow.registerInputStream(
+            opaqueOctetMimeUri,
+            object : ByteArrayInputStream(animatedWebpBytes()) {
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    opaqueOctetReads.incrementAndGet()
+                    return super.read(b, off, len)
+                }
+            }
+        )
+
+        assertFalse(
+            hasAnyAnimatedInput(
+                context = context,
+                rawSources = listOf(staticJpegUri.toString())
+            )
+        )
+        assertEquals(0, staticReads.get())
+
+        assertTrue(
+            hasAnyAnimatedInput(
+                context = context,
+                rawSources = listOf(opaqueNullMimeUri.toString())
+            )
+        )
+        assertTrue(opaqueNullReads.get() > 0)
+
+        assertTrue(
+            hasAnyAnimatedInput(
+                context = context,
+                rawSources = listOf(opaqueOctetMimeUri.toString())
+            )
+        )
+        assertTrue(opaqueOctetReads.get() > 0)
+    }
+
+    @Test
+    fun probeCacheReusesDirectAndFolderResultsAndPrunesDeselectedSources() {
+        val context = RuntimeEnvironment.getApplication()
+        val directAuthority = "io.upix.test.cache.direct"
+        val firstGifUri = Uri.parse("content://$directAuthority/items/first.gif")
+        val secondGifUri = Uri.parse("content://$directAuthority/items/second.gif")
+        registerFakeMimeProvider(
+            authority = directAuthority,
+            mimeByUri = mapOf(
+                firstGifUri to "image/gif",
+                secondGifUri to "image/gif"
+            )
+        )
+
+        val firstReads = AtomicInteger(0)
+        val secondReads = AtomicInteger(0)
+        val resolverShadow = shadowOf(context.contentResolver)
+        fun registerDirectStreams(firstAnimated: Boolean = false) {
+            resolverShadow.registerInputStream(
+                firstGifUri,
+                object : ByteArrayInputStream(if (firstAnimated) animatedGifBytes() else staticGifBytes()) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        firstReads.incrementAndGet()
+                        return super.read(b, off, len)
+                    }
+                }
+            )
+            resolverShadow.registerInputStream(
+                secondGifUri,
+                object : ByteArrayInputStream(staticGifBytes()) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        secondReads.incrementAndGet()
+                        return super.read(b, off, len)
+                    }
+                }
+            )
+        }
+
+        val cache = ConcurrentHashMap<String, Boolean>()
+        registerDirectStreams()
+
+        assertFalse(
+            hasAnyAnimatedInput(
+                context = context,
+                rawSources = listOf("  ${firstGifUri}  "),
+                probeCache = cache
+            )
+        )
+        val readsAfterFirstProbe = firstReads.get()
+        assertTrue(readsAfterFirstProbe > 0)
+        assertEquals(1, cache.size)
+
+        // Adding a second source must reuse the cached result for firstGifUri without re-reading it.
+        assertFalse(
+            hasAnyAnimatedInput(
+                context = context,
+                rawSources = listOf(firstGifUri.toString(), secondGifUri.toString()),
+                probeCache = cache
+            )
+        )
+        assertEquals(readsAfterFirstProbe, firstReads.get())
+        assertTrue(secondReads.get() > 0)
+        assertEquals(2, cache.size)
+
+        // Removing firstGifUri must prune it from the cache so re-selecting it probes fresh content.
+        assertFalse(
+            hasAnyAnimatedInput(
+                context = context,
+                rawSources = listOf(secondGifUri.toString()),
+                probeCache = cache
+            )
+        )
+        assertFalse(cache.containsKey(firstGifUri.toString()))
+        assertEquals(1, cache.size)
+
+        registerDirectStreams(firstAnimated = true)
+        assertTrue(
+            hasAnyAnimatedInput(
+                context = context,
+                rawSources = listOf(firstGifUri.toString(), secondGifUri.toString()),
+                probeCache = cache
+            )
+        )
+        assertTrue(firstReads.get() > readsAfterFirstProbe)
+    }
+
+    @Test
+    fun probeCacheKeysFoldersByProcessNestedFoldersAndPrunesOnRemoval() {
+        val context = RuntimeEnvironment.getApplication()
+        val authority = "io.upix.test.cache.folder"
+        val treeUri = registerFakeTreeProvider(
+            authority = authority,
+            childrenByParentId = mapOf(
+                "root" to listOf(
+                    FakeDocRow("doc_static", "image/gif", "static.gif"),
+                    FakeDocRow("sub_dir", DocumentsContract.Document.MIME_TYPE_DIR, "nested")
+                ),
+                "sub_dir" to listOf(
+                    FakeDocRow("doc_nested", "image/webp", "nested.webp")
+                )
+            )
+        )
+
+        val rootReads = AtomicInteger(0)
+        val nestedReads = AtomicInteger(0)
+        val resolverShadow = shadowOf(context.contentResolver)
+        fun registerFolderStreams() {
+            resolverShadow.registerInputStream(
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, "doc_static"),
+                object : ByteArrayInputStream(staticGifBytes()) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        rootReads.incrementAndGet()
+                        return super.read(b, off, len)
+                    }
+                }
+            )
+            resolverShadow.registerInputStream(
+                DocumentsContract.buildDocumentUriUsingTree(treeUri, "doc_nested"),
+                object : ByteArrayInputStream(animatedWebpBytes()) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        nestedReads.incrementAndGet()
+                        return super.read(b, off, len)
+                    }
+                }
+            )
+        }
+
+        val cache = ConcurrentHashMap<String, Boolean>()
+        registerFolderStreams()
+
+        assertFalse(
+            hasAnyAnimatedInput(
+                context = context,
+                rawSources = listOf(treeUri.toString()),
+                processNestedFolders = false,
+                probeCache = cache
+            )
+        )
+        val rootReadsAfterFlat = rootReads.get()
+        assertTrue(rootReadsAfterFlat > 0)
+        assertEquals(0, nestedReads.get())
+
+        // Toggling processNestedFolders = true uses a distinct cache key and probes the subfolder.
+        registerFolderStreams()
+        assertTrue(
+            hasAnyAnimatedInput(
+                context = context,
+                rawSources = listOf(treeUri.toString()),
+                processNestedFolders = true,
+                probeCache = cache
+            )
+        )
+        val rootReadsAfterNested = rootReads.get()
+        val nestedReadsAfterNested = nestedReads.get()
+        assertTrue(nestedReadsAfterNested > 0)
+
+        // Toggling back to false and true hits the cache without re-reading streams.
+        assertFalse(
+            hasAnyAnimatedInput(
+                context = context,
+                rawSources = listOf(treeUri.toString()),
+                processNestedFolders = false,
+                probeCache = cache
+            )
+        )
+        assertTrue(
+            hasAnyAnimatedInput(
+                context = context,
+                rawSources = listOf(treeUri.toString()),
+                processNestedFolders = true,
+                probeCache = cache
+            )
+        )
+        assertEquals(rootReadsAfterNested, rootReads.get())
+        assertEquals(nestedReadsAfterNested, nestedReads.get())
+
+        // Clearing selection prunes both folder mode keys.
+        assertFalse(
+            hasAnyAnimatedInput(
+                context = context,
+                rawSources = emptyList(),
+                processNestedFolders = true,
+                probeCache = cache
+            )
+        )
+        assertTrue(cache.isEmpty())
+    }
+
+    @Test
+    fun willFlattenAnimationGatesProbingForRemotePcPreservingFormats() {
+        // Remote PC preserves animation for FOLLOW, WEBP, and GIF -> probing can be skipped.
+        assertFalse(willFlattenAnimation(isAnimated = true, useRemotePc = true, requested = OutputImageFormat.FOLLOW))
+        assertFalse(willFlattenAnimation(isAnimated = true, useRemotePc = true, requested = OutputImageFormat.WEBP))
+        assertFalse(willFlattenAnimation(isAnimated = true, useRemotePc = true, requested = OutputImageFormat.GIF))
+
+        // Remote PC still flattens to static formats -> probing is required.
+        assertTrue(willFlattenAnimation(isAnimated = true, useRemotePc = true, requested = OutputImageFormat.PNG))
+        assertTrue(willFlattenAnimation(isAnimated = true, useRemotePc = true, requested = OutputImageFormat.JPG))
+        assertTrue(willFlattenAnimation(isAnimated = true, useRemotePc = true, requested = OutputImageFormat.AVIF))
+
+        // Local inference always flattens animated inputs regardless of requested format.
+        OutputImageFormat.entries.forEach { format ->
+            assertTrue(willFlattenAnimation(isAnimated = true, useRemotePc = false, requested = format))
+        }
     }
 }
