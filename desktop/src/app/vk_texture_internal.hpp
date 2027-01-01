@@ -34,7 +34,13 @@ struct DecodeResult {
     DecodedAnimPreview anim;
 };
 
-DecodedAnimPreview decodeAnimatedPreview(const std::string& path, int maxDim);
+struct DecodedStageImage {
+    RgbaImage rgba;
+    DecodedAnimPreview anim;
+    bool valid() const noexcept { return anim.valid() || rgba.valid(); }
+};
+
+DecodedStageImage decodeStageImage(const std::string& path, int maxDim);
 
 class AsyncDecodeManager {
 public:

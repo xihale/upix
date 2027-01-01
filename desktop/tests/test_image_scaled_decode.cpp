@@ -11,6 +11,7 @@
 // blur at the quadrant borders never affects the expectation. Tolerance is
 // stated per check.
 #include "app/texture_decode.hpp"
+#include "utils/animated_image.hpp"
 #include "utils/image.hpp"
 
 #include <algorithm>
@@ -191,7 +192,8 @@ int main() {
         checkQuadrants(*scaled, 2, "png box");
     }
 
-    // ---- 4. WebP: same post-decode fallback.
+    // ---- 4. WebP: decode-time scaling in libwebp (dimensions, colors, no
+    //         upscale, uncapped, alpha preservation, and animated frame-0 fallback).
     {
         auto src = quadrants(256, 128);
         auto encoded = src.save_to_memory("webp", 95);
@@ -201,7 +203,76 @@ int main() {
         CHECK(std::max(scaled->width(), scaled->height()) <= 64);
         CHECK(scaled->width() == 64);
         CHECK(scaled->height() == 32);
-        checkQuadrants(*scaled, 32, "webp box");
+        CHECK(scaled->channels() == 3);
+        checkQuadrants(*scaled, 32, "webp scaled 64");
+
+        // Non-power-of-two cap: fit_within(256, 128, 100) -> 100x50.
+        auto scaled100 = upix::Image::load_from_memory_scaled("webp", *encoded, 100);
+        CHECK(scaled100.has_value());
+        CHECK(scaled100->width() == 100);
+        CHECK(scaled100->height() == 50);
+        checkQuadrants(*scaled100, 32, "webp scaled 100");
+
+        // Never upscale when source already fits, and max_dim <= 0 is uncapped.
+        auto same = upix::Image::load_from_memory_scaled("webp", *encoded, 512);
+        CHECK(same.has_value());
+        CHECK(same->width() == 256);
+        CHECK(same->height() == 128);
+        auto uncapped = upix::Image::load_from_memory_scaled("webp", *encoded, 0);
+        CHECK(uncapped.has_value());
+        CHECK(uncapped->width() == 256);
+        CHECK(uncapped->height() == 128);
+        auto negative = upix::Image::load_from_memory_scaled("webp", *encoded, -4);
+        CHECK(negative.has_value());
+        CHECK(negative->width() == 256);
+        CHECK(negative->height() == 128);
+
+        // Alpha preservation through libwebp decode-time scaling.
+        upix::Image rgba(160, 80, 4);
+        for (int y = 0; y < rgba.height(); ++y) {
+            for (int x = 0; x < rgba.width(); ++x) {
+                uint8_t* px = rgba.data() +
+                              (static_cast<size_t>(y) * static_cast<size_t>(rgba.width()) +
+                               static_cast<size_t>(x)) * 4;
+                px[0] = 20;
+                px[1] = 180;
+                px[2] = 60;
+                px[3] = static_cast<uint8_t>(x < 80 ? 0 : 255);
+            }
+        }
+        upix::EncoderOptions losslessOpts;
+        losslessOpts.webp_lossless = true;
+        auto rgbaEncoded = rgba.save_to_memory("webp", 100, {}, losslessOpts);
+        CHECK(rgbaEncoded.has_value());
+        auto rgbaScaled = upix::Image::load_from_memory_scaled("webp", *rgbaEncoded, 40);
+        CHECK(rgbaScaled.has_value());
+        CHECK(rgbaScaled->channels() == 4);
+        CHECK(rgbaScaled->width() == 40);
+        CHECK(rgbaScaled->height() == 20);
+        const uint8_t* leftPx = rgbaScaled->data() + (10 * rgbaScaled->width() + 5) * 4;
+        const uint8_t* rightPx = rgbaScaled->data() + (10 * rgbaScaled->width() + 35) * 4;
+        CHECK(leftPx[3] == 0);
+        CHECK(std::abs(static_cast<int>(rightPx[0]) - 20) <= 4);
+        CHECK(std::abs(static_cast<int>(rightPx[1]) - 180) <= 4);
+        CHECK(std::abs(static_cast<int>(rightPx[2]) - 60) <= 4);
+        CHECK(rightPx[3] == 255);
+
+        // Animated WebP fallback: decodes frame 0 and respects max_dim.
+        auto animEnc = upix::AnimatedEncoder::open("webp", 128, 64, 0, 95);
+        CHECK(animEnc.has_value());
+        upix::Image frame0 = quadrants(128, 64);
+        upix::Image frame1(128, 64, 3);
+        std::fill(frame1.data(), frame1.data() + frame1.size(), static_cast<uint8_t>(128));
+        CHECK((*animEnc)->add_frame(frame0, 80).has_value());
+        CHECK((*animEnc)->add_frame(frame1, 80).has_value());
+        auto animBytes = (*animEnc)->finish();
+        CHECK(animBytes.has_value());
+
+        auto animScaled = upix::Image::load_from_memory_scaled("webp", *animBytes, 32);
+        CHECK(animScaled.has_value());
+        CHECK(animScaled->width() == 32);
+        CHECK(animScaled->height() == 16);
+        checkQuadrants(*animScaled, 40, "animated webp frame 0");
     }
 
     // ---- 5. File path entry point (what the GUI texture loader calls).
@@ -327,6 +398,66 @@ int main() {
         }
 
         fs::remove_all(tmpDir, ec);
+    }
+
+    // ---- 8. Zero-copy RGBA handoff via Image::take_u8_pixels and
+    //         memory-backed decodeCappedRgbaFromMemory.
+    {
+        // Capped 4-channel 8-bit Image transfers pixel ownership with zero copy.
+        upix::Image img(16, 8, 4);
+        for (size_t i = 0; i < img.size(); ++i) {
+            img.data()[i] = static_cast<uint8_t>((i * 31u + 7u) & 0xFFu);
+        }
+        const uint8_t* origPtr = img.data();
+        const uint8_t firstByte = origPtr[0];
+        const uint8_t lastByte = origPtr[img.size() - 1];
+        upix::app::RgbaImage moved = upix::app::finalizeDecodedRgba(img, 64);
+        CHECK(moved.valid());
+        CHECK(moved.width == 16 && moved.height == 8);
+        CHECK(moved.pixels.size() == 16u * 8u * 4u);
+        CHECK(moved.pixels.data() == origPtr);  // exact same allocation, no copy
+        CHECK(moved.pixels.front() == firstByte);
+        CHECK(moved.pixels.back() == lastByte);
+        CHECK(!img.valid());
+
+        // maxDim <= 0 also moves 4-channel 8-bit pixels without copying.
+        upix::Image uncappedImg(12, 10, 4);
+        uncappedImg.data()[0] = 42;
+        uncappedImg.data()[3] = 200;
+        const uint8_t* uncappedPtr = uncappedImg.data();
+        upix::app::RgbaImage movedUncapped = upix::app::finalizeDecodedRgba(uncappedImg, 0);
+        CHECK(movedUncapped.valid());
+        CHECK(movedUncapped.width == 12 && movedUncapped.height == 10);
+        CHECK(movedUncapped.pixels.data() == uncappedPtr);
+        CHECK(movedUncapped.pixels[0] == 42 && movedUncapped.pixels[3] == 200);
+
+        // decodeCappedRgbaFromMemory on static RGBA WebP (both capped and uncapped).
+        upix::Image webpRgba(128, 64, 4);
+        for (size_t i = 0; i < webpRgba.size(); i += 4) {
+            webpRgba.data()[i + 0] = 90;
+            webpRgba.data()[i + 1] = 140;
+            webpRgba.data()[i + 2] = 210;
+            webpRgba.data()[i + 3] = 180;
+        }
+        upix::EncoderOptions losslessOpts;
+        losslessOpts.webp_lossless = true;
+        auto webpBytes = webpRgba.save_to_memory("webp", 100, {}, losslessOpts);
+        CHECK(webpBytes.has_value());
+
+        auto memScaled = upix::app::decodeCappedRgbaFromMemory("webp", *webpBytes, 32);
+        CHECK(memScaled.valid());
+        CHECK(memScaled.width == 32 && memScaled.height == 16);
+        CHECK(memScaled.pixels.size() == 32u * 16u * 4u);
+        CHECK(std::abs(static_cast<int>(memScaled.pixels[0]) - 90) <= 4);
+        CHECK(std::abs(static_cast<int>(memScaled.pixels[1]) - 140) <= 4);
+        CHECK(std::abs(static_cast<int>(memScaled.pixels[2]) - 210) <= 4);
+        CHECK(memScaled.pixels[3] == 180);
+
+        auto memFull = upix::app::decodeCappedRgbaFromMemory("webp", *webpBytes, 0);
+        CHECK(memFull.valid());
+        CHECK(memFull.width == 128 && memFull.height == 64);
+        CHECK(memFull.pixels.size() == 128u * 64u * 4u);
+        CHECK(memFull.pixels[3] == 180);
     }
 
     std::println("test_image_scaled_decode: all checks passed");
