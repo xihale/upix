@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -51,7 +52,8 @@ auto upscale_animated_from_memory(
     std::string_view input_label, Engine& engine, const ProcessingConfig& config, const TileConfig& tile_config,
     int model_input_channels, const std::string& sr_xmp,
     std::function<void(const ProcessingProgress&)> progress_callback = {}, const std::atomic<bool>& cancel_flag = {},
-    uint64_t max_total_pixels = 0) -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError>;
+    uint64_t max_total_pixels = 0,
+    std::stop_token stop_token = {}) -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError>;
 
 namespace detail {
 
@@ -64,7 +66,8 @@ auto run_animated_upscale_pipeline(
     AnimatedDecoder& dec, AnimatedEncoder* encoder, bool target_is_animated, std::string_view input_label,
     Engine& engine, const ProcessingConfig& config, const TileConfig& tile_config, int model_input_channels,
     std::function<void(const ProcessingProgress&)> progress_callback, const std::atomic<bool>& cancel_flag,
-    AnimatedResizeFn resize_fn = {}) -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError>;
+    AnimatedResizeFn resize_fn = {},
+    std::stop_token stop_token = {}) -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError>;
 
 } // namespace detail
 
