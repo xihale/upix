@@ -1217,44 +1217,11 @@ void main()
 }
 )";
 
-inline constexpr const char* kHwcFloatToU8Comp = R"(
-#version 450
-
-// HWC fp32 -> HWC u8-as-u32-words. One invocation owns four consecutive
-// output bytes. Dispatch: 1D over (total+3)/4.
-layout (binding = 0) readonly buffer src_blob { float src_data[]; };
-layout (binding = 1) writeonly buffer dst_blob { uint dst_data[]; };
-
-layout (push_constant) uniform parameter
-{
-    int total;
-} p;
-
-void main()
-{
-    const int q = int(gl_GlobalInvocationID.x);
-    if (p.total <= 0 || uint(q) * 4u >= uint(p.total)) {
-        return;
-    }
-
-    uint word = 0u;
-    for (int j = 3; j >= 0; --j) {
-        const int e = q * 4 + j;
-        if (e >= p.total) {
-            continue;
-        }
-        const float v = clamp(src_data[e] * 255.0, 0.0, 255.0);
-        word |= clamp(uint(floor(v + 0.5)), 0u, 255u) << (j * 8);
-    }
-    dst_data[q] = word;
-}
-)";
-
 inline constexpr const char* kClearComp = R"(
 #version 450
 
-// Fused accumulator + weight zeroing kernel. Clears up to 4 floats of each
-// buffer per invocation in a single compute dispatch.
+// Fused accumulator + weight zeroing kernel. Uses grid-stride loops so
+// adjacent warp lanes store contiguous 4-byte floats in a single dispatch.
 layout (binding = 0) writeonly buffer acc_blob { float acc_data[]; };
 layout (binding = 1) writeonly buffer weight_blob { float weight_data[]; };
 
@@ -1266,18 +1233,20 @@ layout (push_constant) uniform parameter
 
 void main()
 {
-    const int base = int(gl_GlobalInvocationID.x) * 4;
-    if (base < p.acc_total) {
-        acc_data[base] = 0.0;
-        if (base + 1 < p.acc_total) acc_data[base + 1] = 0.0;
-        if (base + 2 < p.acc_total) acc_data[base + 2] = 0.0;
-        if (base + 3 < p.acc_total) acc_data[base + 3] = 0.0;
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+    if (p.acc_total > 0) {
+        const uint acc_n = uint(p.acc_total);
+        for (uint i = gid; i < acc_n; i += stride) {
+            acc_data[i] = 0.0;
+        }
     }
-    if (base < p.weight_total) {
-        weight_data[base] = 0.0;
-        if (base + 1 < p.weight_total) weight_data[base + 1] = 0.0;
-        if (base + 2 < p.weight_total) weight_data[base + 2] = 0.0;
-        if (base + 3 < p.weight_total) weight_data[base + 3] = 0.0;
+    if (p.weight_total > 0) {
+        const uint weight_n = uint(p.weight_total);
+        for (uint i = gid; i < weight_n; i += stride) {
+            weight_data[i] = 0.0;
+        }
     }
 }
 )";
@@ -2572,7 +2541,6 @@ enum class CustomShader : uint32_t {
     HwcCropU8ToChw = 4,
     ChwToHwc = 5,
     ChwToHwcU8 = 6,
-    HwcFloatToU8 = 7,
     Clear = 8,
     BlendTile = 9,
     NormalizeByWeight = 10,
@@ -2599,7 +2567,6 @@ inline constexpr CustomShaderSrc kCustomShaders[] = {
     {CustomShader::HwcCropU8ToChw, "hwc_crop_u8_to_chw", kHwcCropU8ToChwComp},
     {CustomShader::ChwToHwc, "chw_to_hwc", kChwToHwcComp},
     {CustomShader::ChwToHwcU8, "chw_to_hwc_u8", kChwToHwcU8Comp},
-    {CustomShader::HwcFloatToU8, "hwc_float_to_u8", kHwcFloatToU8Comp},
     {CustomShader::Clear, "clear", kClearComp},
     {CustomShader::BlendTile, "blend_tile", kBlendTileComp},
     {CustomShader::NormalizeByWeight, "normalize_by_weight", kNormalizeByWeightComp},

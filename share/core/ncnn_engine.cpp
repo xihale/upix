@@ -1664,10 +1664,8 @@ auto NCNNEngineImpl::initialize(DeviceType preferred, int gpu_id) -> std::expect
             if (!gpu_layout_pipeline_ready_) {
                 LOG_WARNING("Engine", "GPU pre/post layout pipeline disabled, fallback to CPU layout conversion");
             }
-            gpu_layout_u8_pipeline_ready_ = net_->opt.use_int8_storage &&
-                                            preproc_hwc_u8_to_chw_ != nullptr &&
-                                            postproc_chw_to_hwc_u8_ != nullptr &&
-                                            quantize_hwc_to_u8_ != nullptr;
+            gpu_layout_u8_pipeline_ready_ =
+                net_->opt.use_int8_storage && preproc_hwc_u8_to_chw_ != nullptr && postproc_chw_to_hwc_u8_ != nullptr;
             if (!gpu_layout_u8_pipeline_ready_) {
                 if (net_->opt.use_int8_storage) {
                     LOG_WARNING("Engine", "GPU u8 pre/post layout pipeline disabled, fallback to CPU u8 conversion");
@@ -2616,7 +2614,6 @@ auto NCNNEngineImpl::process_u8(
         preproc_hwc_crop_u8_to_chw_.reset();
         postproc_chw_to_hwc_.reset();
         postproc_chw_to_hwc_u8_.reset();
-        quantize_hwc_to_u8_.reset();
         gpu_layout_pipeline_ready_ = false;
         gpu_layout_u8_pipeline_ready_ = false;
         clear_output_pipeline_.reset();
