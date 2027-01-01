@@ -121,7 +121,7 @@ public:
                            const std::vector<TileRegion>&, const TileConfig& config,
                            std::function<void(const ProcessingProgress&)>,
                            const std::atomic<bool>&,
-                           RowBandSinkF32 = {})
+                           RowBandSinkF32 = {}, int = 0)
         -> std::expected<void, EngineError> override {
         float_gpu_calls++;
         saw_tta_in_float = config.tta_mode;

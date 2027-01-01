@@ -1259,43 +1259,17 @@ auto TileProcessor::process_image_impl(
         }
 
         // Scoped to the GPU branch so any fallback to the host pipeline frees
-        // these buffers before host-side accumulators are allocated.
-        std::vector<float> rgb_input;
+        // this staging buffer before host-side accumulators are allocated.
+        // 4-channel float inputs on 3-channel models are passed directly to
+        // engine.process_tiles_gpu via `input_channels` so the GPU crop shader
+        // (or per-tile CPU-crop fallback) drops alpha without a full-frame copy.
         std::vector<float> gpu_band_rgba_staging;
-        bool gpu_input_ready = true;
-        if (strip_input_alpha) {
-            constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
-            const size_t w_sz = static_cast<size_t>(input_width);
-            const size_t h_sz = static_cast<size_t>(input_height);
-            if (w_sz > kMaxSize / h_sz || (w_sz * h_sz) > kMaxSize / 3u) {
-                LOG_WARNING("TileProcessor",
-                            "Input dimensions overflow 3-channel GPU float staging buffer, falling back to host-side banded pipeline");
-                gpu_input_ready = false;
-            } else {
-                const size_t pixel_count = w_sz * h_sz;
-                try {
-                    rgb_input.resize(pixel_count * 3u);
-                    for (size_t i = 0; i < pixel_count; ++i) {
-                        const float* s = input_data + i * 4u;
-                        float* d = rgb_input.data() + i * 3u;
-                        d[0] = s[0];
-                        d[1] = s[1];
-                        d[2] = s[2];
-                    }
-                } catch (const std::bad_alloc&) {
-                    LOG_WARNING("TileProcessor",
-                                "Failed to allocate 3-channel GPU float staging buffer, falling back to host-side banded pipeline");
-                    rgb_input.clear();
-                    gpu_input_ready = false;
-                }
-            }
-        }
 
         // OOM ladder: shrink the tile (the per-tile working set scales with
         // tile²); when that stops helping, fall through to the host-side tiled
         // pipeline below (which blends with exactly what the ladder ended on;
         // the inference device is unchanged).
-        while (gpu_input_ready) {
+        while (true) {
             bool emitted_to_caller_sink = false;
             RowBandSinkF32 gpu_sink;
             if (merge_output_alpha) {
@@ -1365,7 +1339,7 @@ auto TileProcessor::process_image_impl(
             }
 
             auto result = engine.process_tiles_gpu(
-                strip_input_alpha ? rgb_input.data() : input_data,
+                input_data,
                 (merge_output_alpha || row_band_sink) ? nullptr : output_data,
                 input_width,
                 input_height,
@@ -1374,7 +1348,8 @@ auto TileProcessor::process_image_impl(
                 pipeline_config,
                 progress_callback,
                 cancel_flag,
-                std::move(gpu_sink)
+                std::move(gpu_sink),
+                input_channels
             );
             if (result.has_value()) {
                 return {};
@@ -2221,7 +2196,34 @@ auto TileProcessor::process_image_u16_multipass(
         }
     };
 
-    const size_t row_samples = static_cast<size_t>(final_w) * static_cast<size_t>(channels);
+    auto quantize_rgb_f32_to_rgba_u16 = [](const float* src_rgb, uint16_t* dst_rgba, size_t pixels) noexcept {
+        for (size_t i = 0; i < pixels; ++i) {
+            const float* s = src_rgb + i * 3u;
+            uint16_t* d = dst_rgba + i * 4u;
+            for (size_t c = 0; c < 3u; ++c) {
+                const float x = s[c];
+                const float v = (x > 0.0f) ? (x < 1.0f ? x : 1.0f) : 0.0f;
+                d[c] = static_cast<uint16_t>(v * 65535.0f + 0.5f);
+            }
+        }
+    };
+
+    std::optional<BicubicRows<float>> alpha_scaler;
+    if (rgba_alpha_bypass) {
+        alpha_scaler.emplace(
+            in_alpha_f32.data(),
+            static_cast<uint32_t>(in_w),
+            static_cast<uint32_t>(in_h),
+            static_cast<uint32_t>(final_w),
+            static_cast<uint32_t>(final_h),
+            /*src_stride=*/1u,
+            /*src_offset=*/0u);
+        LOG_INFO("TileProcessor", "Alpha channel bypassed neural network (bicubic float32 -> u16)");
+    }
+
+    const size_t src_row_samples = static_cast<size_t>(final_w) * static_cast<size_t>(pass1_channels);
+    const size_t dst_row_samples = static_cast<size_t>(final_w) * static_cast<size_t>(channels);
+    const size_t band_width = static_cast<size_t>(final_w);
     std::vector<uint16_t> band_u16_staging;
     RowBandSinkF32 quantize_sink = [&](int y0, int rows, const float* band_f32) {
         if (rows <= 0 || band_f32 == nullptr || y0 < 0 || y0 >= final_h) {
@@ -2232,40 +2234,57 @@ auto TileProcessor::process_image_u16_multipass(
             constexpr int kMaxSubBandRows = 64;
             for (int sub_off = 0; sub_off < clamped_rows; sub_off += kMaxSubBandRows) {
                 const int sub_rows = std::min(kMaxSubBandRows, clamped_rows - sub_off);
-                const size_t count = static_cast<size_t>(sub_rows) * row_samples;
-                if (band_u16_staging.size() < count) {
-                    band_u16_staging.resize(count);
+                const int sub_y0 = y0 + sub_off;
+                const size_t dst_count = static_cast<size_t>(sub_rows) * dst_row_samples;
+                if (band_u16_staging.size() < dst_count) {
+                    band_u16_staging.resize(dst_count);
                 }
-                const float* sub_src = band_f32 + static_cast<size_t>(sub_off) * row_samples;
-                quantize_f32_to_u16(sub_src, band_u16_staging.data(), count);
-                row_band_sink(y0 + sub_off, sub_rows, band_u16_staging.data());
+                const float* sub_src = band_f32 + static_cast<size_t>(sub_off) * src_row_samples;
+                if (rgba_alpha_bypass) {
+                    quantize_rgb_f32_to_rgba_u16(sub_src, band_u16_staging.data(),
+                                                 static_cast<size_t>(sub_rows) * band_width);
+                    alpha_scaler->scale_rows_u16(
+                        band_u16_staging.data() + 3u,
+                        dst_row_samples,
+                        4u,
+                        static_cast<uint32_t>(sub_y0),
+                        static_cast<uint32_t>(sub_rows));
+                    if (sub_y0 + sub_rows >= final_h) {
+                        LOG_INFO("TileProcessor", "Merged bicubic u16 alpha into output");
+                    }
+                } else {
+                    quantize_f32_to_u16(sub_src, band_u16_staging.data(), dst_count);
+                }
+                row_band_sink(sub_y0, sub_rows, band_u16_staging.data());
             }
         } else {
-            const size_t count = static_cast<size_t>(clamped_rows) * row_samples;
-            uint16_t* dst16 = output.data16() + static_cast<size_t>(y0) * row_samples;
-            quantize_f32_to_u16(band_f32, dst16, count);
+            uint16_t* dst16 = output.data16() + static_cast<size_t>(y0) * dst_row_samples;
+            if (rgba_alpha_bypass) {
+                quantize_rgb_f32_to_rgba_u16(band_f32, dst16, static_cast<size_t>(clamped_rows) * band_width);
+                alpha_scaler->scale_rows_u16(
+                    dst16 + 3u,
+                    dst_row_samples,
+                    4u,
+                    static_cast<uint32_t>(y0),
+                    static_cast<uint32_t>(clamped_rows));
+                if (y0 + clamped_rows >= final_h) {
+                    LOG_INFO("TileProcessor", "Merged bicubic u16 alpha into output");
+                }
+            } else {
+                const size_t count = static_cast<size_t>(clamped_rows) * dst_row_samples;
+                quantize_f32_to_u16(band_f32, dst16, count);
+            }
         }
     };
-
-    DirectAlphaSourceF32 direct_alpha;
-    const DirectAlphaSourceF32* direct_alpha_ptr = nullptr;
-    if (rgba_alpha_bypass) {
-        direct_alpha.data = in_alpha_f32.data();
-        direct_alpha.width = in_w;
-        direct_alpha.height = in_h;
-        direct_alpha.stride = 1u;
-        direct_alpha.offset = 0u;
-        direct_alpha_ptr = &direct_alpha;
-    }
 
     if (!double_upscale) {
         if (auto alloc_res = ensure_buffered_output(); !alloc_res.has_value()) {
             return alloc_res;
         }
         auto res = process_image_impl(
-            in_f32.data(), nullptr, in_w, in_h, pass1_channels, channels,
+            in_f32.data(), nullptr, in_w, in_h, pass1_channels, pass1_channels,
             engine, config, std::move(progress_callback), cancel_flag,
-            direct_alpha_ptr, std::move(quantize_sink));
+            nullptr, std::move(quantize_sink));
         if (!res.has_value()) {
             return res;
         }
@@ -2328,9 +2347,9 @@ auto TileProcessor::process_image_u16_multipass(
         LOG_INFO("TileProcessor", "Two-pass 16-bit upscale: Pass 2 ({}x{} -> {}x{})",
                  mid_w, mid_h, final_w, final_h);
         auto res2 = process_image_impl(
-            mid_f32.data(), nullptr, mid_w, mid_h, pass1_channels, channels,
+            mid_f32.data(), nullptr, mid_w, mid_h, pass1_channels, pass1_channels,
             engine, config, std::move(pass2_cb), cancel_flag,
-            direct_alpha_ptr, std::move(quantize_sink));
+            nullptr, std::move(quantize_sink));
         if (!res2.has_value()) {
             return res2;
         }

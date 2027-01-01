@@ -115,8 +115,8 @@ void NCNNEngineImpl::teardown_float_tile_runtime_state() { float_tile_runtime_.r
 auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_data, int input_width, int input_height,
                                        int channels, const std::vector<TileRegion>& regions, const TileConfig& config,
                                        std::function<void(const ProcessingProgress&)> progress_callback,
-                                       const std::atomic<bool>& cancel_flag,
-                                       RowBandSinkF32 row_band_sink) -> std::expected<void, EngineError> {
+                                       const std::atomic<bool>& cancel_flag, RowBandSinkF32 row_band_sink,
+                                       int input_channels) -> std::expected<void, EngineError> {
 #if NCNN_VULKAN
     if (!supports_gpu_tile_pipeline()) {
         return std::unexpected(EngineError{201, "GPU tile pipeline not available"});
@@ -126,6 +126,10 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
     }
     if (channels <= 0 || input_width <= 0 || input_height <= 0) {
         return std::unexpected(EngineError{202, "Invalid input dimensions"});
+    }
+    const int effective_in_ch = (input_channels > 0) ? input_channels : channels;
+    if (effective_in_ch < channels) {
+        return std::unexpected(EngineError{202, "Invalid input channel stride"});
     }
     if (cancel_flag) {
         return std::unexpected(EngineError{3, "Processing cancelled"});
@@ -142,7 +146,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
     }
 
     const size_t in_total_full =
-        static_cast<size_t>(input_width) * static_cast<size_t>(input_height) * static_cast<size_t>(channels);
+        static_cast<size_t>(input_width) * static_cast<size_t>(input_height) * static_cast<size_t>(effective_in_ch);
     if (in_total_full > static_cast<size_t>(std::numeric_limits<int>::max())) {
         return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
     }
@@ -151,7 +155,12 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         return std::unexpected(EngineError{212, "Vulkan normalize pipeline not available"});
     }
 
-    const bool use_gpu_crop = gpu_crop_pipeline_ready_;
+    // TEST-ONLY (UPIX_TEST_FORCE_FLOAT_CPU_CROP=1, default off): force the
+    // CPU-crop fallback branch so tests can verify per-tile strided extraction
+    // without a GPU crop shader.
+    const char* force_cpu_crop_env = std::getenv("UPIX_TEST_FORCE_FLOAT_CPU_CROP");
+    const bool force_cpu_crop = (force_cpu_crop_env != nullptr && force_cpu_crop_env[0] == '1');
+    const bool use_gpu_crop = gpu_crop_pipeline_ready_ && !force_cpu_crop;
     if (config.tta_mode && !use_gpu_crop) {
         return std::unexpected(EngineError{201, "GPU float TTA requires GPU crop pipeline"});
     }
@@ -701,7 +710,8 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                     }
                     ncnn::VkMat in_gpu_chw = std::move(in_chw_res.value());
                     detail::record_crop_to_chw(cmd, preproc_hwc_crop_to_chw_.get(), in_gpu_full, in_gpu_chw,
-                                               input_width, input_height, channels, pad_info, model_prepadding_ > 0, 0);
+                                               input_width, input_height, channels, pad_info, model_prepadding_ > 0, 0,
+                                               effective_in_ch);
                     auto record_result = record_tile_outputs(cmd, slot_ctx, region, pad_info, in_gpu_chw, cs.keepalive,
                                                              /*claim_bands_inline=*/false, 0, 1.0f);
                     if (!record_result.has_value()) {
@@ -739,7 +749,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                         }
                         detail::record_crop_to_chw(cmd, preproc_hwc_crop_to_chw_.get(), in_gpu_full, in_chw,
                                                    input_width, input_height, channels, pad_info, model_prepadding_ > 0,
-                                                   t);
+                                                   t, effective_in_ch);
                         auto extracted = detail::extract_tile_for_blend(
                             *net_, vkdev_, cmd, slot_ctx, net_io, in_chw, region, pad_info, channels, out_width,
                             out_height, config.overlap, scale_factor_, t, kTtaWeightScale, &cs.keepalive);
@@ -908,7 +918,8 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                 pub_job.region_end = current_batch.end;
                 runtime->host_publisher.enqueue(std::move(pub_job));
                 return {};
-            });
+            },
+            effective_in_ch);
         if (!batch_res.has_value()) {
             return fail_with_drain(batch_res.error());
         }
@@ -984,6 +995,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
     (void)progress_callback;
     (void)cancel_flag;
     (void)row_band_sink;
+    (void)input_channels;
     return std::unexpected(EngineError{200, "Vulkan not available"});
 #endif
 }

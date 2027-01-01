@@ -7,6 +7,7 @@
 //   6. Rounded down-conversion for 8-bit-only formats (BMP/JPEG/WebP) and --bit-depth 8/16 overrides
 //   7. Memory safety limit enforcement for 16-bit decoded buffers
 
+#include "core/bicubic_rows.hpp"
 #include "core/engine.hpp"
 #include "core/tile_processor.hpp"
 #include "native_decode.hpp"
@@ -689,13 +690,17 @@ public:
                            int channels, const std::vector<TileRegion>&, const TileConfig& config,
                            std::function<void(const ProcessingProgress&)>,
                            const std::atomic<bool>&,
-                           RowBandSinkF32 row_band_sink = {}) -> std::expected<void, EngineError> override {
+                           RowBandSinkF32 row_band_sink = {},
+                           int input_channels = 0) -> std::expected<void, EngineError> override {
         gpu_tile_calls++;
         last_channels = channels;
+        last_input_channels = (input_channels > 0) ? input_channels : channels;
+        last_input_ptr = input_data;
         last_output_was_null = (output_data == nullptr);
         last_had_sink = static_cast<bool>(row_band_sink);
         seen_tile_sizes.push_back(config.tile_size);
 
+        const int effective_in_ch = last_input_channels;
         const int out_w = input_width * scale_;
         const int out_h = input_height * scale_;
         const int band_rows = std::max(1, std::min(out_h, 16));
@@ -711,7 +716,7 @@ public:
                     const int sx = std::clamp(ox / scale_, 0, input_width - 1);
                     const size_t s_idx =
                         (static_cast<size_t>(sy) * static_cast<size_t>(input_width) + static_cast<size_t>(sx)) *
-                        static_cast<size_t>(channels);
+                        static_cast<size_t>(effective_in_ch);
                     const size_t d_idx =
                         (static_cast<size_t>(dy) * static_cast<size_t>(out_w) + static_cast<size_t>(ox)) *
                         static_cast<size_t>(channels);
@@ -748,6 +753,8 @@ public:
     int gpu_tile_calls = 0;
     int cpu_process_calls = 0;
     int last_channels = 0;
+    int last_input_channels = 0;
+    const float* last_input_ptr = nullptr;
     bool last_output_was_null = false;
     bool last_had_sink = false;
     bool fail_oom_after_first_band = false;
@@ -869,6 +876,95 @@ void test_u16_streaming_and_gpu_rgba_tiling(const fs::path& tmp) {
         CHECK(gpu_eng_buf.gpu_tile_calls == 1);
         CHECK(gpu_eng_buf.cpu_process_calls == 0);
         CHECK(std::memcmp(buffered.data16(), streamed.data(), buffered.size()) == 0);
+
+        // Two-pass GPU 16-bit RGBA: streamed vs buffered parity.
+        GpuFloatTileMockEngine gpu_eng_dbl_stream(/*model_ch=*/3, /*scale=*/2);
+        Image unused_dbl_out;
+        const int dbl_w = 48 * 4;
+        const int dbl_h = 32 * 4;
+        std::vector<uint16_t> dbl_streamed(static_cast<size_t>(dbl_w) * static_cast<size_t>(dbl_h) * 4u, 0);
+        int dbl_expected_y = 0;
+        RowBandSinkU16 dbl_sink = [&](int y0, int rows, const uint16_t* data) {
+            CHECK(y0 == dbl_expected_y);
+            CHECK(rows > 0 && rows <= 64);
+            std::memcpy(dbl_streamed.data() + static_cast<size_t>(y0) * static_cast<size_t>(dbl_w) * 4u, data,
+                        static_cast<size_t>(rows) * static_cast<size_t>(dbl_w) * 4u * sizeof(uint16_t));
+            dbl_expected_y += rows;
+        };
+        auto res_dbl_stream = proc.process_image_u16_multipass(
+            input, unused_dbl_out, gpu_eng_dbl_stream, cfg, /*double_upscale=*/true, {}, no_cancel,
+            std::move(dbl_sink));
+        CHECK(res_dbl_stream.has_value());
+        CHECK(!unused_dbl_out.valid());
+        CHECK(gpu_eng_dbl_stream.gpu_tile_calls == 2);
+        CHECK(gpu_eng_dbl_stream.cpu_process_calls == 0);
+        CHECK(gpu_eng_dbl_stream.last_channels == 3);
+        CHECK(dbl_expected_y == dbl_h);
+
+        GpuFloatTileMockEngine gpu_eng_dbl_buf(/*model_ch=*/3, /*scale=*/2);
+        Image dbl_buffered;
+        auto res_dbl_buf = proc.process_image_u16_multipass(
+            input, dbl_buffered, gpu_eng_dbl_buf, cfg, /*double_upscale=*/true, {}, no_cancel);
+        CHECK(res_dbl_buf.has_value());
+        CHECK(gpu_eng_dbl_buf.gpu_tile_calls == 2);
+        CHECK(gpu_eng_dbl_buf.cpu_process_calls == 0);
+        CHECK(std::memcmp(dbl_buffered.data16(), dbl_streamed.data(), dbl_buffered.size()) == 0);
+    }
+
+    // 3b. Direct 4-channel float input into TileProcessor::process_image on a
+    //     3-channel GPU-capable engine must forward input_data directly with
+    //     input_channels == 4 and channels == 3 without allocating rgb_input.
+    {
+        constexpr int kW = 32;
+        constexpr int kH = 24;
+        std::vector<float> rgba_in(static_cast<size_t>(kW) * static_cast<size_t>(kH) * 4u);
+        for (size_t i = 0; i < rgba_in.size(); ++i) {
+            rgba_in[i] = static_cast<float>((i * 37u) % 256u) / 255.0f;
+        }
+        std::vector<float> rgba_out(static_cast<size_t>(kW * 2) * static_cast<size_t>(kH * 2) * 4u, -1.0f);
+        GpuFloatTileMockEngine gpu_eng(/*model_ch=*/3, /*scale=*/2);
+        auto res = proc.process_image(rgba_in.data(), rgba_out.data(), kW, kH, 4, gpu_eng, cfg, {}, no_cancel);
+        CHECK(res.has_value());
+        CHECK(gpu_eng.gpu_tile_calls == 1);
+        CHECK(gpu_eng.cpu_process_calls == 0);
+        CHECK(gpu_eng.last_channels == 3);
+        CHECK(gpu_eng.last_input_channels == 4);
+        CHECK(gpu_eng.last_input_ptr == rgba_in.data());
+    }
+
+    // 3c. BicubicRows<float>::scale_rows_u16 must be bit-exact with scale_rows
+    //     followed by quantize_f32_to_u16 across strided RGBA output.
+    {
+        constexpr uint32_t kSrcW = 19;
+        constexpr uint32_t kSrcH = 13;
+        constexpr uint32_t kDstW = 76;
+        constexpr uint32_t kDstH = 52;
+        std::vector<float> src_alpha(static_cast<size_t>(kSrcW) * kSrcH);
+        for (uint32_t y = 0; y < kSrcH; ++y) {
+            for (uint32_t x = 0; x < kSrcW; ++x) {
+                // Sharp transitions (0.0 <-> 1.0) plus smooth gradient to exercise
+                // Catmull-Rom overshoot/undershoot clamping and 16-bit rounding.
+                const float v = ((x + y) % 5 == 0) ? 1.0f
+                              : ((x + y) % 7 == 0) ? 0.0f
+                                                   : static_cast<float>(y * kSrcW + x) /
+                                                         static_cast<float>(kSrcW * kSrcH - 1);
+                src_alpha[static_cast<size_t>(y) * kSrcW + x] = v;
+            }
+        }
+        upix::detail::BicubicRows<float> scaler(src_alpha.data(), kSrcW, kSrcH, kDstW, kDstH, 1u, 0u);
+        std::vector<float> dst_f32(static_cast<size_t>(kDstW) * kDstH * 4u, 0.25f);
+        std::vector<uint16_t> dst_u16(static_cast<size_t>(kDstW) * kDstH * 4u, 12345u);
+        scaler.scale_rows(dst_f32.data() + 3u, static_cast<size_t>(kDstW) * 4u, 4u, 0u, kDstH);
+        scaler.scale_rows_u16(dst_u16.data() + 3u, static_cast<size_t>(kDstW) * 4u, 4u, 0u, kDstH);
+        for (size_t i = 0; i < static_cast<size_t>(kDstW) * kDstH; ++i) {
+            CHECK(dst_u16[i * 4u + 0] == 12345u);
+            CHECK(dst_u16[i * 4u + 1] == 12345u);
+            CHECK(dst_u16[i * 4u + 2] == 12345u);
+            const float x = dst_f32[i * 4u + 3];
+            const float v = (x > 0.0f) ? (x < 1.0f ? x : 1.0f) : 0.0f;
+            const uint16_t expected = static_cast<uint16_t>(v * 65535.0f + 0.5f);
+            CHECK(dst_u16[i * 4u + 3] == expected);
+        }
     }
 
     // 4. emitted_to_caller_sink guard: if GPU fails with OOM after emitting the
