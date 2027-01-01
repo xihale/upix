@@ -293,6 +293,11 @@ void record_normalize_quantize_by_weight(ncnn::VkCompute& cmd, const ncnn::Pipel
     constants[1].i = channels;
     constants[2].i = effective_out_channels;
 
+    // RGB fast path (channels == 3, out_ch in {3, 4}) covers 1024 pixels per
+    // 256-thread workgroup -> dispatch (total_pixels + 3) / 4.
+    // RGBA fast path (channels == 4, out_ch == 4) covers 256 pixels per
+    // 256-thread workgroup -> dispatch total_pixels, which equals
+    // (total_pixels * effective_out_channels + 3) / 4.
     ncnn::VkMat dispatcher;
     dispatcher.w = (channels == 3 && (effective_out_channels == 3 || effective_out_channels == 4))
                        ? ((total_pixels + 3) / 4)
