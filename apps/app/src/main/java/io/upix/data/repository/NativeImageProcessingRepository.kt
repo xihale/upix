@@ -1115,7 +1115,7 @@ class NativeImageProcessingRepository internal constructor(
                 try {
                     FileOutputStream(tempFile).use { output ->
                         output.write(encodedBytes)
-                        output.fd.sync()
+                        output.flush()
                     }
 
                     moveTempFileAtomically(tempFile = tempFile, outputFile = file)

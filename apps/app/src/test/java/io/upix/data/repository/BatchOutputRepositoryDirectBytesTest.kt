@@ -10,8 +10,14 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileDescriptor
 import java.io.FileNotFoundException
+import java.io.FileOutputStream
+import java.io.OutputStream
+import java.io.SyncFailedException
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -219,6 +225,128 @@ class BatchOutputRepositoryDirectBytesTest {
         val res = repo.commitOutputBytes(outDir, input, ByteArray(0))
         assertTrue(res.isFailure)
         assertTrue(res.exceptionOrNull() is IllegalArgumentException)
+    }
+
+    @Test
+    @Config(sdk = [30])
+    fun commitOutputBytes_filesystemMediaStoreAndSaf_flushStreamsWithoutCallingFdSync() {
+        val app = RuntimeEnvironment.getApplication()
+        val payload = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x33, 0x44)
+
+        // Confirm that calling fd.sync() on TrackingNoSyncFileOutputStream throws SyncFailedException,
+        // so any accidental fd.sync() call in copyAndFlush will fail the commit.
+        val probeStream = TrackingNoSyncFileOutputStream(ByteArrayOutputStream(), AtomicInteger(0))
+        var syncFailed = false
+        try {
+            probeStream.fd.sync()
+        } catch (_: SyncFailedException) {
+            syncFailed = true
+        } finally {
+            probeStream.close()
+        }
+        assertTrue("Expected fd.sync() on TrackingNoSyncFileOutputStream to throw SyncFailedException", syncFailed)
+
+        // 1) Filesystem commit writes complete bytes and flushes stream without calling fd.sync()
+        val fsFlushCount = AtomicInteger(0)
+        val fsDir = tempFolder.newFolder("fs_flush_check")
+        val fsRepo = BatchOutputRepository(
+            context = app,
+            openFileOutputStream = { file ->
+                TrackingNoSyncFileOutputStream(FileOutputStream(file), fsFlushCount)
+            }
+        )
+        val fsOutDir = BatchOutputDirectory(
+            batchId = "batch_fs_flush",
+            displayPath = fsDir.absolutePath,
+            outputDirectoryUri = null,
+            internalDirectory = fsDir
+        )
+        val fsInput = ResolvedImageInput(uri = Uri.parse("file:///tmp/fs_flush.png"), displayName = "fs_flush.png")
+        val fsRes = fsRepo.commitOutputBytes(fsOutDir, fsInput, payload)
+        assertTrue("Filesystem commit should succeed without fd.sync(): ${fsRes.exceptionOrNull()}", fsRes.isSuccess)
+        assertEquals(1, fsFlushCount.get())
+        assertArrayEquals(payload, File(fsRes.getOrThrow()).readBytes())
+
+        // 2) MediaStore commit writes complete bytes, publishes IS_PENDING = 0, and flushes without calling fd.sync()
+        val msFlushCount = AtomicInteger(0)
+        val msProvider = FakeMediaStoreProvider(tempFolder.newFolder("ms_flush_backing"))
+        registerProvider(MediaStore.AUTHORITY, msProvider)
+        val msRepo = BatchOutputRepository(
+            context = app,
+            openContentOutputStream = { resolver, uri, mode ->
+                resolver.openOutputStream(uri, mode)?.let { delegate ->
+                    TrackingNoSyncFileOutputStream(delegate, msFlushCount)
+                }
+            }
+        )
+        val msOutDir = BatchOutputDirectory(
+            batchId = "batch_ms_flush",
+            displayPath = "Pictures/Upix/",
+            outputDirectoryUri = null,
+            internalDirectory = null,
+            mediaStoreRelativePath = "Pictures/Upix/"
+        )
+        val msInput = ResolvedImageInput(uri = Uri.parse("content://media/external/images/media/10"), displayName = "ms_flush.png")
+        val msRes = msRepo.commitOutputBytes(msOutDir, msInput, payload)
+        assertTrue("MediaStore commit should succeed without fd.sync(): ${msRes.exceptionOrNull()}", msRes.isSuccess)
+        val msUri = Uri.parse(msRes.getOrThrow())
+        val msRow = msProvider.rowFor(msUri)
+        assertEquals(0, msRow.isPending)
+        assertEquals(1, msFlushCount.get())
+        assertArrayEquals(payload, msRow.file.readBytes())
+
+        // 3) SAF commit writes complete bytes and flushes without calling fd.sync()
+        val safFlushCount = AtomicInteger(0)
+        val safAuthority = "io.upix.test.saf.flush"
+        val safProvider = FakeSafProvider(safAuthority, tempFolder.newFolder("saf_flush_backing"))
+        registerProvider(safAuthority, safProvider)
+        val safRepo = BatchOutputRepository(
+            context = app,
+            openContentOutputStream = { resolver, uri, mode ->
+                resolver.openOutputStream(uri, mode)?.let { delegate ->
+                    TrackingNoSyncFileOutputStream(delegate, safFlushCount)
+                }
+            }
+        )
+        val treeUri = DocumentsContract.buildTreeDocumentUri(safAuthority, "root")
+        val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, "root")
+        val safOutDir = BatchOutputDirectory(
+            batchId = "batch_saf_flush",
+            displayPath = parentDocUri.toString(),
+            outputDirectoryUri = parentDocUri.toString(),
+            internalDirectory = null
+        )
+        val safInput = ResolvedImageInput(uri = Uri.parse("content://src/saf_flush"), displayName = "saf_flush.jpg")
+        val safRes = safRepo.commitOutputBytes(safOutDir, safInput, payload)
+        assertTrue("SAF commit should succeed without fd.sync(): ${safRes.exceptionOrNull()}", safRes.isSuccess)
+        assertEquals(1, safFlushCount.get())
+        assertArrayEquals(payload, safProvider.bytesFor(Uri.parse(safRes.getOrThrow())))
+    }
+
+    private class TrackingNoSyncFileOutputStream(
+        private val delegate: OutputStream,
+        private val flushCount: AtomicInteger
+    ) : FileOutputStream(FileDescriptor()) {
+        override fun write(b: Int) {
+            delegate.write(b)
+        }
+
+        override fun write(b: ByteArray) {
+            delegate.write(b)
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            delegate.write(b, off, len)
+        }
+
+        override fun flush() {
+            flushCount.incrementAndGet()
+            delegate.flush()
+        }
+
+        override fun close() {
+            delegate.close()
+        }
     }
 
     private fun registerProvider(authority: String, provider: ContentProvider) {
