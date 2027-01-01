@@ -44,13 +44,13 @@ namespace upix {
 #if NCNN_VULKAN
 namespace detail {
 
-// Bands flushed per chunk: either a direct-staging VkMat (unified-memory GPUs)
-// or a host scratch Mat populated by record_u8_download (discrete GPUs) + where
-// the bytes land. Whole-frame tasks memcpy into their output buffer; streaming
-// tasks hand the finalized band to their row-band sink.
+// Bands flushed per chunk: a host-visible staging VkMat populated either
+// directly by the quantize shader (unified-memory GPUs) or via a device-to-
+// staging clone (discrete GPUs) + where the bytes land. Whole-frame tasks
+// memcpy into their output buffer; streaming tasks hand the finalized band to
+// their row-band sink.
 struct BandFlushCopy {
     ncnn::VkMat staging;
-    ncnn::Mat scratch;
     uint8_t* dst = nullptr;                    // whole-frame path
     const GPUTileTaskU8* sink_task = nullptr;  // streaming path
     int sink_row0 = 0;
@@ -66,20 +66,11 @@ struct PublishJob {
 
 static auto publish_band_copies(std::vector<BandFlushCopy>& copies) -> std::expected<void, EngineError> {
     for (auto& copy : copies) {
-        const uint8_t* src_bytes = nullptr;
-        const bool from_staging = !copy.staging.empty();
-        if (from_staging) {
-            if (copy.staging.data == nullptr || copy.staging.mapped_ptr() == nullptr) {
-                return std::unexpected(EngineError{kErrOutOfMemory, "out of GPU memory mapping u8 queue band staging"});
-            }
-            copy.staging.allocator->invalidate(copy.staging.data);
-            src_bytes = static_cast<const uint8_t*>(copy.staging.mapped_ptr());
-        } else {
-            if (copy.scratch.data == nullptr) {
-                return std::unexpected(EngineError{kErrOutOfMemory, "out of host memory for u8 download scratch"});
-            }
-            src_bytes = static_cast<const uint8_t*>(copy.scratch.data);
+        if (copy.staging.empty() || copy.staging.data == nullptr || copy.staging.mapped_ptr() == nullptr) {
+            return std::unexpected(EngineError{kErrOutOfMemory, "out of GPU memory mapping u8 queue band staging"});
         }
+        copy.staging.allocator->invalidate(copy.staging.data);
+        const auto* src_bytes = static_cast<const uint8_t*>(copy.staging.mapped_ptr());
         if (copy.dst != nullptr) {
             std::memcpy(copy.dst, src_bytes, copy.bytes);
         } else if (copy.sink_task != nullptr) {
@@ -93,10 +84,8 @@ static auto publish_band_copies(std::vector<BandFlushCopy>& copies) -> std::expe
                     "output sink failed (unknown exception)"});
             }
         }
-        if (from_staging) {
-            copy.staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
-            copy.staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
-        }
+        copy.staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
+        copy.staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
     }
     return {};
 }
@@ -690,11 +679,13 @@ auto NCNNEngineImpl::process_tiles_gpu_u8_queue(
                 const ncnn::VkMat download_src = (active_u8_words < static_cast<size_t>(state.band_u8_words))
                                                      ? detail::flat_1d_vkmat_prefix(slot.u8, active_u8_words)
                                                      : slot.u8;
-                ncnn::Mat band_scratch = detail::record_u8_download(cmd, download_src, dl_opt);
-                if (band_scratch.data == nullptr) {
-                    return std::unexpected(EngineError{kErrOutOfMemory, "out of host memory for u8 download scratch"});
+                auto staged = detail::record_u8_download_staging(
+                    cmd, download_src, dl_opt.staging_vkallocator, dl_opt, "u8 queue band output staging",
+                    "out of GPU memory mapping u8 queue band output staging");
+                if (!staged.has_value()) {
+                    return std::unexpected(staged.error());
                 }
-                copy.scratch = std::move(band_scratch);
+                copy.staging = std::move(staged.value());
             }
             if (state.task->row_band_sink) {
                 copy.sink_task = state.task;

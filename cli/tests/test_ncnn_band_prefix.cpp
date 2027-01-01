@@ -135,6 +135,44 @@ int run_clone_checks(ncnn::VulkanDevice* dev, ncnn::VkAllocator* blob,
                           static_cast<size_t>(kMaxElems) * sizeof(float)) == 0);
     }
 
+    // ── 2d. Discrete u8 staging clone: full-size + prefix view ──────────
+    {
+        ncnn::VkCompute cmd(dev);
+        auto staged = upix::detail::record_u8_download_staging(cmd, acc, staging, opt, "test full staging",
+                                                               "test full map failed");
+        CHECK(staged.has_value());
+        CHECK(cmd.submit_and_wait() == 0);
+        CHECK(staged->data != nullptr && staged->mapped_ptr() != nullptr);
+        CHECK(staged->allocator == staging);
+        staged->allocator->invalidate(staged->data);
+        CHECK(std::memcmp(staged->mapped_ptr(), known.data(), static_cast<size_t>(kMaxElems) * sizeof(float)) == 0);
+    }
+    {
+        ncnn::VkMat prefix = upix::detail::flat_1d_vkmat_prefix(acc, static_cast<size_t>(kBandElems));
+        ncnn::VkCompute cmd(dev);
+        auto staged = upix::detail::record_u8_download_staging(cmd, prefix, staging, opt, "test prefix staging",
+                                                               "test prefix map failed");
+        CHECK(staged.has_value());
+        CHECK(cmd.submit_and_wait() == 0);
+        CHECK(staged->data != nullptr && staged->mapped_ptr() != nullptr);
+        CHECK(staged->w == kBandElems);
+        CHECK(staged->allocator == staging);
+        staged->allocator->invalidate(staged->data);
+        CHECK(std::memcmp(staged->mapped_ptr(), known.data(), static_cast<size_t>(kBandElems) * sizeof(float)) == 0);
+    }
+    {
+        ncnn::VkCompute cmd(dev);
+        ncnn::VkMat empty_src;
+        auto null_alloc =
+            upix::detail::record_u8_download_staging(cmd, acc, nullptr, opt, "test null alloc", "test null map");
+        CHECK(!null_alloc.has_value());
+        CHECK(null_alloc.error().code == upix::kErrOutOfMemory);
+        auto empty_res =
+            upix::detail::record_u8_download_staging(cmd, empty_src, staging, opt, "test empty src", "test empty map");
+        CHECK(!empty_res.has_value());
+        CHECK(empty_res.error().code == upix::kErrOutOfMemory);
+    }
+
     std::println("test_ncnn_band_prefix: clone checks OK");
     return 0;
 }
