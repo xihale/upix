@@ -45,6 +45,7 @@ namespace detail {
 
 struct FloatBandFlushCopy {
     ncnn::VkMat staging;
+    ncnn::Mat scratch;
     float* dst = nullptr;
     const RowBandSinkF32* sink = nullptr;
     int sink_row0 = 0;
@@ -60,24 +61,36 @@ struct FloatPublishJob {
 
 static auto publish_float_band_copies(std::vector<FloatBandFlushCopy>& copies) -> std::expected<void, EngineError> {
     for (auto& copy : copies) {
-        if (copy.staging.data == nullptr || copy.staging.mapped_ptr() == nullptr) {
-            return std::unexpected(EngineError{kErrOutOfMemory, "out of GPU memory mapping float band staging"});
+        const float* src_floats = nullptr;
+        const bool from_staging = !copy.staging.empty();
+        if (from_staging) {
+            if (copy.staging.data == nullptr || copy.staging.mapped_ptr() == nullptr) {
+                return std::unexpected(EngineError{kErrOutOfMemory, "out of GPU memory mapping float band staging"});
+            }
+            copy.staging.allocator->invalidate(copy.staging.data);
+            src_floats = static_cast<const float*>(copy.staging.mapped_ptr());
+        } else {
+            if (copy.scratch.data == nullptr) {
+                return std::unexpected(
+                    EngineError{kErrOutOfMemory, "out of host memory for float band download scratch"});
+            }
+            src_floats = static_cast<const float*>(copy.scratch.data);
         }
-        copy.staging.allocator->invalidate(copy.staging.data);
         if (copy.dst != nullptr && copy.bytes > 0) {
-            std::memcpy(copy.dst, copy.staging.mapped_ptr(), copy.bytes);
+            std::memcpy(copy.dst, src_floats, copy.bytes);
         } else if (copy.sink != nullptr && *copy.sink && copy.sink_rows > 0) {
             try {
-                (*copy.sink)(copy.sink_row0, copy.sink_rows,
-                             static_cast<const float*>(copy.staging.mapped_ptr()));
+                (*copy.sink)(copy.sink_row0, copy.sink_rows, src_floats);
             } catch (const std::exception& e) {
                 return std::unexpected(EngineError{1, std::format("output sink failed: {}", e.what())});
             } catch (...) {
                 return std::unexpected(EngineError{1, "output sink failed (unknown exception)"});
             }
         }
-        copy.staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
-        copy.staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+        if (from_staging) {
+            copy.staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
+            copy.staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
+        }
     }
     return {};
 }
@@ -134,7 +147,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         return std::unexpected(EngineError{205, "Input image too large for Vulkan tile pipeline"});
     }
 
-    if (normalize_to_dst_output_pipeline_ == nullptr) {
+    if (normalize_output_pipeline_ == nullptr || normalize_to_dst_output_pipeline_ == nullptr) {
         return std::unexpected(EngineError{212, "Vulkan normalize pipeline not available"});
     }
 
@@ -432,6 +445,8 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         return {};
     };
 
+    const bool use_direct_staging = detail::should_use_direct_staging_shaders(vkdev_->info);
+
     auto flush_float_band = [&](ncnn::VkCompute& cmd, ncnn::Option& dl_opt, int b,
                                 std::vector<detail::FloatBandFlushCopy>& copies, int owner_chunk_slot,
                                 const char* mismatch_msg) -> std::expected<void, EngineError> {
@@ -445,41 +460,65 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         }
         const int row0 = b * band_rows;
         const int rows = std::min(band_rows, out_height - row0);
+        const int band_pixels = rows * out_width;
         const size_t band_elems =
             static_cast<size_t>(rows) * static_cast<size_t>(out_width) * static_cast<size_t>(channels);
 
-        // Reclaim any staging buffers already copied by PooledHostPublisher
-        // so VkStagingAllocator can reuse them on the producer thread.
-        runtime->host_publisher.reclaim_retired_staging();
-
-        // Allocate a direct-staging VkMat so kNormalizeByWeightToDstComp writes
-        // normalized float pixels directly to host-visible memory without
-        // blocking submit_and_wait() on cmd.record_clone.
-        ncnn::VkMat out_staging;
-        out_staging.create(static_cast<int>(band_elems), 4u, 1, dl_opt.staging_vkallocator);
-        if (auto oom = detail::check_vkmat_allocated(out_staging, "float tile band output staging")) {
-            return std::unexpected(*oom);
-        }
-        if (out_staging.mapped_ptr() == nullptr) {
-            return std::unexpected(
-                EngineError{kErrOutOfMemory, "out of GPU memory mapping float tile band output staging"});
-        }
-
-        std::vector<ncnn::VkMat> band_bindings(3);
-        band_bindings[0] = slot.acc;
-        band_bindings[1] = slot.weight;
-        band_bindings[2] = out_staging;
         std::vector<ncnn::vk_constant_type> band_constants(2);
-        band_constants[0].i = rows * out_width;
+        band_constants[0].i = band_pixels;
         band_constants[1].i = channels;
         ncnn::VkMat band_dispatcher;
-        band_dispatcher.w = rows * out_width;
+        band_dispatcher.w = band_pixels;
         band_dispatcher.h = 1;
         band_dispatcher.c = 1;
-        cmd.record_pipeline(normalize_to_dst_output_pipeline_.get(), band_bindings, band_constants, band_dispatcher);
 
         detail::FloatBandFlushCopy copy;
-        copy.staging = std::move(out_staging);
+        if (use_direct_staging) {
+            // Reclaim any staging buffers already copied by PooledHostPublisher
+            // so VkStagingAllocator can reuse them on the producer thread.
+            runtime->host_publisher.reclaim_retired_staging();
+
+            // Allocate a direct-staging VkMat so kNormalizeByWeightToDstComp writes
+            // normalized float pixels directly to host-visible memory without
+            // blocking submit_and_wait() on cmd.record_clone.
+            ncnn::VkMat out_staging;
+            out_staging.create(static_cast<int>(band_elems), 4u, 1, dl_opt.staging_vkallocator);
+            if (auto oom = detail::check_vkmat_allocated(out_staging, "float tile band output staging")) {
+                return std::unexpected(*oom);
+            }
+            if (out_staging.mapped_ptr() == nullptr) {
+                return std::unexpected(
+                    EngineError{kErrOutOfMemory, "out of GPU memory mapping float tile band output staging"});
+            }
+
+            std::vector<ncnn::VkMat> band_bindings(3);
+            band_bindings[0] = slot.acc;
+            band_bindings[1] = slot.weight;
+            band_bindings[2] = out_staging;
+            cmd.record_pipeline(normalize_to_dst_output_pipeline_.get(), band_bindings, band_constants,
+                                band_dispatcher);
+
+            copy.staging = std::move(out_staging);
+        } else {
+            // Normalize in-place in device-local VRAM and transfer only the
+            // active band prefix via bulk DMA into a host scratch Mat.
+            std::vector<ncnn::VkMat> band_bindings(2);
+            band_bindings[0] = slot.acc;
+            band_bindings[1] = slot.weight;
+            cmd.record_pipeline(normalize_output_pipeline_.get(), band_bindings, band_constants, band_dispatcher);
+
+            const ncnn::VkMat download_src = (band_elems < static_cast<size_t>(band_acc_elems))
+                                                 ? detail::flat_1d_vkmat_prefix(slot.acc, band_elems)
+                                                 : slot.acc;
+            ncnn::Mat band_scratch;
+            band_scratch.create(static_cast<int>(band_elems), 4u, 1, dl_opt.blob_allocator);
+            if (band_scratch.empty() || band_scratch.data == nullptr) {
+                return std::unexpected(
+                    EngineError{kErrOutOfMemory, "out of host memory for float band download scratch"});
+            }
+            cmd.record_clone(download_src, band_scratch, dl_opt);
+            copy.scratch = std::move(band_scratch);
+        }
         if (row_band_sink) {
             copy.dst = nullptr;
             copy.sink = &row_band_sink;
@@ -496,8 +535,6 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
         slot.needs_clear = true;
         return {};
     };
-
-    const bool use_direct_staging = detail::should_use_direct_staging_shaders(vkdev_->info);
 
     if (use_gpu_crop) {
         // Coalesce initial band-slot clears and whole-image float input upload

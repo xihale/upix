@@ -675,7 +675,8 @@ void test_blend_tile(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* blob, const n
 
 void test_normalize_and_quantize(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* blob, ncnn::VkAllocator* staging,
                                  const ncnn::Option& opt, const ncnn::Pipeline* norm_pipe,
-                                 const ncnn::Pipeline* norm_quant_pipe, int total_pixels, int ch) {
+                                 const ncnn::Pipeline* norm_to_dst_pipe, const ncnn::Pipeline* norm_quant_pipe,
+                                 int total_pixels, int ch) {
     const size_t total_floats = static_cast<size_t>(total_pixels) * static_cast<size_t>(ch);
     std::vector<float> src(total_floats);
     std::vector<float> weights(static_cast<size_t>(total_pixels));
@@ -720,6 +721,21 @@ void test_normalize_and_quantize(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* b
         cmd.record_pipeline(norm_pipe, bindings, constants, dispatcher);
     }
 
+    ncnn::VkMat out_to_dst_staging;
+    out_to_dst_staging.create(static_cast<int>(total_floats), 4u, 1, staging);
+    CHECK(!out_to_dst_staging.empty() && out_to_dst_staging.mapped_ptr() != nullptr);
+    {
+        std::vector<ncnn::VkMat> bindings = {src_quant_gpu, w_gpu, out_to_dst_staging};
+        std::vector<ncnn::vk_constant_type> constants(2);
+        constants[0].i = total_pixels;
+        constants[1].i = ch;
+        ncnn::VkMat dispatcher;
+        dispatcher.w = total_pixels;
+        dispatcher.h = 1;
+        dispatcher.c = 1;
+        cmd.record_pipeline(norm_to_dst_pipe, bindings, constants, dispatcher);
+    }
+
     ncnn::VkMat out_u8;
     out_u8.create(static_cast<int>((total_floats + 3u) / 4u), 4u, blob);
     CHECK(!out_u8.empty());
@@ -731,8 +747,10 @@ void test_normalize_and_quantize(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* b
     ncnn::Mat u8_dl = detail::record_u8_download(cmd, out_u8, local_opt);
     CHECK(cmd.submit_and_wait() == 0);
     CHECK(norm_dl.data != nullptr && u8_dl.data != nullptr);
+    out_to_dst_staging.allocator->invalidate(out_to_dst_staging.data);
 
     const auto* got_norm = static_cast<const float*>(norm_dl.data);
+    const auto* got_norm_to_dst = static_cast<const float*>(out_to_dst_staging.mapped_ptr());
     const auto* got_u8 = static_cast<const uint8_t*>(u8_dl.data);
     for (int px = 0; px < total_pixels; ++px) {
         const float w = weights[static_cast<size_t>(px)];
@@ -740,10 +758,12 @@ void test_normalize_and_quantize(ncnn::VulkanDevice* vkdev, ncnn::VkAllocator* b
             const size_t idx = static_cast<size_t>(px) * static_cast<size_t>(ch) + static_cast<size_t>(c);
             if (w <= 1e-6f) {
                 CHECK(got_norm[idx] == 0.0f);
+                CHECK(got_norm_to_dst[idx] == 0.0f);
                 CHECK(got_u8[idx] == 0u);
             } else {
                 const float want_f = src[idx] / w;
                 CHECK(std::fabs(got_norm[idx] - want_f) <= 1e-5f);
+                CHECK(std::fabs(got_norm_to_dst[idx] - want_f) <= 1e-5f);
                 const float scaled = std::clamp(src[idx] * (255.0f / w), 0.0f, 255.0f);
                 const uint8_t want_u8 =
                     static_cast<uint8_t>(std::clamp(static_cast<int>(std::floor(scaled + 0.5f)), 0, 255));
@@ -901,6 +921,8 @@ int main() {
         detail::acquire_custom_pipeline(vkdev, opt, detail::CustomShader::BlendTile, detail::kBlendTileComp, 32, 8, 1);
     auto norm_pipe = detail::acquire_custom_pipeline(vkdev, opt, detail::CustomShader::NormalizeByWeight,
                                                      detail::kNormalizeByWeightComp, 256, 1, 1);
+    auto norm_to_dst_pipe = detail::acquire_custom_pipeline(vkdev, opt, detail::CustomShader::NormalizeByWeightToDst,
+                                                            detail::kNormalizeByWeightToDstComp, 256, 1, 1);
     auto norm_quant_pipe = detail::acquire_custom_pipeline(vkdev, opt, detail::CustomShader::NormalizeQuantizeByWeight,
                                                            detail::kNormalizeQuantizeByWeightComp, 256, 1, 1);
     CHECK(hwc_to_chw != nullptr);
@@ -912,6 +934,7 @@ int main() {
     CHECK(clear_pipe != nullptr);
     CHECK(blend_pipe != nullptr);
     CHECK(norm_pipe != nullptr);
+    CHECK(norm_to_dst_pipe != nullptr);
     CHECK(norm_quant_pipe != nullptr);
 
     test_stage_input_for_device(vkdev, blob, staging, opt, hwc_to_chw.get(), hwc_u8_to_chw.get());
@@ -955,8 +978,8 @@ int main() {
         }
 
         for (int total_pixels : {1, 2, 3, 4, 5, 17, 255, 256, 257, 1023, 1024, 1025, 1300}) {
-            test_normalize_and_quantize(vkdev, blob, staging, opt, norm_pipe.get(), norm_quant_pipe.get(), total_pixels,
-                                        ch);
+            test_normalize_and_quantize(vkdev, blob, staging, opt, norm_pipe.get(), norm_to_dst_pipe.get(),
+                                        norm_quant_pipe.get(), total_pixels, ch);
         }
     }
 
@@ -976,6 +999,7 @@ int main() {
     clear_pipe.reset();
     blend_pipe.reset();
     norm_pipe.reset();
+    norm_to_dst_pipe.reset();
     norm_quant_pipe.reset();
     vkdev->reclaim_blob_allocator(blob);
     vkdev->reclaim_staging_allocator(staging);

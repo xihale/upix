@@ -396,6 +396,98 @@ void test_vulkan_float_tile_band_ring(const char* self_exe) {
         std::println("3b. RowBandSinkF32 band ordering and buffered parity: OK");
     }
 
+    // 4c. UPIX_GPU_DIRECT_STAGING=0 (in-place normalize + record_clone) vs
+    //     UPIX_GPU_DIRECT_STAGING=1 (direct staging via kNormalizeByWeightToDstComp)
+    //     parity for RGB and RGBA inputs, including partial trailing bands
+    //     where band_elems < band_acc_elems and RowBandSinkF32 streaming.
+    {
+        ScopedEnv save_direct_staging("UPIX_GPU_DIRECT_STAGING");
+        constexpr int kW = 57;
+        constexpr int kH = 70; // 140 output rows; with tile=32, overlap=4, band_rows=56 -> partial final band (28 rows)
+        TileConfig cfg{32, 4, 1};
+        const auto regions = TileProcessor{}.compute_tile_layout(kW, kH, cfg);
+        const int out_w = kW * kScale;
+        const int out_h = kH * kScale;
+
+        for (int ch : {3, 4}) {
+            const auto in = make_float_image(kW, kH, ch, 31 + ch);
+            const size_t out_elems = static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * static_cast<size_t>(ch);
+
+            std::vector<float> cpu_ref(out_elems, 0.0f);
+            CHECK(TileProcessor{}
+                      .process_image(in.data(), cpu_ref.data(), kW, kH, ch, *cpu_engine, cfg, {}, no_cancel)
+                      .has_value());
+
+            set_env_var("UPIX_GPU_DIRECT_STAGING", "0");
+            std::vector<float> discrete_buf(out_elems, -1.0f);
+            CHECK(gpu_engine->process_tiles_gpu(in.data(), discrete_buf.data(), kW, kH, ch, regions, cfg, {}, no_cancel)
+                      .has_value());
+
+            std::vector<float> discrete_stream(out_elems, -2.0f);
+            int discrete_y = 0;
+            RowBandSinkF32 discrete_sink = [&](int y0, int rows, const float* data) {
+                CHECK(y0 == discrete_y);
+                CHECK(rows > 0 && y0 + rows <= out_h);
+                CHECK(data != nullptr);
+                const size_t row_elems = static_cast<size_t>(out_w) * static_cast<size_t>(ch);
+                std::copy_n(data, static_cast<size_t>(rows) * row_elems,
+                            discrete_stream.data() + static_cast<size_t>(y0) * row_elems);
+                discrete_y += rows;
+            };
+            CHECK(gpu_engine
+                      ->process_tiles_gpu(in.data(), nullptr, kW, kH, ch, regions, cfg, {}, no_cancel,
+                                          std::move(discrete_sink))
+                      .has_value());
+            CHECK(discrete_y == out_h);
+            CHECK(discrete_stream == discrete_buf);
+
+            set_env_var("UPIX_GPU_DIRECT_STAGING", "1");
+            std::vector<float> direct_buf(out_elems, -1.0f);
+            CHECK(gpu_engine->process_tiles_gpu(in.data(), direct_buf.data(), kW, kH, ch, regions, cfg, {}, no_cancel)
+                      .has_value());
+
+            std::vector<float> direct_stream(out_elems, -2.0f);
+            int direct_y = 0;
+            RowBandSinkF32 direct_sink = [&](int y0, int rows, const float* data) {
+                CHECK(y0 == direct_y);
+                CHECK(rows > 0 && y0 + rows <= out_h);
+                CHECK(data != nullptr);
+                const size_t row_elems = static_cast<size_t>(out_w) * static_cast<size_t>(ch);
+                std::copy_n(data, static_cast<size_t>(rows) * row_elems,
+                            direct_stream.data() + static_cast<size_t>(y0) * row_elems);
+                direct_y += rows;
+            };
+            CHECK(gpu_engine
+                      ->process_tiles_gpu(in.data(), nullptr, kW, kH, ch, regions, cfg, {}, no_cancel,
+                                          std::move(direct_sink))
+                      .has_value());
+            CHECK(direct_y == out_h);
+            CHECK(direct_stream == direct_buf);
+
+            CHECK(max_abs_diff_f32(discrete_buf, direct_buf) <= 1e-6f);
+            if (ch == 3) {
+                CHECK(max_abs_diff_f32_interior(discrete_buf, cpu_ref, out_w, out_h, ch, 4) < 0.01f);
+                CHECK(max_abs_diff_f32_interior(direct_buf, cpu_ref, out_w, out_h, ch, 4) < 0.01f);
+            } else {
+                // TileProcessor::process_image bypasses the neural net for alpha (ch == 4),
+                // so verify RGB channels against cpu_ref and exact discrete==direct parity across all 4 channels.
+                float worst_rgb = 0.0f;
+                for (int y = 4; y < out_h - 4; ++y) {
+                    for (int x = 4; x < out_w - 4; ++x) {
+                        const size_t base =
+                            (static_cast<size_t>(y) * static_cast<size_t>(out_w) + static_cast<size_t>(x)) * 4u;
+                        for (int c = 0; c < 3; ++c) {
+                            worst_rgb = std::max(worst_rgb, std::fabs(discrete_buf[base + static_cast<size_t>(c)] -
+                                                                      cpu_ref[base + static_cast<size_t>(c)]));
+                        }
+                    }
+                }
+                CHECK(worst_rgb < 0.01f);
+            }
+        }
+        std::println("3c. UPIX_GPU_DIRECT_STAGING=0 vs 1 RGB/RGBA partial-band parity: OK");
+    }
+
     gpu_engine->unload_model();
 
 #if !defined(_WIN32)

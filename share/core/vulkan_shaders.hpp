@@ -1819,8 +1819,11 @@ inline constexpr const char* kNormalizeByWeightToDstComp = R"(
 
 // Per-pixel weight normalization over HWC fp32 writing directly into a
 // separate output buffer (e.g. host-visible staging VkMat). Dispatch: 1D over
-// (total_pixels, 1, 1); loads weight_data[gx] and computes 1.0 / w once per
-// pixel across all channels.
+// (total_pixels, 1, 1), local_size = (256, 1, 1); for RGB (channels == 3),
+// stages 256 inverse weights in shared memory and executes three coalesced
+// 256-float passes from src_data into dst_data.
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
 layout (binding = 0) readonly buffer src_blob { float src_data[]; };
 layout (binding = 1) readonly buffer weight_blob { float weight_data[]; };
 layout (binding = 2) writeonly buffer dst_blob { float dst_data[]; };
@@ -1831,8 +1834,38 @@ layout (push_constant) uniform parameter
     int channels;
 } p;
 
+shared float s_inv_w[256];
+
 void main()
 {
+    if (p.channels == 3) {
+        const int lid = int(gl_LocalInvocationID.x);
+        const int wg_px_base = int(gl_WorkGroupID.x) * 256;
+        const int px = wg_px_base + lid;
+        float inv_w = 0.0;
+        if (px < p.total_pixels) {
+            const float w = weight_data[px];
+            if (w > 1e-6) {
+                inv_w = 1.0 / w;
+            }
+        }
+        s_inv_w[lid] = inv_w;
+
+        barrier();
+
+        const int total_floats = p.total_pixels * 3;
+        const int wg_float_base = wg_px_base * 3;
+        for (int i = 0; i < 3; ++i) {
+            const int f_local = i * 256 + lid;
+            const int g_idx = wg_float_base + f_local;
+            if (g_idx < total_floats) {
+                const float scale = s_inv_w[int(uint(f_local) / 3u)];
+                dst_data[g_idx] = (scale > 0.0) ? (src_data[g_idx] * scale) : 0.0;
+            }
+        }
+        return;
+    }
+
     const int gx = int(gl_GlobalInvocationID.x);
     if (gx >= p.total_pixels)
         return;
