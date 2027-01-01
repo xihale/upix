@@ -705,7 +705,7 @@ auto NCNNEngineImpl::process_tiles_gpu(const float* input_data, float* output_da
                                                    t);
                         auto extracted = detail::extract_tile_for_blend(
                             *net_, vkdev_, cmd, slot_ctx, net_io, in_chw, region, pad_info, channels, out_width,
-                            out_height, config.overlap, scale_factor_, t, kTtaWeightScale);
+                            out_height, config.overlap, scale_factor_, t, kTtaWeightScale, &cs.keepalive);
                         if (!extracted.has_value()) {
                             return fail_with_drain(extracted.error());
                         }
