@@ -2370,7 +2370,7 @@ auto save_webp_to_memory(const Image& image, int quality, const std::string& xmp
     return encoded;
 }
 
-auto load_webp(std::span<const uint8_t> buffer) -> std::expected<Image, ImageError> {
+auto load_webp(std::span<const uint8_t> buffer, int max_dim) -> std::expected<Image, ImageError> {
     WebPBitstreamFeatures features{};
     if (WebPGetFeatures(buffer.data(), buffer.size(), &features) != VP8_STATUS_OK ||
         features.width <= 0 || features.height <= 0) {
@@ -2458,13 +2458,26 @@ auto load_webp(std::span<const uint8_t> buffer) -> std::expected<Image, ImageErr
     }
     cfg.options.use_threads = webp_decode_use_threads();
 
-    Image img(width, height, channels);
+    int out_width = width;
+    int out_height = height;
+    if (max_dim > 0 && (width > max_dim || height > max_dim)) {
+        const auto [sw, sh] = fit_within(width, height, max_dim);
+        if (sw > 0 && sh > 0 && (sw != width || sh != height)) {
+            cfg.options.use_scaling = 1;
+            cfg.options.scaled_width = sw;
+            cfg.options.scaled_height = sh;
+            out_width = sw;
+            out_height = sh;
+        }
+    }
+
+    Image img(out_width, out_height, channels);
     cfg.output.colorspace = channels == 4 ? MODE_RGBA : MODE_RGB;
     cfg.output.is_external_memory = 1;
     cfg.output.u.RGBA.rgba = img.data();
-    cfg.output.u.RGBA.stride = width * channels;
+    cfg.output.u.RGBA.stride = out_width * channels;
     cfg.output.u.RGBA.size =
-        static_cast<size_t>(width) * static_cast<size_t>(height) * static_cast<size_t>(channels);
+        static_cast<size_t>(out_width) * static_cast<size_t>(out_height) * static_cast<size_t>(channels);
 
     if (WebPDecode(buffer.data(), buffer.size(), &cfg) != VP8_STATUS_OK) {
         return std::unexpected(ImageError{7, "WebP decode failed"});

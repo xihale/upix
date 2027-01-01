@@ -20,9 +20,10 @@ namespace {
 using upix::views::UiViewState;
 using upix::views::VulkanTexture;
 using tex_detail::DecodedAnimPreview;
+using tex_detail::DecodedStageImage;
 using tex_detail::DecodeRequest;
 using tex_detail::DecodeResult;
-using tex_detail::decodeAnimatedPreview;
+using tex_detail::decodeStageImage;
 using tex_detail::decodeManager;
 
 struct PendingTexDestroy {
@@ -435,16 +436,18 @@ void syncStageSlot(UiViewState& ui, StageSlot& slot, const std::string& targetPa
         slot.texPath = targetPath;
         slot.pendingPath.clear();
     } else if (syncUpload) {
-        DecodedAnimPreview anim = decodeAnimatedPreview(targetPath, kStageTextureMaxDim);
-        if (anim.valid()) {
+        DecodedStageImage stage = decodeStageImage(targetPath, kStageTextureMaxDim);
+        if (stage.anim.valid()) {
             if (slot.tex.valid()) queueDestroyVulkanTexture(slot.tex);
-            if (uploadAnimatedFrames(anim, slot.animFrames, slot.animDelaysMs, true)) {
+            if (uploadAnimatedFrames(stage.anim, slot.animFrames, slot.animDelaysMs, true)) {
                 slot.texPath = targetPath;
             } else {
                 slot.texPath.clear();
                 noteTextureFailure(ui.failedTexPaths, targetPath);
             }
-        } else if (LoadVulkanTextureFromFile(targetPath, slot.tex, kStageTextureMaxDim, true)) {
+        } else if (stage.rgba.valid() &&
+                   UploadVulkanTextureFromRgba(std::move(stage.rgba.pixels), stage.rgba.width, stage.rgba.height,
+                                               slot.tex, true)) {
             clearSlotAnimFrames(slot.animFrames, slot.animDelaysMs);
             slot.texPath = targetPath;
         } else {
