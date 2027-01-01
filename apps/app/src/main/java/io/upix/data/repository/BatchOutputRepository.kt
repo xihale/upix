@@ -50,6 +50,11 @@ class BatchOutputRepository internal constructor(
         maxCachedDirectories = maxCachedDirectories.coerceAtLeast(1),
         cacheIdleTtlMs = cacheIdleTtlMs
     )
+    private val mediaStoreDirectoryIndex = MediaStoreDirectoryIndex(
+        clockMs = clockMs,
+        maxCachedDirectories = maxCachedDirectories.coerceAtLeast(1),
+        cacheIdleTtlMs = cacheIdleTtlMs
+    )
     private val fallbackRootOutputDir by lazy {
         appContext.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
             ?.let { directory -> File(directory, OUTPUT_ROOT_DIR) }
@@ -84,11 +89,23 @@ class BatchOutputRepository internal constructor(
     }
 
     override fun beginDirectoryIndexScope(): AutoCloseable {
-        return safDirectoryIndex.beginScope()
+        val safScope = safDirectoryIndex.beginScope()
+        val mediaStoreScope = mediaStoreDirectoryIndex.beginScope()
+        val closed = AtomicBoolean(false)
+        return AutoCloseable {
+            if (closed.compareAndSet(false, true)) {
+                try {
+                    safScope.close()
+                } finally {
+                    mediaStoreScope.close()
+                }
+            }
+        }
     }
 
     override fun invalidateDirectoryIndex() {
         safDirectoryIndex.invalidateAll()
+        mediaStoreDirectoryIndex.invalidateAll()
     }
 
     override fun prepareOutputDirectory(
@@ -759,6 +776,11 @@ class BatchOutputRepository internal constructor(
                     put(MediaStore.Images.Media.IS_PENDING, 0)
                 }
                 contentResolver.update(insertedUri, publishValues, null, null)
+                mediaStoreDirectoryIndex.recordPublished(
+                    normalizedRelativePath = normalizeMediaStoreRelativePath(relativePath),
+                    displayName = candidateName,
+                    uri = insertedUri
+                )
                 return insertedUri
             } catch (throwable: Throwable) {
                 lastError = throwable
@@ -1659,6 +1681,155 @@ class BatchOutputRepository internal constructor(
         }
     }
 
+    /**
+     * Thread-safe, bounded LRU + idle-TTL in-memory index of MediaStore directory outputs,
+     * keyed by normalized [MediaStore.Images.Media.RELATIVE_PATH].
+     *
+     * Lock hierarchy (strictly ordered to prevent deadlocks):
+     *   per-path lock (pathLocks) -> cacheLock -> MediaStoreDirectoryEntry monitor
+     */
+    private class MediaStoreDirectoryIndex(
+        private val clockMs: () -> Long,
+        private val maxCachedDirectories: Int,
+        private val cacheIdleTtlMs: Long
+    ) {
+        private val cacheLock = Any()
+        private val pathLocks = ConcurrentHashMap<String, Any>()
+        private val entries = object : LinkedHashMap<String, MediaStoreDirectoryEntry>(16, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, MediaStoreDirectoryEntry>
+            ): Boolean = size > maxCachedDirectories
+        }
+        private var activeScopeCount = 0
+        private var clearGeneration = 0L
+
+        fun beginScope(): AutoCloseable {
+            synchronized(cacheLock) {
+                if (activeScopeCount == 0) {
+                    entries.clear()
+                    clearGeneration++
+                }
+                activeScopeCount++
+            }
+            val closed = AtomicBoolean(false)
+            return AutoCloseable {
+                if (closed.compareAndSet(false, true)) {
+                    synchronized(cacheLock) {
+                        if (activeScopeCount > 0) {
+                            activeScopeCount--
+                        }
+                        if (activeScopeCount == 0) {
+                            entries.clear()
+                            clearGeneration++
+                        }
+                    }
+                }
+            }
+        }
+
+        fun invalidateAll() {
+            synchronized(cacheLock) {
+                entries.clear()
+                clearGeneration++
+            }
+        }
+
+        fun getOrLoad(
+            normalizedRelativePath: String,
+            loader: (String) -> Map<String, Uri>?
+        ): MediaStoreDirectoryEntry? {
+            if (normalizedRelativePath.isBlank()) {
+                return null
+            }
+            val now = clockMs()
+            synchronized(cacheLock) {
+                getOrEvictLocked(normalizedRelativePath, now)?.let { return it }
+            }
+
+            val pathLock = pathLocks.computeIfAbsent(normalizedRelativePath) { Any() }
+            synchronized(pathLock) {
+                val nowAfterLock = clockMs()
+                val genBeforeLoad: Long
+                synchronized(cacheLock) {
+                    getOrEvictLocked(normalizedRelativePath, nowAfterLock)?.let { return it }
+                    genBeforeLoad = clearGeneration
+                }
+                val loaded = loader(normalizedRelativePath) ?: return null
+                val loadedAt = clockMs()
+                val newEntry = MediaStoreDirectoryEntry.from(loaded, loadedAt)
+                synchronized(cacheLock) {
+                    if (clearGeneration == genBeforeLoad) {
+                        entries[normalizedRelativePath] = newEntry
+                    }
+                }
+                return newEntry
+            }
+        }
+
+        fun recordPublished(
+            normalizedRelativePath: String,
+            displayName: String,
+            uri: Uri
+        ) {
+            if (normalizedRelativePath.isBlank() || displayName.isBlank()) {
+                return
+            }
+            findActiveEntry(normalizedRelativePath)?.putFile(displayName, uri)
+        }
+
+        private fun getOrEvictLocked(
+            normalizedRelativePath: String,
+            nowMs: Long
+        ): MediaStoreDirectoryEntry? {
+            val existing = entries[normalizedRelativePath] ?: return null
+            if (!isExpired(existing, nowMs)) {
+                existing.lastAccessedMs = nowMs
+                return existing
+            }
+            entries.remove(normalizedRelativePath)
+            return null
+        }
+
+        private fun findActiveEntry(normalizedRelativePath: String): MediaStoreDirectoryEntry? {
+            val now = clockMs()
+            return synchronized(cacheLock) {
+                val existing = entries[normalizedRelativePath]
+                if (existing != null && !isExpired(existing, now)) {
+                    existing.lastAccessedMs = now
+                    existing
+                } else {
+                    null
+                }
+            }
+        }
+
+        private fun isExpired(entry: MediaStoreDirectoryEntry, nowMs: Long): Boolean {
+            return cacheIdleTtlMs > 0L && (nowMs - entry.lastAccessedMs) > cacheIdleTtlMs
+        }
+    }
+
+    private class MediaStoreDirectoryEntry(
+        var lastAccessedMs: Long
+    ) {
+        private val filesByName = HashMap<String, Uri>()
+
+        @Synchronized
+        fun findUri(displayName: String): Uri? = filesByName[displayName]
+
+        @Synchronized
+        fun putFile(displayName: String, uri: Uri) {
+            filesByName[displayName] = uri
+        }
+
+        companion object {
+            fun from(files: Map<String, Uri>, loadedAtMs: Long): MediaStoreDirectoryEntry {
+                val entry = MediaStoreDirectoryEntry(lastAccessedMs = loadedAtMs)
+                entry.filesByName.putAll(files)
+                return entry
+            }
+        }
+    }
+
     private fun parseUri(rawValue: String): Uri? {
         if (rawValue.isBlank()) {
             return null
@@ -1675,16 +1846,28 @@ class BatchOutputRepository internal constructor(
         if (normalizedRelativePath.isBlank()) {
             return null
         }
+        val entry = mediaStoreDirectoryIndex.getOrLoad(
+            normalizedRelativePath = normalizedRelativePath,
+            loader = ::listMediaStoreDirectoryOutputs
+        ) ?: return null
+        return entry.findUri(displayName)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun listMediaStoreDirectoryOutputs(normalizedRelativePath: String): Map<String, Uri>? {
+        if (normalizedRelativePath.isBlank()) {
+            return null
+        }
         val trimmedRelativePath = normalizedRelativePath.trimEnd('/')
         return runCatching {
             val projection = arrayOf(
                 MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
                 MediaStore.Images.Media.IS_PENDING
             )
             val selection =
-                "(${MediaStore.Images.Media.RELATIVE_PATH} = ? OR ${MediaStore.Images.Media.RELATIVE_PATH} = ?) " +
-                    "AND ${MediaStore.Images.Media.DISPLAY_NAME} = ?"
-            val selectionArgs = arrayOf(normalizedRelativePath, trimmedRelativePath, displayName)
+                "${MediaStore.Images.Media.RELATIVE_PATH} = ? OR ${MediaStore.Images.Media.RELATIVE_PATH} = ?"
+            val selectionArgs = arrayOf(normalizedRelativePath, trimmedRelativePath)
             contentResolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 projection,
@@ -1693,20 +1876,27 @@ class BatchOutputRepository internal constructor(
                 null
             )?.use { cursor ->
                 val idColumn = cursor.getColumnIndex(MediaStore.Images.Media._ID)
-                if (idColumn == -1) {
+                val nameColumn = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+                if (idColumn == -1 || nameColumn == -1) {
                     return@use null
                 }
                 val pendingColumn = cursor.getColumnIndex(MediaStore.Images.Media.IS_PENDING)
+                val outputs = HashMap<String, Uri>()
                 while (cursor.moveToNext()) {
                     if (pendingColumn != -1 && !cursor.isNull(pendingColumn) && cursor.getInt(pendingColumn) != 0) {
                         continue
                     }
-                    return@use ContentUris.withAppendedId(
+                    val displayName = cursor.getString(nameColumn)
+                    if (displayName.isNullOrBlank()) {
+                        continue
+                    }
+                    val uri = ContentUris.withAppendedId(
                         MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                         cursor.getLong(idColumn)
                     )
+                    outputs.putIfAbsent(displayName, uri)
                 }
-                null
+                outputs
             }
         }.getOrNull()
     }
