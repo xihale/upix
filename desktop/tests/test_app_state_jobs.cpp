@@ -2646,6 +2646,419 @@ int main() {
         }
     }
 
+    // 23. Deferred startup probes, local-only model mutation refreshes, in-memory
+    //     remote catalog cache reuse/invalidation, and lazy load idempotency.
+    {
+        auto waitUntil = [](upix::gui::AppState& app, auto&& pred, int timeoutMs = 5000) {
+            const auto start = std::chrono::steady_clock::now();
+            while (true) {
+                app.pollEvents();
+                if (pred()) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                const auto elapsed =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+                        .count();
+                CHECK(elapsed < timeoutMs);
+            }
+        };
+
+        auto writeStubModelPair = [](const fs::path& dir, const std::string& name) {
+            writeDummyFile(dir / (name + ".param"), "7767517\n0 0\n");
+            writeDummyFile(dir / (name + ".bin"), "bin-data");
+        };
+
+        const char* prevModelsDirEnv = std::getenv("UPIX_MODELS_DIR");
+        const std::optional<std::string> savedModelsDirEnv =
+            prevModelsDirEnv ? std::optional<std::string>(prevModelsDirEnv) : std::nullopt;
+        auto restoreModelsDirEnv = [&]() {
+            if (savedModelsDirEnv) {
+                setEnvVar("UPIX_MODELS_DIR", savedModelsDirEnv->c_str());
+            } else {
+                unsetEnvVar("UPIX_MODELS_DIR");
+            }
+        };
+
+        // 23a. Startup isolation: installed default model triggers zero remote fetches,
+        //      zero daemon probes, and zero host info loads.
+        {
+            const fs::path caseModelsDir = tmpRoot / "startup_isolated_models";
+            fs::create_directories(caseModelsDir, ec);
+            writeStubModelPair(caseModelsDir, upix::gui::Snapshot::kDefaultModel);
+            setEnvVar("UPIX_MODELS_DIR", caseModelsDir.string().c_str());
+
+            std::atomic<int> catalogCalls{0};
+            std::atomic<int> remoteModelsCalls{0};
+            std::atomic<int> daemonCalls{0};
+            std::atomic<int> hostInfoCalls{0};
+
+            upix::gui::AppState::TestHooks hooks;
+            hooks.fetch_remote_catalog = [&](upix::ModelSource) {
+                catalogCalls.fetch_add(1, std::memory_order_acq_rel);
+                return upix::RemoteCatalogResult{};
+            };
+            hooks.fetch_remote_models = [&](upix::ModelSource, std::string&) {
+                remoteModelsCalls.fetch_add(1, std::memory_order_acq_rel);
+                return std::optional<std::vector<upix::RemoteModel>>{};
+            };
+            hooks.probe_daemon = [&](const std::string&) {
+                daemonCalls.fetch_add(1, std::memory_order_acq_rel);
+                return upix::ServeDaemonStatus{};
+            };
+            hooks.load_host_info = [&](int) {
+                hostInfoCalls.fetch_add(1, std::memory_order_acq_rel);
+                return upix::gui::AppState::HostInfoResult{};
+            };
+
+            const fs::path prefs = tmpRoot / "startup_isolated_prefs.json";
+            upix::gui::AppState app(prefs.string(), hooks);
+
+            waitUntil(app, [&]() { return app.snapshot().installed.size() == 1; });
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            app.pollEvents();
+
+            CHECK(app.snapshot().installed[0].name == upix::gui::Snapshot::kDefaultModel);
+            CHECK(catalogCalls.load(std::memory_order_acquire) == 0);
+            CHECK(remoteModelsCalls.load(std::memory_order_acquire) == 0);
+            CHECK(daemonCalls.load(std::memory_order_acquire) == 0);
+            CHECK(hostInfoCalls.load(std::memory_order_acquire) == 0);
+        }
+
+        // 23b. First-run startup with no installed models fetches remote catalog once
+        //      and auto-downloads Snapshot::kDefaultModel reusing the fetched metadata.
+        {
+            const fs::path caseModelsDir = tmpRoot / "first_run_models";
+            fs::create_directories(caseModelsDir, ec);
+            setEnvVar("UPIX_MODELS_DIR", caseModelsDir.string().c_str());
+
+            std::atomic<int> catalogCalls{0};
+            std::atomic<int> remoteModelsCalls{0};
+            std::atomic<int> downloadCalls{0};
+            std::atomic<int> daemonCalls{0};
+            std::atomic<int> hostInfoCalls{0};
+
+            upix::gui::AppState::TestHooks hooks;
+            hooks.fetch_remote_catalog = [&](upix::ModelSource) {
+                catalogCalls.fetch_add(1, std::memory_order_acq_rel);
+                upix::RemoteCatalogResult res;
+                res.models.push_back(upix::RemoteModel{
+                    upix::gui::Snapshot::kDefaultModel, 2, 1024, "abc123sha", "https://example.invalid/default.zip"});
+                return res;
+            };
+            hooks.fetch_remote_models = [&](upix::ModelSource, std::string&) {
+                remoteModelsCalls.fetch_add(1, std::memory_order_acq_rel);
+                return std::optional<std::vector<upix::RemoteModel>>{};
+            };
+            hooks.download_model = [&](const upix::RemoteModel& m, const std::string& dir,
+                                       const std::function<void(const upix::DownloadProgress&)>&,
+                                       upix::ModelSource, const std::function<bool()>&) {
+                downloadCalls.fetch_add(1, std::memory_order_acq_rel);
+                CHECK(m.name == upix::gui::Snapshot::kDefaultModel);
+                CHECK(m.sha256 == "abc123sha");
+                writeStubModelPair(dir, m.name);
+                return upix::ModelDownloadResult{true, false, "", "", ""};
+            };
+            hooks.probe_daemon = [&](const std::string&) {
+                daemonCalls.fetch_add(1, std::memory_order_acq_rel);
+                return upix::ServeDaemonStatus{};
+            };
+            hooks.load_host_info = [&](int) {
+                hostInfoCalls.fetch_add(1, std::memory_order_acq_rel);
+                return upix::gui::AppState::HostInfoResult{};
+            };
+
+            const fs::path prefs = tmpRoot / "first_run_prefs.json";
+            upix::gui::AppState app(prefs.string(), hooks);
+
+            waitUntil(app, [&]() {
+                const auto s = app.snapshot();
+                return s.downloading.empty() && s.installed.size() == 1;
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            app.pollEvents();
+
+            CHECK(app.snapshot().installed[0].name == upix::gui::Snapshot::kDefaultModel);
+            CHECK(catalogCalls.load(std::memory_order_acquire) == 1);
+            CHECK(remoteModelsCalls.load(std::memory_order_acquire) == 0);
+            CHECK(downloadCalls.load(std::memory_order_acquire) == 1);
+            CHECK(daemonCalls.load(std::memory_order_acquire) == 0);
+            CHECK(hostInfoCalls.load(std::memory_order_acquire) == 0);
+        }
+
+        // 23c. Local model mutations (importModels, removeModel) refresh only local models
+        //      with zero HTTPS requests.
+        {
+            const fs::path caseModelsDir = tmpRoot / "local_mutations_models";
+            const fs::path importSrcDir = tmpRoot / "import_src";
+            fs::create_directories(caseModelsDir, ec);
+            fs::create_directories(importSrcDir, ec);
+            writeStubModelPair(caseModelsDir, upix::gui::Snapshot::kDefaultModel);
+            writeStubModelPair(importSrcDir, "AnimeSharp-x4");
+            setEnvVar("UPIX_MODELS_DIR", caseModelsDir.string().c_str());
+
+            std::atomic<int> catalogCalls{0};
+            std::atomic<int> remoteModelsCalls{0};
+
+            upix::gui::AppState::TestHooks hooks;
+            hooks.fetch_remote_catalog = [&](upix::ModelSource) {
+                catalogCalls.fetch_add(1, std::memory_order_acq_rel);
+                return upix::RemoteCatalogResult{};
+            };
+            hooks.fetch_remote_models = [&](upix::ModelSource, std::string&) {
+                remoteModelsCalls.fetch_add(1, std::memory_order_acq_rel);
+                return std::optional<std::vector<upix::RemoteModel>>{};
+            };
+
+            const fs::path prefs = tmpRoot / "local_mutations_prefs.json";
+            upix::gui::AppState app(prefs.string(), hooks);
+
+            waitUntil(app, [&]() { return app.snapshot().installed.size() == 1; });
+
+            app.importModels({(importSrcDir / "AnimeSharp-x4.param").string(),
+                              (importSrcDir / "AnimeSharp-x4.bin").string()});
+            waitUntil(app, [&]() { return app.snapshot().installed.size() == 2; });
+            CHECK(catalogCalls.load(std::memory_order_acquire) == 0);
+            CHECK(remoteModelsCalls.load(std::memory_order_acquire) == 0);
+
+            app.removeModel("AnimeSharp-x4");
+            waitUntil(app, [&]() { return app.snapshot().installed.size() == 1; });
+            CHECK(catalogCalls.load(std::memory_order_acquire) == 0);
+            CHECK(remoteModelsCalls.load(std::memory_order_acquire) == 0);
+
+            // Removing the default model must also stay strictly local with zero HTTPS requests.
+            app.removeModel(upix::gui::Snapshot::kDefaultModel);
+            waitUntil(app, [&]() { return app.snapshot().installed.empty(); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            app.pollEvents();
+            CHECK(catalogCalls.load(std::memory_order_acquire) == 0);
+            CHECK(remoteModelsCalls.load(std::memory_order_acquire) == 0);
+        }
+
+        // 23d. In-memory remote catalog cache reuse on download, fallback on missing sha256 or
+        //      cache miss, deduplication of concurrent ensureRemoteModelsLoaded(), explicit
+        //      refreshRemoteModels(), and cache invalidation on setModelSource().
+        {
+            const fs::path caseModelsDir = tmpRoot / "cache_reuse_models";
+            fs::create_directories(caseModelsDir, ec);
+            writeStubModelPair(caseModelsDir, upix::gui::Snapshot::kDefaultModel);
+            setEnvVar("UPIX_MODELS_DIR", caseModelsDir.string().c_str());
+
+            std::atomic<int> catalogCalls{0};
+            std::atomic<int> remoteModelsCalls{0};
+            std::atomic<int> downloadCalls{0};
+            std::mutex dlMtx;
+            std::string lastDownloadedSha;
+            upix::ModelSource lastCatalogSource = upix::ModelSource::HfMirror;
+
+            upix::gui::AppState::TestHooks hooks;
+            hooks.fetch_remote_catalog = [&](upix::ModelSource src) {
+                catalogCalls.fetch_add(1, std::memory_order_acq_rel);
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                {
+                    std::lock_guard<std::mutex> lk(dlMtx);
+                    lastCatalogSource = src;
+                }
+                const std::string tag = std::string(upix::model_source_id(src));
+                upix::RemoteCatalogResult res;
+                res.models.push_back(upix::RemoteModel{
+                    "UltraSharp-x4", 4, 2048, "sha-" + tag, "https://example.invalid/" + tag + "/ultra.zip"});
+                res.models.push_back(upix::RemoteModel{
+                    "MissingSha-x4", 4, 2048, "", "https://example.invalid/" + tag + "/missing-sha.zip"});
+                return res;
+            };
+            hooks.fetch_remote_models = [&](upix::ModelSource src, std::string&) {
+                remoteModelsCalls.fetch_add(1, std::memory_order_acq_rel);
+                const std::string tag = std::string(upix::model_source_id(src));
+                return std::optional<std::vector<upix::RemoteModel>>{std::vector<upix::RemoteModel>{
+                    {"MissingSha-x4", 4, 2048, "fallback-sha-" + tag, "https://example.invalid/ms.zip"},
+                    {"Uncached-x4", 4, 4096, "uncached-sha-" + tag, "https://example.invalid/uc.zip"},
+                }};
+            };
+            hooks.download_model = [&](const upix::RemoteModel& m, const std::string& dir,
+                                       const std::function<void(const upix::DownloadProgress&)>&,
+                                       upix::ModelSource, const std::function<bool()>&) {
+                downloadCalls.fetch_add(1, std::memory_order_acq_rel);
+                {
+                    std::lock_guard<std::mutex> lk(dlMtx);
+                    lastDownloadedSha = m.sha256;
+                }
+                writeStubModelPair(dir, m.name);
+                return upix::ModelDownloadResult{true, false, "", "", ""};
+            };
+
+            const fs::path prefs = tmpRoot / "cache_reuse_prefs.json";
+            {
+                std::ofstream out(prefs, std::ios::binary | std::ios::trunc);
+                out << R"({"schema_version":2,"model_source":"hf"})";
+            }
+            upix::gui::AppState app(prefs.string(), hooks);
+
+            waitUntil(app, [&]() { return app.snapshot().installed.size() == 1; });
+            CHECK(catalogCalls.load(std::memory_order_acquire) == 0);
+
+            // Rapid repeated ensureRemoteModelsLoaded() calls deduplicate into a single fetch.
+            app.ensureRemoteModelsLoaded();
+            app.ensureRemoteModelsLoaded();
+            app.ensureRemoteModelsLoaded();
+            waitUntil(app, [&]() { return app.snapshot().remote.size() == 2; });
+            CHECK(catalogCalls.load(std::memory_order_acquire) == 1);
+
+            // Subsequent ensureRemoteModelsLoaded() after load completes stays idempotent.
+            app.ensureRemoteModelsLoaded();
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            app.pollEvents();
+            CHECK(catalogCalls.load(std::memory_order_acquire) == 1);
+
+            // Cache hit with valid sha256 reuses cached RemoteModel without calling fetch_remote_models().
+            app.downloadModel("UltraSharp-x4");
+            waitUntil(app, [&]() {
+                const auto s = app.snapshot();
+                return s.downloading.empty() && s.installed.size() == 2;
+            });
+            CHECK(remoteModelsCalls.load(std::memory_order_acquire) == 0);
+            CHECK(catalogCalls.load(std::memory_order_acquire) == 1);
+            {
+                std::lock_guard<std::mutex> lk(dlMtx);
+                CHECK(lastDownloadedSha == "sha-hf");
+            }
+
+            // Cached entry with missing sha256 falls back to fetch_remote_models().
+            app.downloadModel("MissingSha-x4");
+            waitUntil(app, [&]() {
+                const auto s = app.snapshot();
+                return s.downloading.empty() && s.installed.size() == 3;
+            });
+            CHECK(remoteModelsCalls.load(std::memory_order_acquire) == 1);
+            {
+                std::lock_guard<std::mutex> lk(dlMtx);
+                CHECK(lastDownloadedSha == "fallback-sha-hf");
+            }
+
+            // Cache miss falls back to fetch_remote_models().
+            app.downloadModel("Uncached-x4");
+            waitUntil(app, [&]() {
+                const auto s = app.snapshot();
+                return s.downloading.empty() && s.installed.size() == 4;
+            });
+            CHECK(remoteModelsCalls.load(std::memory_order_acquire) == 2);
+
+            // Switching mirror source invalidates cache and triggers a fresh remote catalog fetch.
+            const std::uint64_t seqBeforeSwitch = app.snapshot().models_seq;
+            app.setModelSource("github");
+            waitUntil(app, [&]() { return app.snapshot().models_seq > seqBeforeSwitch; });
+            {
+                std::lock_guard<std::mutex> lk(dlMtx);
+                CHECK(catalogCalls.load(std::memory_order_acquire) == 2);
+                CHECK(lastCatalogSource == upix::ModelSource::GitHub);
+            }
+
+            // Verify download reuses the newly cached github entry without calling fetch_remote_models().
+            app.downloadModel("UltraSharp-x4");
+            waitUntil(app, [&]() {
+                return downloadCalls.load(std::memory_order_acquire) == 4 &&
+                       app.snapshot().downloading.empty();
+            });
+            CHECK(remoteModelsCalls.load(std::memory_order_acquire) == 2);
+            {
+                std::lock_guard<std::mutex> lk(dlMtx);
+                CHECK(lastDownloadedSha == "sha-github");
+            }
+
+            // Explicit refreshRemoteModels() forces a fresh remote fetch.
+            app.refreshRemoteModels();
+            waitUntil(app, [&]() { return catalogCalls.load(std::memory_order_acquire) == 3; });
+        }
+
+        // 23e. Lazy daemon probe & lazy host info load idempotency, plus UPIX_FAKE preservation.
+        {
+            const fs::path caseModelsDir = tmpRoot / "lazy_probes_models";
+            fs::create_directories(caseModelsDir, ec);
+            writeStubModelPair(caseModelsDir, upix::gui::Snapshot::kDefaultModel);
+            setEnvVar("UPIX_MODELS_DIR", caseModelsDir.string().c_str());
+
+            std::atomic<int> daemonCalls{0};
+            std::atomic<int> hostInfoCalls{0};
+
+            upix::gui::AppState::TestHooks hooks;
+            hooks.probe_daemon = [&](const std::string&) {
+                daemonCalls.fetch_add(1, std::memory_order_acq_rel);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                upix::ServeDaemonStatus st;
+                st.running = true;
+                st.pid = 4242;
+                st.socket_missing = false;
+                st.gpu_id = 0;
+                return st;
+            };
+            hooks.load_host_info = [&](int) {
+                hostInfoCalls.fetch_add(1, std::memory_order_acq_rel);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                upix::gui::AppState::HostInfoResult info;
+                info.fingerprint = "TESTFP1234";
+                info.ips = {"127.0.0.1"};
+                info.trusted_devices = {{"Phone", "PHONEFP", false}};
+                return info;
+            };
+
+            const fs::path prefs = tmpRoot / "lazy_probes_prefs.json";
+            upix::gui::AppState app(prefs.string(), hooks);
+
+            waitUntil(app, [&]() { return app.snapshot().installed.size() == 1; });
+            CHECK(daemonCalls.load(std::memory_order_acquire) == 0);
+            CHECK(hostInfoCalls.load(std::memory_order_acquire) == 0);
+
+            // Repeated ensureDaemonStatusLoaded() probes exactly once.
+            app.ensureDaemonStatusLoaded();
+            app.ensureDaemonStatusLoaded();
+            app.ensureDaemonStatusLoaded();
+            waitUntil(app, [&]() { return app.snapshot().daemon.running && app.snapshot().daemon.pid == 4242; });
+            CHECK(daemonCalls.load(std::memory_order_acquire) == 1);
+
+            // Repeated ensureHostInfoLoaded() loads exactly once.
+            app.ensureHostInfoLoaded();
+            app.ensureHostInfoLoaded();
+            app.ensureHostInfoLoaded();
+            waitUntil(app, [&]() {
+                const auto s = app.snapshot();
+                return s.host.fingerprint == "TESTFP1234" && s.host.ips.size() == 1 &&
+                       s.host.trusted_devices.size() == 1;
+            });
+            CHECK(hostInfoCalls.load(std::memory_order_acquire) == 1);
+
+            // Fixture / UPIX_FAKE mode never invokes lazy probes or remote fetches.
+            std::atomic<int> fakeCatalogCalls{0};
+            std::atomic<int> fakeDaemonCalls{0};
+            std::atomic<int> fakeHostCalls{0};
+            upix::gui::AppState::TestHooks fakeHooks;
+            fakeHooks.fetch_remote_catalog = [&](upix::ModelSource) {
+                fakeCatalogCalls.fetch_add(1, std::memory_order_acq_rel);
+                return upix::RemoteCatalogResult{};
+            };
+            fakeHooks.probe_daemon = [&](const std::string&) {
+                fakeDaemonCalls.fetch_add(1, std::memory_order_acq_rel);
+                return upix::ServeDaemonStatus{};
+            };
+            fakeHooks.load_host_info = [&](int) {
+                fakeHostCalls.fetch_add(1, std::memory_order_acq_rel);
+                return upix::gui::AppState::HostInfoResult{};
+            };
+            setEnvVar("UPIX_FAKE", "1");
+            const fs::path fakePrefs = tmpRoot / "lazy_probes_fake_prefs.json";
+            upix::gui::AppState fakeApp(fakePrefs.string(), fakeHooks);
+            fakeApp.ensureRemoteModelsLoaded();
+            fakeApp.refreshRemoteModels();
+            fakeApp.ensureDaemonStatusLoaded();
+            fakeApp.ensureHostInfoLoaded();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            fakeApp.pollEvents();
+            CHECK(fakeCatalogCalls.load(std::memory_order_acquire) == 0);
+            CHECK(fakeDaemonCalls.load(std::memory_order_acquire) == 0);
+            CHECK(fakeHostCalls.load(std::memory_order_acquire) == 0);
+            unsetEnvVar("UPIX_FAKE");
+        }
+
+        restoreModelsDirEnv();
+    }
+
     fs::remove_all(tmpRoot, ec);
     std::println("test_app_state_jobs: PASS");
     return 0;

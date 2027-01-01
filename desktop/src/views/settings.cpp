@@ -138,6 +138,8 @@ void renderSettingsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
     using namespace upix::ui;
     using namespace detail::settings;
 
+    app.ensureDaemonStatusLoaded();
+
     const float paneX = 0.0f;
     const float paneY = dp(kTopbarH);
     const float paneW = std::max(0.0f, winSize.x);

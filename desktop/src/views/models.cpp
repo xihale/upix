@@ -87,6 +87,7 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
                       SDL_Window* window, DialogBridge* dlgImport) {
     using namespace upix::ui;
     using namespace upix::views::models_detail;
+    app.ensureRemoteModelsLoaded();
     const auto& t = geist::tokens();
     ImFont* sans = ui.fontSans;
     ImFont* sansMed = ui.fontSansMedium ? ui.fontSansMedium : ui.fontSans;
@@ -479,7 +480,7 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
         if (ctl::secondaryButton(cdl, ImGui::GetID("models.err_banner.retry"), tr(Key::ModelsRetry), sansMed,
                                  pageFx.p0(errRetrySlot), pageFx.p1(errRetrySlot), nullptr, true, false, labelFs)) {
             gDismissedRemoteError.clear();
-            app.refreshModels();
+            app.refreshRemoteModels();
         }
         if (ctl::secondaryButton(cdl, ImGui::GetID("models.err_banner.source"), tr(Key::ModelsSwitchSource), sansMed,
                                  pageFx.p0(errSourceSlot), pageFx.p1(errSourceSlot), nullptr, true, false, labelFs)) {
@@ -506,7 +507,7 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
         }
         if (errActions.retryClicked) {
             gDismissedRemoteError.clear();
-            app.refreshModels();
+            app.refreshRemoteModels();
         }
         if (errActions.importClicked) {
             SDL_ShowOpenFileDialog(onFileDialog, dlgImport, window, nullptr, 0, nullptr, true);
@@ -612,7 +613,7 @@ void renderModelsPage(ImDrawList* /*dl*/, ImVec2 winSize, UiViewState& ui,
                 if (ctl::secondaryButton(fg, ImGui::GetID("models.refresh"), tr(Key::ModelsRefresh), sansMed,
                                          popFx.p0(refBtnSlot), popFx.p1(refBtnSlot), nullptr, true, false, smallFs)) {
                     gOptionsOpen = false;
-                    app.refreshModels();
+                    app.refreshRemoteModels();
                 }
                 if (ctl::secondaryButton(fg, ImGui::GetID("models.open_dir"), tr(Key::CommonOpenDir), sansMed,
                                          popFx.p0(dirBtnSlot), popFx.p1(dirBtnSlot), nullptr, true, false, smallFs)) {

@@ -27,6 +27,9 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
     static std::string lastQuery;
 
     const bool interactive = ui.showModelPicker;
+    if (interactive) {
+        app.ensureRemoteModelsLoaded();
+    }
     const float rawBoxT = motion::reduceMotion() ? 1.0f : ui.modelPickerAnimT;
     const float clampedT = std::clamp(rawBoxT, 0.0f, 1.0f);
     // Keep box coordinates clean inside [0..1] (no edge clipping on slight bounce).
@@ -343,7 +346,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
                                  fx.p0(errRetrySlot), fx.p1(errRetrySlot), nullptr, interactive, false, labelFs)) {
             state.dismissedRemoteError.clear();
             state.showSourceSwitcher = false;
-            app.refreshModels();
+            app.refreshRemoteModels();
         }
         if (ctl::secondaryButton(mdl, ImGui::GetID("##picker_err_banner_source_toggle"), tr(Key::ModelsSwitchSource),
                                  mediumFont, fx.p0(errSourceSlot), fx.p1(errSourceSlot), nullptr, interactive, false,
@@ -549,7 +552,7 @@ void renderModelPickerModal(ImVec2 winSize, UiViewState& ui, upix::gui::AppState
         if (errActions.retryClicked) {
             state.dismissedRemoteError.clear();
             state.showSourceSwitcher = false;
-            app.refreshModels();
+            app.refreshRemoteModels();
         }
     } else if (totalHits == 0) {
         const char* emptyTitle = tr(hasQuery ? Key::ModelsEmptyFiltered : Key::ModelsEmptyCatalog);
