@@ -42,7 +42,7 @@ export function mountWorkbench({ root, store, actions }) {
     const sel = window.getSelection?.();
     if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
     const active = s.queue.find(i => i.id === s.activeId);
-    if (!active || active.status !== 'done' || !active.result?.blob || active.result.skipped) return;
+    if (!active || active.status !== 'done' || !(active.result?.blob || active.result?.hasBlob) || active.result?.skipped) return;
     event.preventDefault();
     actions.copyItem(active.id);
   });

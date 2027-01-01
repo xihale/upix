@@ -964,7 +964,9 @@ export function mountInspector({ host, store, actions }) {
     cta.classList.remove('is-cancel');
 
     const active = s.queue.find(i => i.id === s.activeId);
-    const hasActiveOutput = Boolean(active && active.status === 'done' && active.result?.blob && !active.result.skipped);
+    const hasActiveOutput = Boolean(
+      active && active.status === 'done' && (active.result?.blob || active.result?.hasBlob) && !active.result?.skipped,
+    );
     const clipboardWritable = canCopyImageToClipboard();
     const syncCopyBtn = (visible) => {
       copyBtn.hidden = !visible;

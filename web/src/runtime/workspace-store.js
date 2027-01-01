@@ -6,12 +6,14 @@
 import { t } from '../i18n/index.js';
 
 const DB_NAME = 'upix-workspace-v1';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const LEGACY_STORE_ITEMS = 'items';
 const STORE_META = 'items_meta';
 const STORE_INPUTS = 'items_inputs';
 const STORE_OUTPUTS = 'items_outputs';
-const ALL_STORES = [STORE_META, STORE_INPUTS, STORE_OUTPUTS];
+const STORE_THUMBS = 'items_thumbs';
+const DATA_STORES = [STORE_META, STORE_INPUTS, STORE_OUTPUTS];
+const ALL_STORES = [STORE_META, STORE_INPUTS, STORE_OUTPUTS, STORE_THUMBS];
 
 let cachedIndexedDb = null;
 let dbPromise = null;
@@ -66,6 +68,9 @@ function openDb() {
       const outputStore = db.objectStoreNames.contains(STORE_OUTPUTS)
         ? tx.objectStore(STORE_OUTPUTS)
         : db.createObjectStore(STORE_OUTPUTS, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(STORE_THUMBS)) {
+        db.createObjectStore(STORE_THUMBS, { keyPath: 'id' });
+      }
 
       if (db.objectStoreNames.contains(LEGACY_STORE_ITEMS)) {
         const cursorReq = tx.objectStore(LEGACY_STORE_ITEMS).openCursor();
@@ -158,9 +163,94 @@ function readAllFromStore(store, onValue) {
   };
 }
 
+function readOneFromStore(store, id, onValue) {
+  if (typeof store.get === 'function') {
+    const req = store.get(id);
+    req.onsuccess = (event) => {
+      onValue(event?.target?.result ?? req.result ?? null);
+    };
+    return;
+  }
+  readAllFromStore(store, (rec) => {
+    if (rec && rec.id === id) onValue(rec);
+  });
+}
+
+/** Boot-time metadata and cached thumbnails only (never scans full input/output blobs). */
+export async function loadWorkspaceBootData() {
+  const { metas, thumbsById } = await withStores([STORE_META, STORE_THUMBS], 'readonly', (tx) => {
+    const state = { metas: [], thumbsById: new Map() };
+    readAllFromStore(tx.objectStore(STORE_META), (rec) => {
+      if (rec && rec.id != null) state.metas.push(rec);
+    });
+    readAllFromStore(tx.objectStore(STORE_THUMBS), (rec) => {
+      if (rec && rec.id != null && rec.blob != null) state.thumbsById.set(rec.id, rec.blob);
+    });
+    return state;
+  });
+
+  return metas
+    .map(meta => ({ ...meta, thumbBlob: thumbsById.get(meta.id) ?? null }))
+    .sort((a, b) => a.id - b.id);
+}
+
+/** Targeted point-read of an item's input File/Blob. */
+export async function getWorkspaceInput(id) {
+  const state = await withStores(STORE_INPUTS, 'readonly', (tx) => {
+    const out = { file: null };
+    readOneFromStore(tx.objectStore(STORE_INPUTS), id, (rec) => {
+      if (rec?.file != null) out.file = rec.file;
+    });
+    return out;
+  });
+  return state.file;
+}
+
+/** Targeted point-read of an item's output Blob. */
+export async function getWorkspaceOutput(id) {
+  const state = await withStores(STORE_OUTPUTS, 'readonly', (tx) => {
+    const out = { blob: null };
+    readOneFromStore(tx.objectStore(STORE_OUTPUTS), id, (rec) => {
+      if (rec?.blob != null) out.blob = rec.blob;
+    });
+    return out;
+  });
+  return state.blob;
+}
+
+/** Targeted point-read of an item's input and/or output blobs in one transaction. */
+export async function getWorkspaceBlobs(id, { input = true, output = true } = {}) {
+  const stores = [];
+  if (input) stores.push(STORE_INPUTS);
+  if (output) stores.push(STORE_OUTPUTS);
+  if (!stores.length) return { file: null, outputBlob: null };
+  return withStores(stores, 'readonly', (tx) => {
+    const out = { file: null, outputBlob: null };
+    if (input) {
+      readOneFromStore(tx.objectStore(STORE_INPUTS), id, (rec) => {
+        if (rec?.file != null) out.file = rec.file;
+      });
+    }
+    if (output) {
+      readOneFromStore(tx.objectStore(STORE_OUTPUTS), id, (rec) => {
+        if (rec?.blob != null) out.outputBlob = rec.blob;
+      });
+    }
+    return out;
+  });
+}
+
+export function putWorkspaceThumb(id, blob) {
+  return withStores(STORE_THUMBS, 'readwrite', (tx) => {
+    const thumbStore = tx.objectStore(STORE_THUMBS);
+    if (blob != null) thumbStore.put({ id, blob });
+    else thumbStore.delete(id);
+  });
+}
+
 /** All persisted queue records, oldest first. */
 export async function loadWorkspaceItems() {
-  const { metas, inputsById, outputsById } = await withStores(ALL_STORES, 'readonly', (tx) => {
+  const { metas, inputsById, outputsById } = await withStores(DATA_STORES, 'readonly', (tx) => {
     const state = {
       metas: [],
       inputsById: new Map(),
@@ -197,7 +287,7 @@ export function putWorkspaceItems(records) {
   if (!list.length) return Promise.resolve();
   const split = list.map(splitRecord);
   const hasOutputs = split.some(entry => entry.output !== null);
-  const stores = hasOutputs ? ALL_STORES : [STORE_META, STORE_INPUTS];
+  const stores = hasOutputs ? DATA_STORES : [STORE_META, STORE_INPUTS];
   return withStores(stores, 'readwrite', (tx) => {
     const metaStore = tx.objectStore(STORE_META);
     const inputStore = tx.objectStore(STORE_INPUTS);
@@ -249,10 +339,12 @@ export function deleteWorkspaceItems(ids) {
     const metaStore = tx.objectStore(STORE_META);
     const inputStore = tx.objectStore(STORE_INPUTS);
     const outputStore = tx.objectStore(STORE_OUTPUTS);
+    const thumbStore = tx.objectStore(STORE_THUMBS);
     for (const id of list) {
       metaStore.delete(id);
       inputStore.delete(id);
       outputStore.delete(id);
+      thumbStore.delete(id);
     }
   });
 }
@@ -262,5 +354,6 @@ export function clearWorkspaceItems() {
     tx.objectStore(STORE_META).clear();
     tx.objectStore(STORE_INPUTS).clear();
     tx.objectStore(STORE_OUTPUTS).clear();
+    tx.objectStore(STORE_THUMBS).clear();
   });
 }

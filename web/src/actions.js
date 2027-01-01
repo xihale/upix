@@ -10,8 +10,9 @@ import {
 } from './ui/folder-paths.js';
 import { getDemoSample, loadSampleFile } from './sample.js';
 import {
-  clearWorkspaceItems, deleteWorkspaceItems, loadWorkspaceItems,
-  putWorkspaceItems, putWorkspaceMeta, putWorkspaceMetas, putWorkspaceOutput,
+  clearWorkspaceItems, deleteWorkspaceItems, getWorkspaceBlobs, getWorkspaceInput, getWorkspaceOutput,
+  loadWorkspaceBootData, putWorkspaceItems, putWorkspaceMeta, putWorkspaceMetas, putWorkspaceOutput,
+  putWorkspaceThumb,
 } from './runtime/workspace-store.js';
 import { WasmBootError } from './runtime/wasm-bridge.js';
 import { normalizePowerPreference } from './runtime/backends/probe.js';
@@ -247,6 +248,22 @@ export function createActions({
   const pendingProbePersistIds = new Set();
   let probeFlushHandle = 0;
   let probeFlushUsesRaf = false;
+  const MAX_HYDRATED_ITEMS = 3;
+  const persistedInputs = new Set();
+  const persistedOutputs = new Set();
+  const hydratedOrder = [];
+  const itemGens = new Map();
+  const inflightHydrations = new Map();
+  const thumbQueue = [];
+  const queuedOrActiveThumbs = new Set();
+  let activeThumbWorkers = 0;
+
+  const getItemGen = id => itemGens.get(id) ?? 0;
+  const bumpItemGen = (id) => {
+    const next = (itemGens.get(id) ?? 0) + 1;
+    itemGens.set(id, next);
+    return next;
+  };
 
   const get = () => store.get();
   const setSettings = patch => store.set(s => ({ settings: { ...s.settings, ...patch } }));
@@ -277,6 +294,9 @@ export function createActions({
   // Strips objectURL/bytes/blob duplicates; keeps result metadata only.
   function snapshotResultMeta(result) {
     const rest = { ...result };
+    rest.hasBlob = Boolean(result.blob || result.hasBlob);
+    const outputSize = result.blob?.size ?? result.bytes?.byteLength ?? result.outputSize;
+    if (outputSize != null) rest.outputSize = outputSize;
     delete rest.url;
     delete rest.bytes;
     delete rest.blob;
@@ -284,10 +304,14 @@ export function createActions({
   }
 
   function snapshotItemMeta(item) {
+    const fileSize = item.file?.size ?? item.fileSize;
+    const fileType = item.file?.type || item.fileType || '';
     return {
       id: item.id,
       name: item.name,
       relativePath: item.relativePath || '',
+      ...(fileSize != null ? { fileSize } : {}),
+      ...(fileType ? { fileType } : {}),
       probe: item.probe ?? null,
       marker: item.marker ?? null,
       force: !!item.force,
@@ -304,7 +328,12 @@ export function createActions({
       const item = findItem(id);
       if (item) records.push({ ...snapshotItemMeta(item), file: item.file });
     }
-    if (records.length) wsEnqueue(() => putWorkspaceItems(records));
+    if (records.length) {
+      wsEnqueue(async () => {
+        await putWorkspaceItems(records);
+        for (const rec of records) persistedInputs.add(rec.id);
+      });
+    }
   };
   const persistItemMeta = (id) => {
     const item = findItem(id);
@@ -320,9 +349,21 @@ export function createActions({
   };
   const persistItemOutput = (id, outputBlob) => {
     const item = findItem(id);
-    if (item) wsEnqueue(() => putWorkspaceOutput(snapshotItemMeta(item), outputBlob));
+    if (!item) return;
+    const meta = snapshotItemMeta(item);
+    wsEnqueue(async () => {
+      await putWorkspaceOutput(meta, outputBlob);
+      if (outputBlob != null) persistedOutputs.add(id);
+      else persistedOutputs.delete(id);
+    });
   };
-  const forgetItems = ids => wsEnqueue(() => deleteWorkspaceItems(ids));
+  const forgetItems = (ids) => {
+    for (const id of ids) {
+      persistedInputs.delete(id);
+      persistedOutputs.delete(id);
+    }
+    wsEnqueue(() => deleteWorkspaceItems(ids));
+  };
 
   function cancelProbeFlush() {
     if (!probeFlushHandle) return;
@@ -387,65 +428,284 @@ export function createActions({
     }
   }
 
-  let cachedCreateThumbnailBlob = null;
-  function generateThumbnails(items) {
-    return runWithConcurrency(items, probeConcurrency, async (item) => {
-      if (disposed || !findItem(item.id)) return;
+  function removeFromHydrated(id) {
+    const idx = hydratedOrder.indexOf(id);
+    if (idx >= 0) hydratedOrder.splice(idx, 1);
+  }
+
+  function collectEvictionPatches(activeId = get().activeId) {
+    const patches = new Map();
+    for (let i = 0; hydratedOrder.length > MAX_HYDRATED_ITEMS && i < hydratedOrder.length;) {
+      const id = hydratedOrder[i];
+      const item = findItem(id);
+      if (!item) {
+        hydratedOrder.splice(i, 1);
+        continue;
+      }
+      if (id === activeId || item.status === 'processing') {
+        i += 1;
+        continue;
+      }
+      hydratedOrder.splice(i, 1);
+      const patch = {};
+      let changed = false;
+      if (item.url) {
+        URL.revokeObjectURL(item.url);
+        patch.url = '';
+        changed = true;
+      }
+      if (item.file && persistedInputs.has(id)) {
+        patch.file = null;
+        changed = true;
+      }
+      if (item.result && (item.result.url || (item.result.blob && persistedOutputs.has(id)))) {
+        const nextResult = { ...item.result };
+        if (nextResult.url) {
+          URL.revokeObjectURL(nextResult.url);
+          delete nextResult.url;
+        }
+        if (nextResult.blob && persistedOutputs.has(id)) {
+          nextResult.hasBlob = true;
+          if (nextResult.outputSize == null) nextResult.outputSize = nextResult.blob.size;
+          delete nextResult.blob;
+        }
+        patch.result = nextResult;
+        changed = true;
+      }
+      if (changed) patches.set(id, patch);
+    }
+    return patches;
+  }
+
+  function touchHydrated(id, { evict = true, activeId } = {}) {
+    const idx = hydratedOrder.indexOf(id);
+    if (idx >= 0) hydratedOrder.splice(idx, 1);
+    hydratedOrder.push(id);
+    if (!evict) return collectEvictionPatches(activeId);
+    const patches = collectEvictionPatches(activeId);
+    if (patches.size) patchItems(patches);
+    return patches;
+  }
+
+  async function hydrateItem(id, { needInput = true, needOutput = true, createUrls = true } = {}) {
+    if (disposed || id == null) return null;
+    const existing = inflightHydrations.get(id);
+    if (existing) {
+      await existing;
+      if (disposed) return null;
+    }
+    const item = findItem(id);
+    if (!item) return null;
+
+    const hasOutputMeta = Boolean(item.result && !item.result.skipped && (item.result.blob || item.result.hasBlob));
+    const wantInput = needInput && !item.file;
+    const wantOutput = needOutput && hasOutputMeta && !item.result.blob;
+
+    if (!wantInput && !wantOutput) {
+      const patch = {};
+      let changed = false;
+      if (createUrls && !item.url && item.file) {
+        patch.url = URL.createObjectURL(item.file);
+        changed = true;
+      }
+      if (createUrls && hasOutputMeta && item.result.blob && !item.result.url) {
+        patch.result = { ...item.result, url: URL.createObjectURL(item.result.blob) };
+        changed = true;
+      }
+      if (changed) patchItem(id, patch);
+      if (createUrls) touchHydrated(id);
+      return findItem(id) ?? null;
+    }
+
+    const gen = getItemGen(id);
+    const run = (async () => {
+      let fetched;
       try {
-        if (!cachedCreateThumbnailBlob) {
-          ({ createThumbnailBlob: cachedCreateThumbnailBlob } = await import('./runtime/image-io.js'));
-        }
-        const blob = await cachedCreateThumbnailBlob(item.file);
-        const thumbUrl = URL.createObjectURL(blob);
-        const live = findItem(item.id);
-        if (disposed || !live) {
-          URL.revokeObjectURL(thumbUrl);
-          return;
-        }
-        if (live.thumbUrl && live.thumbUrl !== thumbUrl) {
-          URL.revokeObjectURL(live.thumbUrl);
-        }
-        enqueueProbePatch(item.id, { thumbUrl, thumbFailed: false }, { persist: false });
+        fetched = await getWorkspaceBlobs(id, { input: wantInput, output: wantOutput });
       } catch {
-        if (!disposed && findItem(item.id)) {
-          enqueueProbePatch(item.id, { thumbFailed: true }, { persist: false });
+        return null;
+      }
+      if (disposed || getItemGen(id) !== gen) return null;
+      const live = findItem(id);
+      if (!live) return null;
+
+      const patch = {};
+      let changed = false;
+      const createdUrls = [];
+      const file = live.file ?? fetched.file ?? null;
+      if (!live.file && fetched.file) {
+        patch.file = fetched.file;
+        if (live.fileSize == null && fetched.file.size != null) patch.fileSize = fetched.file.size;
+        if (!live.fileType && fetched.file.type) patch.fileType = fetched.file.type;
+        changed = true;
+      }
+      if (createUrls && !live.url && file) {
+        const u = URL.createObjectURL(file);
+        createdUrls.push(u);
+        patch.url = u;
+        changed = true;
+      }
+      if (live.result && !live.result.skipped) {
+        const blob = live.result.blob ?? (wantOutput ? fetched.outputBlob : null) ?? null;
+        const needResBlob = !live.result.blob && blob != null;
+        const needResUrl = createUrls && !live.result.url && blob != null;
+        if (needResBlob || needResUrl) {
+          const nextResult = { ...live.result };
+          if (needResBlob) {
+            nextResult.blob = blob;
+            nextResult.hasBlob = true;
+            if (nextResult.outputSize == null && blob.size != null) nextResult.outputSize = blob.size;
+          }
+          if (needResUrl) {
+            const u = URL.createObjectURL(blob);
+            createdUrls.push(u);
+            nextResult.url = u;
+          }
+          patch.result = nextResult;
+          changed = true;
         }
       }
-    }).catch(() => { /* non-blocking thumbnail generation */ });
+
+      if (disposed || getItemGen(id) !== gen || !findItem(id)) {
+        for (const u of createdUrls) URL.revokeObjectURL(u);
+        return null;
+      }
+      if (changed) patchItem(id, patch);
+      if (createUrls) touchHydrated(id);
+      return findItem(id) ?? null;
+    })();
+
+    inflightHydrations.set(id, run);
+    try {
+      return await run;
+    } finally {
+      if (inflightHydrations.get(id) === run) inflightHydrations.delete(id);
+    }
+  }
+
+  let cachedCreateThumbnailBlob = null;
+  function pumpThumbQueue() {
+    const cap = Math.max(1, Math.floor(Number(probeConcurrency) || DEFAULT_PROBE_CONCURRENCY));
+    while (activeThumbWorkers < cap && thumbQueue.length > 0 && !disposed) {
+      const id = thumbQueue.shift();
+      activeThumbWorkers += 1;
+      (async () => {
+        const gen = getItemGen(id);
+        try {
+          const item = findItem(id);
+          if (disposed || !item || item.thumbUrl || item.thumbFailed) return;
+          const file = item.file ?? await getWorkspaceInput(id);
+          if (disposed || getItemGen(id) !== gen || !findItem(id) || !file) return;
+          if (!cachedCreateThumbnailBlob) {
+            ({ createThumbnailBlob: cachedCreateThumbnailBlob } = await import('./runtime/image-io.js'));
+          }
+          const blob = await cachedCreateThumbnailBlob(file);
+          const thumbUrl = URL.createObjectURL(blob);
+          const live = findItem(id);
+          if (disposed || getItemGen(id) !== gen || !live) {
+            URL.revokeObjectURL(thumbUrl);
+            return;
+          }
+          if (live.thumbUrl && live.thumbUrl !== thumbUrl) {
+            URL.revokeObjectURL(live.thumbUrl);
+          }
+          enqueueProbePatch(id, { thumbUrl, thumbFailed: false }, { persist: false });
+          wsEnqueue(() => {
+            if (disposed || getItemGen(id) !== gen || !findItem(id)) return;
+            return putWorkspaceThumb(id, blob);
+          });
+        } catch {
+          if (!disposed && getItemGen(id) === gen && findItem(id)) {
+            enqueueProbePatch(id, { thumbFailed: true }, { persist: false });
+          }
+        } finally {
+          queuedOrActiveThumbs.delete(id);
+          activeThumbWorkers -= 1;
+          pumpThumbQueue();
+        }
+      })();
+    }
+  }
+
+  function requestThumbnails(ids) {
+    if (disposed) return;
+    for (const id of ids ?? []) {
+      if (queuedOrActiveThumbs.has(id)) continue;
+      const item = findItem(id);
+      if (!item || item.thumbUrl || item.thumbFailed) continue;
+      queuedOrActiveThumbs.add(id);
+      thumbQueue.push(id);
+    }
+    pumpThumbQueue();
   }
 
   async function restoreWorkspace() {
     let records;
     try {
-      records = await loadWorkspaceItems();
+      records = await loadWorkspaceBootData();
     } catch {
       return; // persistence unavailable: start with a fresh workspace
     }
-    if (!records.length) return;
-    const items = records.map(rec => ({
-      ...rec,
-      relativePath: sanitizeRelativePath(rec.relativePath || rec.file?.webkitRelativePath || ''),
-      status: (rec.status === 'processing' || rec.status === 'probing') ? 'queued' : rec.status,
-      url: URL.createObjectURL(rec.file),
-      thumbUrl: null,
-      thumbFailed: false,
-      result: rec.result
-        ? { ...rec.result, url: rec.result.blob ? URL.createObjectURL(rec.result.blob) : undefined }
-        : null,
-    }));
+    if (disposed || !records.length) return;
+    const items = records.map(rec => {
+      const { thumbBlob, ...meta } = rec;
+      const status = (meta.status === 'processing' || meta.status === 'probing') ? 'queued' : meta.status;
+      const thumbUrl = thumbBlob ? URL.createObjectURL(thumbBlob) : null;
+      const result = meta.result
+        ? {
+          ...meta.result,
+          hasBlob: meta.result.hasBlob ?? (status === 'done' && !meta.result.skipped),
+        }
+        : null;
+      persistedInputs.add(meta.id);
+      if (result?.hasBlob) persistedOutputs.add(meta.id);
+      return {
+        ...meta,
+        file: null,
+        fileSize: meta.fileSize ?? null,
+        fileType: meta.fileType ?? '',
+        relativePath: sanitizeRelativePath(meta.relativePath || ''),
+        status,
+        url: '',
+        thumbUrl,
+        thumbFailed: false,
+        result,
+      };
+    });
     nextId = Math.max(1, ...records.map(r => Number(r.id) + 1));
-    store.set(s => ({
-      queue: [...items, ...s.queue],
-      activeId: s.activeId ?? items[0]?.id ?? null,
-    }));
-    void generateThumbnails(items);
-    // Records persisted before their probe finished: re-probe now.
+    let targetActiveId = null;
+    store.set(s => {
+      targetActiveId = s.activeId ?? items[0]?.id ?? null;
+      return {
+        queue: [...items, ...s.queue],
+        activeId: targetActiveId,
+      };
+    });
+    if (targetActiveId != null) {
+      await hydrateItem(targetActiveId, { needInput: true, needOutput: true, createUrls: true });
+    }
+    // Records persisted before their probe finished: re-probe now via targeted input reads.
     const unprobed = items.filter(i => !i.probe && i.status === 'queued');
+    if (!unprobed.length) return;
     try {
       await runWithConcurrency(unprobed, probeConcurrency, async (item) => {
+        const live = findItem(item.id);
+        if (disposed || !live) return;
         try {
-          const probe = await runtime.probeImage(item.file);
-          enqueueProbePatch(item.id, { probe, marker: probe.srMarker ?? null, status: 'queued' }, { persist: true });
+          const file = live.file ?? await getWorkspaceInput(item.id);
+          if (disposed || !findItem(item.id) || !file) return;
+          const probe = await runtime.probeImage(file);
+          enqueueProbePatch(
+            item.id,
+            {
+              probe,
+              marker: probe.srMarker ?? null,
+              status: 'queued',
+              fileSize: file.size ?? live.fileSize ?? null,
+              fileType: file.type || live.fileType || '',
+            },
+            { persist: true },
+          );
         } catch (error) {
           // Transient boot failure: patch the UI but keep the record queued on disk.
           enqueueProbePatch(item.id, { status: 'failed', error: errorMessage(error) }, { persist: false });
@@ -604,12 +864,14 @@ export function createActions({
       return;
     }
 
-    const items = images.map(({ file, relativePath }) => ({
+    const items = images.map(({ file, relativePath }, index) => ({
       id: nextId++,
       file,
+      fileSize: file.size ?? null,
+      fileType: file.type || '',
       name: file.name,
       relativePath,
-      url: URL.createObjectURL(file),
+      url: index === 0 ? URL.createObjectURL(file) : '',
       thumbUrl: null,
       thumbFailed: false,
       probe: null,
@@ -620,8 +882,8 @@ export function createActions({
       result: null,
     }));
     store.set(s => ({ queue: [...s.queue, ...items], activeId: items[0].id }));
+    touchHydrated(items[0].id);
     persistNewItems(items.map(item => item.id));
-    void generateThumbnails(items);
 
     try {
       await runWithConcurrency(items, probeConcurrency, async (item) => {
@@ -638,7 +900,7 @@ export function createActions({
   }
 
   function revoke(item) {
-    URL.revokeObjectURL(item.url);
+    if (item.url) URL.revokeObjectURL(item.url);
     if (item.thumbUrl) URL.revokeObjectURL(item.thumbUrl);
     if (item.result?.url) URL.revokeObjectURL(item.result.url);
   }
@@ -647,26 +909,49 @@ export function createActions({
     const item = findItem(id);
     if (!item) return;
     if (item.status === 'processing') cancelRun();
+    bumpItemGen(id);
+    removeFromHydrated(id);
+    const thumbIdx = thumbQueue.indexOf(id);
+    if (thumbIdx >= 0) thumbQueue.splice(thumbIdx, 1);
+    queuedOrActiveThumbs.delete(id);
     discardPendingPatch(id);
     revoke(item);
     forgetItems([id]);
+    let nextActiveId = null;
     store.set(s => {
       const queue = s.queue.filter(i => i.id !== id);
       const activeId = s.activeId === id ? (queue[0]?.id ?? null) : s.activeId;
+      nextActiveId = activeId;
       return { queue, activeId };
     });
+    if (nextActiveId != null) {
+      void hydrateItem(nextActiveId, { needInput: true, needOutput: true, createUrls: true });
+    }
   }
 
   function clearQueue() {
     if (get().running) cancelRun();
     cancelProbeFlush();
     discardAllPendingPatches();
-    get().queue.forEach(revoke);
+    for (const item of get().queue) {
+      bumpItemGen(item.id);
+      revoke(item);
+    }
+    hydratedOrder.length = 0;
+    thumbQueue.length = 0;
+    queuedOrActiveThumbs.clear();
+    persistedInputs.clear();
+    persistedOutputs.clear();
     wsEnqueue(() => clearWorkspaceItems());
     store.set({ queue: [], activeId: null, progress: null });
   }
 
-  const selectItem = id => store.set({ activeId: id });
+  function selectItem(id) {
+    store.set({ activeId: id });
+    if (id != null) {
+      void hydrateItem(id, { needInput: true, needOutput: true, createUrls: true });
+    }
+  }
 
   function setItemForce(id, force) {
     const item = findItem(id);
@@ -740,8 +1025,18 @@ export function createActions({
         if (!live) continue;
         const alreadyPersistedQueued = live.status === 'queued' && !live.error && !live.result;
         if (live.result?.url) URL.revokeObjectURL(live.result.url);
+        bumpItemGen(item.id);
+        persistedOutputs.delete(item.id);
+        const startUrl = live.url || (live.file ? URL.createObjectURL(live.file) : '');
+        const startEvictions = live.file ? touchHydrated(item.id, { evict: false, activeId: item.id }) : new Map();
         store.set(s => ({
-          queue: s.queue.map(q => (q.id === item.id ? { ...q, status: 'processing', error: '', result: null } : q)),
+          queue: s.queue.map(q => {
+            if (q.id === item.id) {
+              return { ...q, url: startUrl, status: 'processing', error: '', result: null };
+            }
+            const evictPatch = startEvictions.get(q.id);
+            return evictPatch ? { ...q, ...evictPatch } : q;
+          }),
           activeId: item.id,
           progress: {
             itemId: item.id, phase: 'decode', completedTiles: 0, totalTiles: 0, percentage: 0,
@@ -752,8 +1047,26 @@ export function createActions({
           persistItemOutput(item.id, null);
         }
         try {
-          const res = await runtime.processImage(live.file, {
-            ...buildOptions(live, controller.signal),
+          const hydrated = live.file
+            ? findItem(item.id)
+            : await hydrateItem(item.id, { needInput: true, needOutput: false, createUrls: true });
+          if (controller.signal.aborted) {
+            if (findItem(item.id)) {
+              patchItem(item.id, { status: 'queued', error: '' });
+              persistItemMeta(item.id);
+            }
+            break;
+          }
+          if (!hydrated?.file) {
+            if (findItem(item.id)) {
+              failed++;
+              patchItem(item.id, { status: 'failed', error: t('common.unknownError') });
+              persistItemMeta(item.id);
+            }
+            continue;
+          }
+          const res = await runtime.processImage(hydrated.file, {
+            ...buildOptions(hydrated, controller.signal),
             batchSizeHint: items.length,
             onProgress: p => pushProgress({ ...p, itemId: item.id, queueIndex: index, queueTotal: items.length }),
             onFallback: ({ from, to }) => {
@@ -767,12 +1080,23 @@ export function createActions({
           if (!findItem(item.id)) continue;
           if (res.skipped) {
             skipped++;
-            patchItem(item.id, { status: 'skipped', result: { ...res }, marker: res.existingMarker ?? live.marker });
+            patchItem(item.id, { status: 'skipped', result: { ...res }, marker: res.existingMarker ?? hydrated.marker });
             persistItemMeta(item.id);
           } else {
             done++;
             const blob = res.blob ?? new Blob([res.bytes], { type: res.mimeType });
-            patchItem(item.id, { status: 'done', result: { ...res, blob, url: URL.createObjectURL(blob) } });
+            const doneEvictions = touchHydrated(item.id, { evict: false, activeId: item.id });
+            doneEvictions.set(item.id, {
+              status: 'done',
+              result: {
+                ...res,
+                blob,
+                hasBlob: true,
+                outputSize: blob.size ?? res.bytes?.byteLength ?? null,
+                url: URL.createObjectURL(blob),
+              },
+            });
+            patchItems(doneEvictions);
             persistItemOutput(item.id, blob);
           }
         } catch (error) {
@@ -1017,23 +1341,41 @@ export function createActions({
   }
 
   // ── exports ──────────────────────────────────────────────────────────────
-  function downloadItem(id) {
+  const hasExportableOutput = item => Boolean(
+    item?.result && !item.result.skipped && (item.result.blob || item.result.hasBlob),
+  );
+
+  async function resolveOutputBlob(item) {
+    if (item?.result?.blob) return item.result.blob;
+    if (!hasExportableOutput(item)) return null;
+    try {
+      return await getWorkspaceOutput(item.id);
+    } catch {
+      return null;
+    }
+  }
+
+  async function downloadItem(id) {
     const item = findItem(id);
-    if (!item?.result?.blob) return;
-    downloadBlob(item.result.blob, item.result.filename || `${stripExt(item.name)}-upix.png`);
+    if (!hasExportableOutput(item)) return;
+    const blob = item.result.blob ?? await resolveOutputBlob(item);
+    if (!blob || disposed || !findItem(id)) return;
+    downloadBlob(blob, item.result.filename || `${stripExt(item.name)}-upix.png`);
     // Saved: the persisted record is dropped, so a refresh destroys this image.
     forgetItems([id]);
   }
 
   async function copyItem(id) {
     const item = findItem(id);
-    if (!item?.result?.blob || item.result.skipped) return false;
+    if (!hasExportableOutput(item)) return false;
     if (!canCopyImageToClipboard()) {
       toast(t('actions.copyUnsupported'), 'warn');
       return false;
     }
     try {
-      const pngBlob = await blobToPng(item.result.blob);
+      const blob = item.result.blob ?? await resolveOutputBlob(item);
+      if (!blob || disposed || !findItem(id)) return false;
+      const pngBlob = await blobToPng(blob);
       await navigator.clipboard.write([new globalThis.ClipboardItem({ 'image/png': pngBlob })]);
       // Keep the persisted IndexedDB record intact: copying does not save to disk.
       toast(t('actions.copiedImage'), 'success');
@@ -1046,25 +1388,31 @@ export function createActions({
 
   async function downloadZip() {
     if (folderExportActive) return;
-    const done = get().queue.filter(i => i.status === 'done' && i.result?.blob);
+    const done = get().queue.filter(i => i.status === 'done' && hasExportableOutput(i));
     if (!done.length) return;
     const used = new Set();
-    const entries = done.map(item => {
+    const entries = [];
+    const exportedIds = [];
+    for (const item of done) {
+      const blob = await resolveOutputBlob(item);
+      if (!blob) continue;
       const leafName = item.result.filename || `${stripExt(item.name)}-upix.png`;
       const baseName = buildZipEntryName(item.relativePath, leafName);
       const name = dedupeArchivePath(baseName, used, '-');
-      return { name, bytes: item.result.blob };
-    });
+      entries.push({ name, bytes: blob });
+      exportedIds.push(item.id);
+    }
+    if (!entries.length) return;
     try {
       const zip = await runtime.buildZipArchive(entries);
       downloadBlob(zip, formatBatchZipFilename());
-      forgetItems(done.map(item => item.id));
+      forgetItems(exportedIds);
     } catch (error) { toast(t('actions.zipFailed', { error: errorMessage(error) }), 'error'); }
   }
 
   async function saveToFolder() {
     if (folderExportActive || !canSaveToFolder()) return false;
-    const done = get().queue.filter(i => i.status === 'done' && i.result?.blob);
+    const done = get().queue.filter(i => i.status === 'done' && hasExportableOutput(i));
     if (!done.length) return false;
 
     folderExportActive = true;
@@ -1171,6 +1519,12 @@ export function createActions({
             return;
           }
           try {
+            const blob = await resolveOutputBlob(task.item);
+            if (!blob) throw new Error(t('common.unknownError'));
+            if (fatalError) {
+              failed += 1;
+              return;
+            }
             const fileHandle = await task.targetDirHandle.getFileHandle(task.filename, { create: true });
             if (fatalError) {
               failed += 1;
@@ -1183,7 +1537,7 @@ export function createActions({
               return;
             }
             try {
-              await writable.write(task.item.result.blob);
+              await writable.write(blob);
               if (fatalError) {
                 await writable.abort?.().catch(() => {});
                 failed += 1;
@@ -1347,6 +1701,10 @@ export function createActions({
     runAbort?.abort();
     cancelProbeFlush();
     discardAllPendingPatches();
+    hydratedOrder.length = 0;
+    thumbQueue.length = 0;
+    queuedOrActiveThumbs.clear();
+    inflightHydrations.clear();
     if (progressFrame && typeof globalThis.cancelAnimationFrame === 'function') {
       globalThis.cancelAnimationFrame(progressFrame);
     }
@@ -1359,8 +1717,8 @@ export function createActions({
 
   return {
     init, retryInit, refreshCaps, refreshModels, setSettings, addFiles, removeItem, clearQueue, selectItem, setItemForce,
-    startProcessing, retryItem, retryOnWasm, cancelRun, downloadModel, cancelDownload, dismissDownloadError, deleteModel, clearCache,
-    importModels, selectModel, setMirror, downloadItem, copyItem, downloadZip, saveToFolder, loadSample, probeWebNn, probeAllWebNn,
-    runBenchmark, handleVisibilityChange, dispose,
+    requestThumbnails, startProcessing, retryItem, retryOnWasm, cancelRun, downloadModel, cancelDownload, dismissDownloadError,
+    deleteModel, clearCache, importModels, selectModel, setMirror, downloadItem, copyItem, downloadZip, saveToFolder,
+    loadSample, probeWebNn, probeAllWebNn, runBenchmark, handleVisibilityChange, dispose,
   };
 }
