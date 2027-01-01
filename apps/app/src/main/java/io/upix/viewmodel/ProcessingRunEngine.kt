@@ -1681,11 +1681,26 @@ internal class ProcessingRunEngine(
         checkpointRepository.clearCheckpoint()
         // Collect all ready output/input pairs so the outcome card and queue
         // sheet can browse, preview/compare, and share every image in the batch.
-        val readyOutputPairs = withContext(ioDispatcher) {
-            batchOutputRepository.readyOutputPairs(
-                outputDirectory = outputDirectory,
-                inputs = allImages
-            )
+        // Skip re-querying storage when committed outputs/pairs already cover
+        // every distinct input in this run with URI-form destinations (e.g.
+        // MediaStore or SAF content:// URIs). Raw filesystem paths still fall
+        // back to readyOutputPairs so file:// URIs are normalized consistently.
+        val expectedDistinctInputs = allImages.asSequence().map { it.uri.toString() }.distinct().count()
+        val expectsComparePairs = !(outputDirectory.overwriteOriginal && !outputDirectory.backupOriginal)
+        val allCommittedAreUris = committedOutputs.all { it.contains("://") }
+        val canReuseCommittedOutputs = expectedDistinctInputs > 0 &&
+            committedOutputs.size >= expectedDistinctInputs &&
+            allCommittedAreUris &&
+            (!expectsComparePairs || committedOutputs.all { !committedComparePairs[it].isNullOrBlank() })
+        val readyOutputPairs = if (canReuseCommittedOutputs) {
+            emptyList()
+        } else {
+            withContext(ioDispatcher) {
+                batchOutputRepository.readyOutputPairs(
+                    outputDirectory = outputDirectory,
+                    inputs = allImages
+                )
+            }
         }
         val readyOutputUris = readyOutputPairs.map { it.outputUri }
         val finalOutputUris = when {
