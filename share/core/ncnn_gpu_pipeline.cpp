@@ -613,19 +613,24 @@ bool stage_raw_input_direct(ncnn::VkAllocator* staging_vkallocator, const void* 
     // trailing partial word must stay inside both the allocation and the
     // descriptor range. The pad bytes themselves are never consumed.
     const size_t padded_bytes = (total_bytes + 3u) & ~size_t(3u);
-    ncnn::VkMat staged;
-    staged.create(static_cast<int>(padded_bytes / elemsize), elemsize, 1, staging_vkallocator);
-    if (staged.empty() || staged.data == nullptr || staged.mapped_ptr() == nullptr) {
-        return false;
+    const int expected_w = static_cast<int>(padded_bytes / elemsize);
+    const bool reuse_dst = !dst.empty() && dst.data != nullptr && dst.mapped_ptr() != nullptr && dst.dims == 1 &&
+                           dst.w == expected_w && dst.elemsize == elemsize && dst.elempack == 1 &&
+                           dst.allocator == staging_vkallocator && (dst.refcount == nullptr || *dst.refcount == 1);
+    if (!reuse_dst) {
+        dst.release();
+        dst.create(expected_w, elemsize, 1, staging_vkallocator);
+        if (dst.empty() || dst.data == nullptr || dst.mapped_ptr() == nullptr) {
+            return false;
+        }
     }
-    std::memcpy(staged.mapped_ptr(), bytes, total_bytes);
+    std::memcpy(dst.mapped_ptr(), bytes, total_bytes);
     if (padded_bytes > total_bytes) {
-        std::memset(static_cast<uint8_t*>(staged.mapped_ptr()) + total_bytes, 0, padded_bytes - total_bytes);
+        std::memset(static_cast<uint8_t*>(dst.mapped_ptr()) + total_bytes, 0, padded_bytes - total_bytes);
     }
-    staged.allocator->flush(staged.data);
-    staged.data->access_flags = VK_ACCESS_HOST_WRITE_BIT;
-    staged.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
-    dst = std::move(staged);
+    dst.allocator->flush(dst.data);
+    dst.data->access_flags = VK_ACCESS_HOST_WRITE_BIT;
+    dst.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
     return true;
 }
 
@@ -636,14 +641,23 @@ bool stage_u8_input_direct(ncnn::VkAllocator* staging_vkallocator, const uint8_t
 
 bool stage_raw_input(ncnn::VkCompute& cmd, ncnn::VkAllocator* staging_vkallocator, const void* bytes,
                      size_t total_bytes, size_t elemsize, ncnn::Option& opt, ncnn::VkMat& dst,
-                     std::vector<ncnn::VkMat>& keepalive) {
-    ncnn::VkMat staged;
+                     std::vector<ncnn::VkMat>& keepalive, ncnn::VkMat* reusable_staging) {
+    ncnn::VkMat local_staged;
+    ncnn::VkMat& staged = reusable_staging != nullptr ? *reusable_staging : local_staged;
     if (!stage_raw_input_direct(staging_vkallocator, bytes, total_bytes, elemsize, staged)) {
         return false;
     }
+    const bool reuse_dst = !dst.empty() && dst.data != nullptr && dst.dims == 1 && dst.w == staged.w &&
+                           dst.elemsize == elemsize && dst.elempack == 1 && dst.allocator == opt.blob_vkallocator &&
+                           (dst.refcount == nullptr || *dst.refcount == 1);
+    if (!reuse_dst) {
+        dst = ncnn::VkMat();
+    }
     cmd.record_clone(staged, dst, opt);
-    keepalive.push_back(std::move(staged));
-    return !dst.empty();
+    if (reusable_staging == nullptr) {
+        keepalive.push_back(std::move(local_staged));
+    }
+    return !dst.empty() && dst.data != nullptr;
 }
 
 bool stage_u8_input(ncnn::VkCompute& cmd,
@@ -659,14 +673,17 @@ bool stage_u8_input(ncnn::VkCompute& cmd,
 
 bool stage_raw_input_for_device(ncnn::VkCompute* cmd, ncnn::VkAllocator* staging_vkallocator, const void* bytes,
                                 size_t total_bytes, size_t elemsize, ncnn::Option& opt, ncnn::VkMat& dst,
-                                std::vector<ncnn::VkMat>* keepalive, bool use_direct_staging) {
+                                std::vector<ncnn::VkMat>* keepalive, bool use_direct_staging,
+                                ncnn::VkMat* reusable_staging) {
     if (use_direct_staging) {
         return stage_raw_input_direct(staging_vkallocator, bytes, total_bytes, elemsize, dst);
     }
-    if (cmd == nullptr || keepalive == nullptr) {
+    if (cmd == nullptr || (reusable_staging == nullptr && keepalive == nullptr)) {
         return false;
     }
-    return stage_raw_input(*cmd, staging_vkallocator, bytes, total_bytes, elemsize, opt, dst, *keepalive);
+    std::vector<ncnn::VkMat> unused_keepalive;
+    return stage_raw_input(*cmd, staging_vkallocator, bytes, total_bytes, elemsize, opt, dst,
+                           keepalive != nullptr ? *keepalive : unused_keepalive, reusable_staging);
 }
 
 bool stage_u8_input_for_device(ncnn::VkCompute* cmd, ncnn::VkAllocator* staging_vkallocator, const uint8_t* bytes,
@@ -806,6 +823,15 @@ void replicate_pad_hwc(const float* src, int w, int h, int c, int pad,
 
 namespace detail {
 
+struct FloatPhaseTimingStats {
+    std::atomic<uint64_t> tiles{0};
+    std::atomic<uint64_t> staging_ns{0};
+    std::atomic<uint64_t> record_ns{0};
+    std::atomic<uint64_t> fence_wait_ns{0};
+    std::atomic<uint64_t> output_copy_ns{0};
+    std::atomic<uint64_t> reset_ns{0};
+};
+
 struct FloatStreamSlot {
     std::unique_ptr<ncnn::VkCompute> cmd;
     ncnn::VkAllocator* blob_allocator = nullptr;
@@ -815,6 +841,10 @@ struct FloatStreamSlot {
     std::vector<ncnn::VkMat> staging_keepalive;
     std::vector<ncnn::VkMat> device_keepalive;
     ncnn::VkMat pending_out_staging;
+    ncnn::VkMat reusable_in_staging;
+    ncnn::VkMat reusable_in_hwc;
+    ncnn::VkMat reusable_in_chw;
+    ncnn::VkMat reusable_out_hwc;
     ncnn::VkMat reusable_out_staging;
     float* pending_output = nullptr;
     size_t pending_out_bytes = 0;
@@ -825,6 +855,7 @@ struct FloatStreamSlot {
     // worker thread before any VkCompute or VkMat in this slot is destroyed.
     SlotSubmitter submitter;
     bool pending = false;
+    bool cleanup_pending = false;
     size_t staging_pass_bytes = 0;
     int last_width = 0;
     int last_height = 0;
@@ -837,7 +868,9 @@ struct FloatStreamState {
     size_t head = 0;
     size_t tail = 0;
     size_t inflight = 0;
+    size_t sync_next_slot = 0;
     bool stalled = false;
+    FloatPhaseTimingStats phase_timing;
 };
 
 void FloatStreamStateDeleter::operator()(FloatStreamState* ptr) const noexcept {
@@ -888,13 +921,73 @@ bool ensure_slot_allocators(ncnn::VulkanDevice* vkdev, detail::FloatStreamSlot& 
     return slot.blob_allocator != nullptr && slot.staging_allocator != nullptr;
 }
 
+bool float_phase_timing_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* raw = std::getenv("UPIX_GPU_FLOAT_PHASE_TIMING");
+        return raw != nullptr && raw[0] == '1' && raw[1] == '\0';
+    }();
+    return enabled;
+}
+
+void log_and_reset_float_phase_timing(detail::FloatPhaseTimingStats& stats, const char* reason) {
+    const uint64_t tiles = stats.tiles.exchange(0, std::memory_order_acq_rel);
+    if (tiles == 0) {
+        return;
+    }
+    const uint64_t staging_ns = stats.staging_ns.exchange(0, std::memory_order_acq_rel);
+    const uint64_t record_ns = stats.record_ns.exchange(0, std::memory_order_acq_rel);
+    const uint64_t fence_ns = stats.fence_wait_ns.exchange(0, std::memory_order_acq_rel);
+    const uint64_t copy_ns = stats.output_copy_ns.exchange(0, std::memory_order_acq_rel);
+    const uint64_t reset_ns = stats.reset_ns.exchange(0, std::memory_order_acq_rel);
+    const double denom = static_cast<double>(tiles) * 1e6;
+    LOG_INFO("Engine",
+             "Vulkan float phase timing ({}, {} tiles): staging={:.3f}ms record={:.3f}ms fence_wait={:.3f}ms "
+             "output_copy={:.3f}ms deferred_reset={:.3f}ms",
+             reason, tiles, static_cast<double>(staging_ns) / denom, static_cast<double>(record_ns) / denom,
+             static_cast<double>(fence_ns) / denom, static_cast<double>(copy_ns) / denom,
+             static_cast<double>(reset_ns) / denom);
+}
+
+ncnn::VkMat take_vkmat(ncnn::VkMat& src) {
+    ncnn::VkMat out = src;
+    src.release();
+    return out;
+}
+
+void clear_slot_reusable_staging_mats(detail::FloatStreamSlot& slot) {
+    slot.reusable_in_staging = ncnn::VkMat();
+    slot.reusable_out_staging = ncnn::VkMat();
+}
+
+void clear_slot_reusable_device_mats(detail::FloatStreamSlot& slot) {
+    slot.reusable_in_hwc = ncnn::VkMat();
+    slot.reusable_in_chw = ncnn::VkMat();
+    slot.reusable_out_hwc = ncnn::VkMat();
+}
+
+void clear_slot_all_reusable_mats(detail::FloatStreamSlot& slot) {
+    clear_slot_reusable_staging_mats(slot);
+    clear_slot_reusable_device_mats(slot);
+}
+
+void wait_slot_cleanup_noexcept(detail::FloatStreamSlot& slot) noexcept {
+    if (!slot.cleanup_pending) {
+        return;
+    }
+    try {
+        (void)slot.submitter.wait_inflight();
+    } catch (...) {
+    }
+    slot.cleanup_pending = false;
+}
+
 void quiescent_cleanup_slot_allocators(detail::FloatStreamSlot& slot, bool force_clear_staging = false,
                                        bool force_trim_blob = false) {
     if (force_clear_staging) {
         slot.staging_needs_clear = true;
     }
     if (slot.staging_needs_clear) {
-        slot.reusable_out_staging = ncnn::VkMat();
+        clear_slot_reusable_staging_mats(slot);
         if (slot.staging_allocator != nullptr) {
             slot.staging_allocator->clear();
         }
@@ -902,16 +995,19 @@ void quiescent_cleanup_slot_allocators(detail::FloatStreamSlot& slot, bool force
     }
     if (slot.blob_pass_active && slot.blob_allocator != nullptr) {
         if (force_trim_blob || !detail::is_budgeted_blob_allocator_within_high_watermark(slot.blob_allocator)) {
+            clear_slot_reusable_device_mats(slot);
             detail::end_budgeted_blob_pass(slot.blob_allocator);
             detail::trim_budgeted_blob_allocator(slot.blob_allocator);
             slot.blob_pass_active = false;
         }
+    } else if (force_trim_blob) {
+        clear_slot_reusable_device_mats(slot);
     }
 }
 
 void release_slot_allocators(ncnn::VulkanDevice* vkdev, detail::FloatStreamSlot& slot) {
     slot.pending_out_staging = ncnn::VkMat();
-    slot.reusable_out_staging = ncnn::VkMat();
+    clear_slot_all_reusable_mats(slot);
     slot.pending_output = nullptr;
     slot.pending_out_bytes = 0;
     slot.pending_use_direct_staging = false;
@@ -956,8 +1052,12 @@ void NCNNEngineImpl::teardown_float_stream_state() {
     // releasing only non-pending slots and resetting float_stream_ is safe.
     for (auto& slot : float_stream_->slots) {
         if (!slot.pending) {
+            wait_slot_cleanup_noexcept(slot);
             release_slot_allocators(vkdev_, slot);
         }
+    }
+    if (float_phase_timing_enabled()) {
+        log_and_reset_float_phase_timing(float_stream_->phase_timing, "teardown");
     }
     float_stream_.reset();
 }
@@ -969,11 +1069,65 @@ size_t NCNNEngineImpl::float_stream_depth() const {
     return 1;
 }
 
+const void* NCNNEngineImpl::float_stream_reusable_in_staging_ptr(size_t slot_idx) const noexcept {
+    if (!float_stream_ || slot_idx >= 2) {
+        return nullptr;
+    }
+    auto& slot = float_stream_->slots[slot_idx];
+    wait_slot_cleanup_noexcept(slot);
+    const auto& mat = slot.reusable_in_staging;
+    if (mat.empty() || mat.data == nullptr) {
+        return nullptr;
+    }
+    return mat.mapped_ptr();
+}
+
+const void* NCNNEngineImpl::float_stream_reusable_in_hwc_data(size_t slot_idx) const noexcept {
+    if (!float_stream_ || slot_idx >= 2) {
+        return nullptr;
+    }
+    auto& slot = float_stream_->slots[slot_idx];
+    wait_slot_cleanup_noexcept(slot);
+    const auto& mat = slot.reusable_in_hwc;
+    if (mat.empty() || mat.data == nullptr) {
+        return nullptr;
+    }
+    return static_cast<const void*>(mat.data);
+}
+
+const void* NCNNEngineImpl::float_stream_reusable_in_chw_data(size_t slot_idx) const noexcept {
+    if (!float_stream_ || slot_idx >= 2) {
+        return nullptr;
+    }
+    auto& slot = float_stream_->slots[slot_idx];
+    wait_slot_cleanup_noexcept(slot);
+    const auto& mat = slot.reusable_in_chw;
+    if (mat.empty() || mat.data == nullptr) {
+        return nullptr;
+    }
+    return static_cast<const void*>(mat.data);
+}
+
+const void* NCNNEngineImpl::float_stream_reusable_out_hwc_data(size_t slot_idx) const noexcept {
+    if (!float_stream_ || slot_idx >= 2) {
+        return nullptr;
+    }
+    auto& slot = float_stream_->slots[slot_idx];
+    wait_slot_cleanup_noexcept(slot);
+    const auto& mat = slot.reusable_out_hwc;
+    if (mat.empty() || mat.data == nullptr) {
+        return nullptr;
+    }
+    return static_cast<const void*>(mat.data);
+}
+
 const void* NCNNEngineImpl::float_stream_reusable_out_staging_ptr(size_t slot_idx) const noexcept {
     if (!float_stream_ || slot_idx >= 2) {
         return nullptr;
     }
-    const auto& mat = float_stream_->slots[slot_idx].reusable_out_staging;
+    auto& slot = float_stream_->slots[slot_idx];
+    wait_slot_cleanup_noexcept(slot);
+    const auto& mat = slot.reusable_out_staging;
     if (mat.empty() || mat.data == nullptr) {
         return nullptr;
     }
@@ -984,7 +1138,9 @@ bool NCNNEngineImpl::float_stream_blob_pass_active(size_t slot_idx) const noexce
     if (!float_stream_ || slot_idx >= 2) {
         return false;
     }
-    return float_stream_->slots[slot_idx].blob_pass_active;
+    auto& slot = float_stream_->slots[slot_idx];
+    wait_slot_cleanup_noexcept(slot);
+    return slot.blob_pass_active;
 }
 
 namespace {
@@ -1030,21 +1186,26 @@ void abandon_stalled_float_stream(ncnn::VulkanDevice* vkdev, detail::FloatStream
         std::vector<ncnn::VkMat> mats;
     };
     auto* leaked = new StalledFloatStreamContext();
+    auto leak_mat = [leaked](ncnn::VkMat& mat) {
+        if (!mat.empty()) {
+            leaked->mats.push_back(std::move(mat));
+        }
+        mat = ncnn::VkMat();
+    };
     for (auto& s : stream.slots) {
-        if (s.pending) {
+        if (s.pending || s.cleanup_pending) {
             s.pending = false;
+            s.cleanup_pending = false;
             s.submitter.abandon_and_leak();
             if (s.cmd) {
                 leaked->cmds.push_back(std::move(s.cmd));
             }
-            if (!s.pending_out_staging.empty()) {
-                leaked->mats.push_back(std::move(s.pending_out_staging));
-            }
-            if (!s.reusable_out_staging.empty()) {
-                leaked->mats.push_back(std::move(s.reusable_out_staging));
-            }
-            s.pending_out_staging = ncnn::VkMat();
-            s.reusable_out_staging = ncnn::VkMat();
+            leak_mat(s.pending_out_staging);
+            leak_mat(s.reusable_in_staging);
+            leak_mat(s.reusable_in_hwc);
+            leak_mat(s.reusable_in_chw);
+            leak_mat(s.reusable_out_hwc);
+            leak_mat(s.reusable_out_staging);
             s.pending_output = nullptr;
             s.pending_out_bytes = 0;
             s.pending_use_direct_staging = false;
@@ -1074,6 +1235,20 @@ void abandon_stalled_float_stream(ncnn::VulkanDevice* vkdev, detail::FloatStream
     stream.stalled = true;
 }
 
+auto finish_deferred_slot_cleanup(ncnn::VulkanDevice* vkdev, detail::FloatStreamState& stream,
+                                  detail::FloatStreamSlot& slot) -> std::expected<void, EngineError> {
+    if (!slot.cleanup_pending) {
+        return {};
+    }
+    auto wait_res = slot.submitter.wait_inflight();
+    if (!wait_res.has_value()) {
+        abandon_stalled_float_stream(vkdev, stream);
+        return std::unexpected(wait_res.error());
+    }
+    slot.cleanup_pending = false;
+    return {};
+}
+
 struct FloatSlotCleanupGuard {
     const NCNNEngineImpl* self = nullptr;
     void (NCNNEngineImpl::*invalidate_cache)() const = nullptr;
@@ -1084,7 +1259,7 @@ struct FloatSlotCleanupGuard {
         if (!committed) {
             slot_ptr->cmd.reset();
             slot_ptr->pending_out_staging = ncnn::VkMat();
-            slot_ptr->reusable_out_staging = ncnn::VkMat();
+            clear_slot_all_reusable_mats(*slot_ptr);
             slot_ptr->pending_output = nullptr;
             slot_ptr->pending_out_bytes = 0;
             slot_ptr->pending_use_direct_staging = false;
@@ -1186,19 +1361,36 @@ auto NCNNEngineImpl::record_whole_image_vulkan_layout(
     FloatSlotCleanupGuard record_cleanup{this, &NCNNEngineImpl::invalidate_heap_budget_cache, &slot};
 
     const bool use_direct_staging = detail::should_use_direct_staging_shaders(vkdev_->info);
+    const bool phase_timing = float_phase_timing_enabled();
+    const auto stage_start = phase_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     ncnn::VkCompute& cmd = *slot.cmd;
-    ncnn::VkMat in_hwc;
-    const bool staged_in =
-        detail::stage_raw_input_for_device(&cmd, slot.staging_allocator, stage_input, stage_total * sizeof(float), 4u,
-                                           opt, in_hwc, &slot.staging_keepalive, use_direct_staging);
+    ncnn::VkMat in_hwc = use_direct_staging ? take_vkmat(slot.reusable_in_staging) : take_vkmat(slot.reusable_in_hwc);
+    const bool staged_in = detail::stage_raw_input_for_device(
+        &cmd, slot.staging_allocator, stage_input, stage_total * sizeof(float), 4u, opt, in_hwc,
+        &slot.staging_keepalive, use_direct_staging, use_direct_staging ? nullptr : &slot.reusable_in_staging);
     if (!staged_in) {
         return std::unexpected(EngineError{config.input_stage_error_code, config.input_stage_error_message});
     }
+    const auto record_start = phase_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const uint64_t staging_ns =
+        phase_timing
+            ? static_cast<uint64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(record_start - stage_start).count())
+            : 0u;
 
     const size_t in_elemsize = opt.use_fp16_storage ? 2u : 4u;
     ncnn::VkMat in_gpu_chw;
-    in_gpu_chw.create(net_in_w, net_in_h, channels, in_elemsize, 1, slot.blob_allocator);
+    if (!slot.reusable_in_chw.empty() && slot.reusable_in_chw.data != nullptr && slot.reusable_in_chw.dims == 3 &&
+        slot.reusable_in_chw.w == net_in_w && slot.reusable_in_chw.h == net_in_h &&
+        slot.reusable_in_chw.c == channels && slot.reusable_in_chw.elemsize == in_elemsize &&
+        slot.reusable_in_chw.elempack == 1 && slot.reusable_in_chw.allocator == slot.blob_allocator &&
+        (slot.reusable_in_chw.refcount == nullptr || *slot.reusable_in_chw.refcount == 1)) {
+        in_gpu_chw = take_vkmat(slot.reusable_in_chw);
+    } else {
+        slot.reusable_in_chw = ncnn::VkMat();
+        in_gpu_chw.create(net_in_w, net_in_h, channels, in_elemsize, 1, slot.blob_allocator);
+    }
     if (auto oom = detail::check_vkmat_allocated(in_gpu_chw, config.net_input_label)) {
         return std::unexpected(*oom);
     }
@@ -1215,9 +1407,9 @@ auto NCNNEngineImpl::record_whole_image_vulkan_layout(
         detail::record_hwc_to_chw(cmd, preproc_hwc_to_chw_.get(), in_hwc, in_gpu_chw, net_in_w, net_in_h, channels);
     }
     if (use_direct_staging) {
-        slot.staging_keepalive.push_back(std::move(in_hwc));
+        slot.reusable_in_staging = take_vkmat(in_hwc);
     } else {
-        slot.device_keepalive.push_back(std::move(in_hwc));
+        slot.reusable_in_hwc = take_vkmat(in_hwc);
     }
 
     if (cancel_flag) {
@@ -1242,7 +1434,16 @@ auto NCNNEngineImpl::record_whole_image_vulkan_layout(
 
     if (use_direct_staging) {
         ncnn::VkMat out_staging_hwc;
-        out_staging_hwc.create(static_cast<int>(out_total), 4u, 1, slot.staging_allocator);
+        if (!slot.reusable_out_staging.empty() && slot.reusable_out_staging.data != nullptr &&
+            slot.reusable_out_staging.mapped_ptr() != nullptr && slot.reusable_out_staging.dims == 1 &&
+            slot.reusable_out_staging.w == static_cast<int>(out_total) && slot.reusable_out_staging.elemsize == 4u &&
+            slot.reusable_out_staging.elempack == 1 && slot.reusable_out_staging.allocator == slot.staging_allocator &&
+            (slot.reusable_out_staging.refcount == nullptr || *slot.reusable_out_staging.refcount == 1)) {
+            out_staging_hwc = take_vkmat(slot.reusable_out_staging);
+        } else {
+            slot.reusable_out_staging = ncnn::VkMat();
+            out_staging_hwc.create(static_cast<int>(out_total), 4u, 1, slot.staging_allocator);
+        }
         if (auto oom = detail::check_vkmat_allocated(out_staging_hwc, config.output_staging_label)) {
             return std::unexpected(*oom);
         }
@@ -1257,18 +1458,21 @@ auto NCNNEngineImpl::record_whole_image_vulkan_layout(
             return std::unexpected(EngineError{3, "Processing cancelled"});
         }
 
-        if (config.async_mode) {
-            slot.pending_out_staging = std::move(out_staging_hwc);
-            slot.pending_output = output;
-            slot.pending_out_bytes = out_total * sizeof(float);
-            slot.pending_use_direct_staging = true;
-        } else {
-            slot.staging_keepalive.push_back(std::move(out_staging_hwc));
-        }
-        slot.device_keepalive.reserve(slot.device_keepalive.size() + 2);
+        slot.pending_out_staging = take_vkmat(out_staging_hwc);
+        slot.pending_output = output;
+        slot.pending_out_bytes = out_total * sizeof(float);
+        slot.pending_use_direct_staging = true;
     } else {
         ncnn::VkMat out_gpu_hwc;
-        out_gpu_hwc.create(static_cast<int>(out_total), 4u, slot.blob_allocator);
+        if (!slot.reusable_out_hwc.empty() && slot.reusable_out_hwc.data != nullptr && slot.reusable_out_hwc.dims == 1 &&
+            slot.reusable_out_hwc.w == static_cast<int>(out_total) && slot.reusable_out_hwc.elemsize == 4u &&
+            slot.reusable_out_hwc.elempack == 1 && slot.reusable_out_hwc.allocator == slot.blob_allocator &&
+            (slot.reusable_out_hwc.refcount == nullptr || *slot.reusable_out_hwc.refcount == 1)) {
+            out_gpu_hwc = take_vkmat(slot.reusable_out_hwc);
+        } else {
+            slot.reusable_out_hwc = ncnn::VkMat();
+            out_gpu_hwc.create(static_cast<int>(out_total), 4u, 1, slot.blob_allocator);
+        }
         if (auto oom = detail::check_vkmat_allocated(out_gpu_hwc, config.output_staging_label)) {
             return std::unexpected(*oom);
         }
@@ -1288,8 +1492,9 @@ auto NCNNEngineImpl::record_whole_image_vulkan_layout(
         if (!slot.reusable_out_staging.empty() && slot.reusable_out_staging.data != nullptr &&
             slot.reusable_out_staging.mapped_ptr() != nullptr && slot.reusable_out_staging.dims == 1 &&
             slot.reusable_out_staging.w == static_cast<int>(out_total) && slot.reusable_out_staging.elemsize == 4u &&
-            slot.reusable_out_staging.elempack == 1 && slot.reusable_out_staging.allocator == slot.staging_allocator) {
-            out_staging_hwc = std::move(slot.reusable_out_staging);
+            slot.reusable_out_staging.elempack == 1 && slot.reusable_out_staging.allocator == slot.staging_allocator &&
+            (slot.reusable_out_staging.refcount == nullptr || *slot.reusable_out_staging.refcount == 1)) {
+            out_staging_hwc = take_vkmat(slot.reusable_out_staging);
         } else {
             slot.reusable_out_staging = ncnn::VkMat();
             out_staging_hwc.create(static_cast<int>(out_total), 4u, 1, slot.staging_allocator);
@@ -1311,16 +1516,14 @@ auto NCNNEngineImpl::record_whole_image_vulkan_layout(
             return std::unexpected(EngineError{kErrOutOfMemory, config.output_map_error_message});
         }
 
-        slot.pending_out_staging = std::move(out_staging_hwc);
+        slot.pending_out_staging = take_vkmat(out_staging_hwc);
         slot.pending_output = output;
         slot.pending_out_bytes = out_total * sizeof(float);
         slot.pending_use_direct_staging = false;
-
-        slot.device_keepalive.reserve(slot.device_keepalive.size() + 3);
-        slot.device_keepalive.push_back(std::move(out_gpu_hwc));
+        slot.reusable_out_hwc = take_vkmat(out_gpu_hwc);
     }
 
-    slot.device_keepalive.push_back(std::move(in_gpu_chw));
+    slot.reusable_in_chw = take_vkmat(in_gpu_chw);
     slot.device_keepalive.push_back(std::move(out_gpu));
     slot.last_width = width;
     slot.last_height = height;
@@ -1328,12 +1531,21 @@ auto NCNNEngineImpl::record_whole_image_vulkan_layout(
     slot.has_last_dims = true;
     slot.pending_dims_changed = dims_changed;
 
+    const uint64_t record_ns =
+        phase_timing
+            ? static_cast<uint64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - record_start)
+                      .count())
+            : 0u;
+
     record_cleanup.committed = true;
     return detail::RecordedWholeImagePass{
         .use_direct_staging = use_direct_staging,
         .dims_changed = dims_changed,
         .stage_total = stage_total,
         .out_total = out_total,
+        .staging_ns = staging_ns,
+        .record_ns = record_ns,
     };
 }
 
@@ -1371,7 +1583,12 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* o
         float_stream_.reset(new detail::FloatStreamState());
     }
 
-    detail::FloatStreamSlot& slot = float_stream_->slots[0];
+    const size_t slot_idx = float_stream_->sync_next_slot;
+    detail::FloatStreamSlot& slot = float_stream_->slots[slot_idx];
+    if (auto cleaned = finish_deferred_slot_cleanup(vkdev_, *float_stream_, slot); !cleaned.has_value()) {
+        return cleaned;
+    }
+
     static constexpr detail::WholeImageRecordConfig kSyncRecordConfig{
         .async_mode = false,
         .input_stage_error_code = 14,
@@ -1391,6 +1608,9 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* o
 
     FloatSlotCleanupGuard pass_cleanup{this, &NCNNEngineImpl::invalidate_heap_budget_cache, &slot};
 
+    const bool phase_timing = float_phase_timing_enabled();
+    const auto fence_start = phase_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
     ncnn::VkCompute& cmd = *slot.cmd;
     const int ret = cmd.submit_and_wait();
     if (ret != 0) {
@@ -1398,43 +1618,69 @@ auto NCNNEngineImpl::process_vulkan_with_gpu_layout(const float* input, float* o
                                            /*transient_gpu=*/true});
     }
 
+    const auto copy_start = phase_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
     const size_t pass_staging_bytes = (recorded->stage_total + recorded->out_total) * sizeof(float);
     const size_t staging_cap = detail::gpu_staging_retention_budget_bytes();
     const bool retain_staging = staging_cap > 0 && pass_staging_bytes <= staging_cap;
 
-    if (recorded->use_direct_staging) {
-        ncnn::VkMat& completed_out_staging = slot.staging_keepalive.back();
-        completed_out_staging.allocator->invalidate(completed_out_staging.data);
-        std::memcpy(output, completed_out_staging.mapped_ptr(), recorded->out_total * sizeof(float));
-        completed_out_staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
-        completed_out_staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
-    } else if (!slot.pending_out_staging.empty()) {
+    if (!slot.pending_out_staging.empty()) {
         slot.pending_out_staging.allocator->invalidate(slot.pending_out_staging.data);
         std::memcpy(output, slot.pending_out_staging.mapped_ptr(), recorded->out_total * sizeof(float));
         slot.pending_out_staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
         slot.pending_out_staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
-        if (retain_staging) {
-            slot.reusable_out_staging = std::move(slot.pending_out_staging);
+    }
+
+    if (phase_timing) {
+        const auto copy_end = std::chrono::steady_clock::now();
+        auto& stats = float_stream_->phase_timing;
+        stats.tiles.fetch_add(1, std::memory_order_relaxed);
+        stats.staging_ns.fetch_add(recorded->staging_ns, std::memory_order_relaxed);
+        stats.record_ns.fetch_add(recorded->record_ns, std::memory_order_relaxed);
+        stats.fence_wait_ns.fetch_add(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(copy_start - fence_start).count()),
+            std::memory_order_relaxed);
+        stats.output_copy_ns.fetch_add(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(copy_end - copy_start).count()),
+            std::memory_order_relaxed);
+    }
+
+    const bool dims_changed = recorded->dims_changed;
+    detail::FloatPhaseTimingStats* timing_stats = phase_timing ? &float_stream_->phase_timing : nullptr;
+    float_stream_->sync_next_slot = (slot_idx + 1) & 1;
+    pass_cleanup.committed = true;
+    slot.cleanup_pending = true;
+    slot.submitter.submit_async_fn([&slot, retain_staging, dims_changed, timing_stats]() -> int {
+        const auto reset_start =
+            timing_stats != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (retain_staging && !slot.pending_out_staging.empty()) {
+            slot.reusable_out_staging = take_vkmat(slot.pending_out_staging);
         } else {
             slot.pending_out_staging = ncnn::VkMat();
             slot.reusable_out_staging = ncnn::VkMat();
         }
-    }
-    slot.pending_out_staging = ncnn::VkMat();
-    slot.pending_output = nullptr;
-    slot.pending_out_bytes = 0;
-    slot.pending_use_direct_staging = false;
-    slot.pending_dims_changed = false;
+        slot.pending_out_staging = ncnn::VkMat();
+        slot.pending_output = nullptr;
+        slot.pending_out_bytes = 0;
+        slot.pending_use_direct_staging = false;
+        slot.pending_dims_changed = false;
 
-    slot.staging_keepalive.clear();
-    slot.device_keepalive.clear();
-    if (cmd.reset() != 0) {
-        slot.cmd.reset();
-    }
-
-    quiescent_cleanup_slot_allocators(slot, /*force_clear_staging=*/!retain_staging,
-                                      /*force_trim_blob=*/recorded->dims_changed);
-    pass_cleanup.committed = true;
+        slot.staging_keepalive.clear();
+        slot.device_keepalive.clear();
+        if (slot.cmd && slot.cmd->reset() != 0) {
+            slot.cmd.reset();
+        }
+        quiescent_cleanup_slot_allocators(slot, /*force_clear_staging=*/!retain_staging,
+                                          /*force_trim_blob=*/dims_changed);
+        if (timing_stats != nullptr) {
+            const auto reset_end = std::chrono::steady_clock::now();
+            timing_stats->reset_ns.fetch_add(
+                static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(reset_end - reset_start).count()),
+                std::memory_order_relaxed);
+        }
+        return 0;
+    });
 
     return {};
 }
@@ -1482,6 +1728,9 @@ auto NCNNEngineImpl::submit_float_async(const float* input, float* output, int w
 
     const size_t slot_idx = stream.tail;
     detail::FloatStreamSlot& slot = stream.slots[slot_idx];
+    if (auto cleaned = finish_deferred_slot_cleanup(vkdev_, stream, slot); !cleaned.has_value()) {
+        return cleaned;
+    }
     static constexpr detail::WholeImageRecordConfig kAsyncRecordConfig{
         .async_mode = true,
         .input_stage_error_code = kErrOutOfMemory,
@@ -1568,8 +1817,8 @@ auto NCNNEngineImpl::await_next_float() -> std::expected<void, EngineError> {
         std::memcpy(slot.pending_output, slot.pending_out_staging.mapped_ptr(), slot.pending_out_bytes);
         slot.pending_out_staging.data->access_flags = VK_ACCESS_HOST_READ_BIT;
         slot.pending_out_staging.data->stage_flags = VK_PIPELINE_STAGE_HOST_BIT;
-        if (retain_staging && !slot.pending_use_direct_staging) {
-            slot.reusable_out_staging = std::move(slot.pending_out_staging);
+        if (retain_staging) {
+            slot.reusable_out_staging = take_vkmat(slot.pending_out_staging);
         }
     }
     slot.pending_out_staging = ncnn::VkMat();
@@ -1581,7 +1830,7 @@ auto NCNNEngineImpl::await_next_float() -> std::expected<void, EngineError> {
 
     if (submit_ret != 0) {
         slot.cmd.reset();
-        slot.reusable_out_staging = ncnn::VkMat();
+        clear_slot_all_reusable_mats(slot);
         slot.has_last_dims = false;
         invalidate_heap_budget_cache();
         quiescent_cleanup_slot_allocators(slot, /*force_clear_staging=*/true, /*force_trim_blob=*/true);
@@ -1624,10 +1873,17 @@ auto NCNNEngineImpl::flush_float_stream() -> std::expected<void, EngineError> {
     if (!float_stream_->stalled) {
         for (auto& slot : float_stream_->slots) {
             if (!slot.pending) {
+                if (auto cleaned = finish_deferred_slot_cleanup(vkdev_, *float_stream_, slot); !cleaned.has_value()) {
+                    return cleaned;
+                }
                 quiescent_cleanup_slot_allocators(slot, /*force_clear_staging=*/true, /*force_trim_blob=*/true);
                 slot.has_last_dims = false;
             }
         }
+        float_stream_->sync_next_slot = 0;
+    }
+    if (float_phase_timing_enabled()) {
+        log_and_reset_float_phase_timing(float_stream_->phase_timing, "flush");
     }
     if (first_err.has_value()) {
         return std::unexpected(std::move(*first_err));
