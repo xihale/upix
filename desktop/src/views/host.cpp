@@ -15,6 +15,7 @@ float gPageContentH = 0.0f;
 void renderRemotePage(ImDrawList* dl, ImVec2 winSize, UiViewState& ui,
                       upix::gui::AppState& app, const upix::gui::Snapshot& snap) {
     using namespace upix::ui;
+    app.ensureHostInfoLoaded();
     const auto& t = geist::tokens();
     ImFont* sans = ui.fontSans;
     ImFont* sansMed = ui.fontSansMedium ? ui.fontSansMedium : ui.fontSans;

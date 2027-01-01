@@ -115,10 +115,10 @@ inline constexpr const char* kHwcToChwComp = R"(
 
 // HWC fp32 -> CHW fp16-as-u32-words.
 // Dispatch: 1D over ((w * h + 1) / 2, 1, 1), local_size = (256, 1, 1).
-// For RGB (channels == 3) with even cstep: uses 6 KiB workgroup shared memory
-// (512 RGB pixels) to perform coalesced HWC loads and coalesced per-plane fp16
-// stores without 3x input re-reads. Fallback loops over channels for other
-// channel counts or odd cstep.
+// For RGB (channels == 3) and RGBA (channels == 4) with even cstep: uses
+// 8.25 KiB workgroup shared memory (512 pixels) to perform coalesced HWC loads
+// and coalesced per-plane fp16 stores without per-channel input re-reads.
+// Fallback loops over channels for other channel counts or odd cstep.
 layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer src_blob { float src_data[]; };
@@ -132,7 +132,7 @@ layout (push_constant) uniform parameter
     int cstep;
 } p;
 
-shared float s_rgb[16][97];
+shared float s_buf[2112];
 
 void main()
 {
@@ -152,18 +152,42 @@ void main()
             const int block32 = s_idx >> 5;
             const int q3 = int(uint(block32) / 3u);
             const int r3 = block32 - q3 * 3;
-            s_rgb[q3][r3 * 32 + (lid & 31)] = (g_idx < total_floats) ? src_data[g_idx] : 0.0;
+            s_buf[q3 * 97 + r3 * 32 + (lid & 31)] = (g_idx < total_floats) ? src_data[g_idx] : 0.0;
         }
 
         barrier();
 
         if (e0 < plane) {
-            const int hw = lid >> 4;
-            const int s_base = (lid & 15) * 6;
+            const int row = (lid >> 4) * 97 + (lid & 15) * 6;
             const int cstep_words = p.cstep >> 1;
-            dst_data[q] = packHalf2x16(vec2(s_rgb[hw][s_base + 0], s_rgb[hw][s_base + 3]));
-            dst_data[cstep_words + q] = packHalf2x16(vec2(s_rgb[hw][s_base + 1], s_rgb[hw][s_base + 4]));
-            dst_data[2 * cstep_words + q] = packHalf2x16(vec2(s_rgb[hw][s_base + 2], s_rgb[hw][s_base + 5]));
+            dst_data[q] = packHalf2x16(vec2(s_buf[row + 0], s_buf[row + 3]));
+            dst_data[cstep_words + q] = packHalf2x16(vec2(s_buf[row + 1], s_buf[row + 4]));
+            dst_data[2 * cstep_words + q] = packHalf2x16(vec2(s_buf[row + 2], s_buf[row + 5]));
+        }
+        return;
+    }
+
+    if (p.channels == 4 && ((p.cstep & 1) == 0)) {
+        const int lid = int(gl_LocalInvocationID.x);
+        const int wg_px_base = int(gl_WorkGroupID.x) * 512;
+        const int src_wg_base = wg_px_base * 4;
+        const int total_floats = plane * 4;
+
+        for (int i = 0; i < 8; ++i) {
+            const int s_idx = i * 256 + lid;
+            const int g_idx = src_wg_base + s_idx;
+            s_buf[s_idx + (s_idx >> 5)] = (g_idx < total_floats) ? src_data[g_idx] : 0.0;
+        }
+
+        barrier();
+
+        if (e0 < plane) {
+            const int b0 = lid * 8 + (lid >> 2);
+            const int cstep_words = p.cstep >> 1;
+            dst_data[q] = packHalf2x16(vec2(s_buf[b0 + 0], s_buf[b0 + 4]));
+            dst_data[cstep_words + q] = packHalf2x16(vec2(s_buf[b0 + 1], s_buf[b0 + 5]));
+            dst_data[2 * cstep_words + q] = packHalf2x16(vec2(s_buf[b0 + 2], s_buf[b0 + 6]));
+            dst_data[3 * cstep_words + q] = packHalf2x16(vec2(s_buf[b0 + 3], s_buf[b0 + 7]));
         }
         return;
     }
@@ -513,8 +537,7 @@ layout (local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 layout (binding = 0) readonly buffer src_blob { float src_data[]; };
 layout (binding = 1) writeonly buffer dst_blob { uint dst_data[]; };
 )" UPIX_GLSL_CROP_PUSH_CONSTANTS UPIX_GLSL_MAP_COORD UPIX_GLSL_INV_DIHEDRAL UPIX_GLSL_CROP_INDEX_HELPERS R"(
-shared float crop_tile[32][33];
-shared float s_row[8][264];
+shared uint s_buf[2112];
 
 void main()
 {
@@ -523,34 +546,51 @@ void main()
     const int dst_h = swap_wh ? p.tile_w : p.tile_h;
     const int cstep_words = p.dst_cstep >> 1;
 
-    if (swap_wh && (dst_w & 1) == 0 && p.channels <= 4) {
+    if (swap_wh && (dst_w & 1) == 0 && p.channels >= 1 && p.channels <= 4) {
         const CropTransposeIndex ti = make_crop_transpose_index();
 
-        for (int c = 0; c < p.channels; ++c) {
-            for (int i = 0; i < 32; i += 8) {
-                const int dx_local = ti.ly + i;
-                const int dx = ti.dx_base + dx_local;
-                if (dx < dst_w && ti.dy_in < dst_h) {
-                    const int ty = ti.flip_ty ? (p.tile_h - 1 - dx) : dx;
-                    const int sy = map_coord(ty, p.tile_y, p.src_h);
-                    crop_tile[ti.dy_local_in][dx_local] =
-                        src_data[(sy * p.src_w + ti.sx_in) * p.src_channels + c];
+        for (int i = 0; i < 32; i += 8) {
+            const int dx_local = ti.ly + i;
+            const int dx = ti.dx_base + dx_local;
+            if (dx < dst_w && ti.dy_in < dst_h) {
+                const int ty = ti.flip_ty ? (p.tile_h - 1 - dx) : dx;
+                const int sy = map_coord(ty, p.tile_y, p.src_h);
+                const int base = (sy * p.src_w + ti.sx_in) * p.src_channels;
+                const int idx0 = ti.dy_local_in * 33 + dx_local;
+                const float c0 = src_data[base];
+                const float c1 = (p.channels > 1) ? src_data[base + 1] : 0.0;
+                s_buf[idx0] = packHalf2x16(vec2(c0, c1));
+                if (p.channels > 2) {
+                    const float c2 = src_data[base + 2];
+                    const float c3 = (p.channels > 3) ? src_data[base + 3] : 0.0;
+                    s_buf[1056 + idx0] = packHalf2x16(vec2(c2, c3));
                 }
             }
-            barrier();
+        }
+        barrier();
 
-            for (int i = 0; i < 32; i += 16) {
-                const int dy_local = i + ti.ly * 2 + ti.dy_half;
-                const int dy = ti.dy_base + dy_local;
-                const int dx0 = ti.dx_base + ti.pair_x * 2;
-                if (dy < dst_h && dx0 < dst_w) {
-                    const float v0 = crop_tile[dy_local][ti.pair_x * 2];
-                    const float v1 = crop_tile[dy_local][ti.pair_x * 2 + 1];
-                    const int word_base = (dy * dst_w + dx0) >> 1;
-                    dst_data[c * cstep_words + word_base] = packHalf2x16(vec2(v0, v1));
+        for (int i = 0; i < 32; i += 16) {
+            const int dy_local = i + ti.ly * 2 + ti.dy_half;
+            const int dy = ti.dy_base + dy_local;
+            const int dx0 = ti.dx_base + ti.pair_x * 2;
+            if (dy < dst_h && dx0 < dst_w) {
+                const int word_base = (dy * dst_w + dx0) >> 1;
+                const int idx0 = dy_local * 33 + ti.pair_x * 2;
+                const uint p0_01 = s_buf[idx0];
+                const uint p1_01 = s_buf[idx0 + 1];
+                dst_data[word_base] = (p0_01 & 0xFFFFu) | ((p1_01 & 0xFFFFu) << 16);
+                if (p.channels > 1) {
+                    dst_data[cstep_words + word_base] = (p0_01 >> 16) | (p1_01 & 0xFFFF0000u);
+                }
+                if (p.channels > 2) {
+                    const uint p0_23 = s_buf[1056 + idx0];
+                    const uint p1_23 = s_buf[1056 + idx0 + 1];
+                    dst_data[2 * cstep_words + word_base] = (p0_23 & 0xFFFFu) | ((p1_23 & 0xFFFFu) << 16);
+                    if (p.channels > 3) {
+                        dst_data[3 * cstep_words + word_base] = (p0_23 >> 16) | (p1_23 & 0xFFFF0000u);
+                    }
                 }
             }
-            barrier();
         }
         return;
     }
@@ -568,6 +608,7 @@ void main()
             const int ly = int(gl_LocalInvocationID.y);
             const int dy = int(gl_GlobalInvocationID.y);
             const bool flip_y = (p.transform_id == 2 || p.transform_id == 6);
+            const int row_off = ly * 264;
 
             if (dy < dst_h) {
                 const int ty = flip_y ? (dst_h - 1 - dy) : dy;
@@ -579,13 +620,15 @@ void main()
                         for (int chunk = 0; chunk < 3; ++chunk) {
                             const int col = chunk * 32 + lx;
                             const int f = h_idx * 96 + col;
-                            s_row[ly][h_idx * 97 + col] = (f < row_floats) ? src_data[row_float_start + f] : 0.0;
+                            s_buf[row_off + h_idx * 97 + col] =
+                                floatBitsToUint((f < row_floats) ? src_data[row_float_start + f] : 0.0);
                         }
                     }
                 } else {
                     for (int chunk = 0; chunk < 8; ++chunk) {
                         const int f = chunk * 32 + lx;
-                        s_row[ly][chunk * 33 + lx] = (f < row_floats) ? src_data[row_float_start + f] : 0.0;
+                        s_buf[row_off + chunk * 33 + lx] =
+                            floatBitsToUint((f < row_floats) ? src_data[row_float_start + f] : 0.0);
                     }
                 }
             }
@@ -597,19 +640,19 @@ void main()
                 const int word_base = (dy * dst_w + x0) >> 1;
                 if (p.src_channels == 3) {
                     const int hw = rel_px >> 5;
-                    const int s_base = hw * 97 + (rel_px & 31) * 3;
+                    const int s_base = row_off + hw * 97 + (rel_px & 31) * 3;
                     for (int c = 0; c < p.channels; ++c) {
-                        const float vA = s_row[ly][s_base + c];
-                        const float vB = s_row[ly][s_base + 3 + c];
+                        const float vA = uintBitsToFloat(s_buf[s_base + c]);
+                        const float vB = uintBitsToFloat(s_buf[s_base + 3 + c]);
                         dst_data[c * cstep_words + word_base] =
                             flip_x ? packHalf2x16(vec2(vB, vA)) : packHalf2x16(vec2(vA, vB));
                     }
                 } else {
                     const int f0 = rel_px * 4;
-                    const int s_base = f0 + (f0 >> 5);
+                    const int s_base = row_off + f0 + (f0 >> 5);
                     for (int c = 0; c < p.channels; ++c) {
-                        const float vA = s_row[ly][s_base + c];
-                        const float vB = s_row[ly][s_base + 4 + c];
+                        const float vA = uintBitsToFloat(s_buf[s_base + c]);
+                        const float vB = uintBitsToFloat(s_buf[s_base + 4 + c]);
                         dst_data[c * cstep_words + word_base] =
                             flip_x ? packHalf2x16(vec2(vB, vA)) : packHalf2x16(vec2(vA, vB));
                     }
@@ -893,9 +936,10 @@ inline constexpr const char* kChwToHwcComp = R"(
 
 // CHW fp16-as-u32-words -> HWC fp32.
 // Dispatch: 1D over ((w * h + 1) / 2, 1, 1), local_size = (256, 1, 1).
-// For RGB (channels == 3) with even cstep: unpacks 1 fp16 pair per channel into
-// 6 KiB workgroup shared memory (512 RGB pixels), synchronizes, and performs
-// coalesced HWC float stores. Fallback handles other channel counts or odd cstep.
+// For RGB (channels == 3) and RGBA (channels == 4) with even cstep: unpacks
+// 1 fp16 pair per channel into 8.25 KiB workgroup shared memory (512 pixels),
+// synchronizes, and performs coalesced HWC float stores. Fallback handles
+// other channel counts or odd cstep.
 layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer src_blob { uint src_data[]; };
@@ -909,7 +953,7 @@ layout (push_constant) uniform parameter
     int cstep;
 } p;
 
-shared float s_rgb[16][97];
+shared float s_buf[2112];
 )" UPIX_GLSL_LOAD_HALF R"(
 void main()
 {
@@ -924,14 +968,13 @@ void main()
             const vec2 r = unpackHalf2x16(src_data[q]);
             const vec2 g = unpackHalf2x16(src_data[cstep_words + q]);
             const vec2 b = unpackHalf2x16(src_data[2 * cstep_words + q]);
-            const int hw = lid >> 4;
-            const int s_base = (lid & 15) * 6;
-            s_rgb[hw][s_base + 0] = r.x;
-            s_rgb[hw][s_base + 1] = g.x;
-            s_rgb[hw][s_base + 2] = b.x;
-            s_rgb[hw][s_base + 3] = r.y;
-            s_rgb[hw][s_base + 4] = g.y;
-            s_rgb[hw][s_base + 5] = b.y;
+            const int row = (lid >> 4) * 97 + (lid & 15) * 6;
+            s_buf[row + 0] = r.x;
+            s_buf[row + 1] = g.x;
+            s_buf[row + 2] = b.x;
+            s_buf[row + 3] = r.y;
+            s_buf[row + 4] = g.y;
+            s_buf[row + 5] = b.y;
         }
 
         barrier();
@@ -946,7 +989,41 @@ void main()
                 const int block32 = s_idx >> 5;
                 const int q3 = int(uint(block32) / 3u);
                 const int r3 = block32 - q3 * 3;
-                dst_data[g_idx] = s_rgb[q3][r3 * 32 + (lid & 31)];
+                dst_data[g_idx] = s_buf[q3 * 97 + r3 * 32 + (lid & 31)];
+            }
+        }
+        return;
+    }
+
+    if (p.channels == 4 && ((p.cstep & 1) == 0)) {
+        const int lid = int(gl_LocalInvocationID.x);
+        if (e0 < plane) {
+            const int cstep_words = p.cstep >> 1;
+            const vec2 r = unpackHalf2x16(src_data[q]);
+            const vec2 g = unpackHalf2x16(src_data[cstep_words + q]);
+            const vec2 b = unpackHalf2x16(src_data[2 * cstep_words + q]);
+            const vec2 a = unpackHalf2x16(src_data[3 * cstep_words + q]);
+            const int b0 = lid * 8 + (lid >> 2);
+            s_buf[b0 + 0] = r.x;
+            s_buf[b0 + 1] = g.x;
+            s_buf[b0 + 2] = b.x;
+            s_buf[b0 + 3] = a.x;
+            s_buf[b0 + 4] = r.y;
+            s_buf[b0 + 5] = g.y;
+            s_buf[b0 + 6] = b.y;
+            s_buf[b0 + 7] = a.y;
+        }
+
+        barrier();
+
+        const int wg_px_base = int(gl_WorkGroupID.x) * 512;
+        const int dst_wg_base = wg_px_base * 4;
+        const int total_floats = plane * 4;
+        for (int i = 0; i < 8; ++i) {
+            const int s_idx = i * 256 + lid;
+            const int g_idx = dst_wg_base + s_idx;
+            if (g_idx < total_floats) {
+                dst_data[g_idx] = s_buf[s_idx + (s_idx >> 5)];
             }
         }
         return;
@@ -1217,44 +1294,11 @@ void main()
 }
 )";
 
-inline constexpr const char* kHwcFloatToU8Comp = R"(
-#version 450
-
-// HWC fp32 -> HWC u8-as-u32-words. One invocation owns four consecutive
-// output bytes. Dispatch: 1D over (total+3)/4.
-layout (binding = 0) readonly buffer src_blob { float src_data[]; };
-layout (binding = 1) writeonly buffer dst_blob { uint dst_data[]; };
-
-layout (push_constant) uniform parameter
-{
-    int total;
-} p;
-
-void main()
-{
-    const int q = int(gl_GlobalInvocationID.x);
-    if (p.total <= 0 || uint(q) * 4u >= uint(p.total)) {
-        return;
-    }
-
-    uint word = 0u;
-    for (int j = 3; j >= 0; --j) {
-        const int e = q * 4 + j;
-        if (e >= p.total) {
-            continue;
-        }
-        const float v = clamp(src_data[e] * 255.0, 0.0, 255.0);
-        word |= clamp(uint(floor(v + 0.5)), 0u, 255u) << (j * 8);
-    }
-    dst_data[q] = word;
-}
-)";
-
 inline constexpr const char* kClearComp = R"(
 #version 450
 
-// Fused accumulator + weight zeroing kernel. Clears up to 4 floats of each
-// buffer per invocation in a single compute dispatch.
+// Fused accumulator + weight zeroing kernel. Uses grid-stride loops so
+// adjacent warp lanes store contiguous 4-byte floats in a single dispatch.
 layout (binding = 0) writeonly buffer acc_blob { float acc_data[]; };
 layout (binding = 1) writeonly buffer weight_blob { float weight_data[]; };
 
@@ -1266,18 +1310,20 @@ layout (push_constant) uniform parameter
 
 void main()
 {
-    const int base = int(gl_GlobalInvocationID.x) * 4;
-    if (base < p.acc_total) {
-        acc_data[base] = 0.0;
-        if (base + 1 < p.acc_total) acc_data[base + 1] = 0.0;
-        if (base + 2 < p.acc_total) acc_data[base + 2] = 0.0;
-        if (base + 3 < p.acc_total) acc_data[base + 3] = 0.0;
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+    if (p.acc_total > 0) {
+        const uint acc_n = uint(p.acc_total);
+        for (uint i = gid; i < acc_n; i += stride) {
+            acc_data[i] = 0.0;
+        }
     }
-    if (base < p.weight_total) {
-        weight_data[base] = 0.0;
-        if (base + 1 < p.weight_total) weight_data[base + 1] = 0.0;
-        if (base + 2 < p.weight_total) weight_data[base + 2] = 0.0;
-        if (base + 3 < p.weight_total) weight_data[base + 3] = 0.0;
+    if (p.weight_total > 0) {
+        const uint weight_n = uint(p.weight_total);
+        for (uint i = gid; i < weight_n; i += stride) {
+            weight_data[i] = 0.0;
+        }
     }
 }
 )";
@@ -1670,7 +1716,9 @@ void main()
                     }
                 }
             }
-            barrier();
+            if (c + 1 < p.channels) {
+                barrier();
+            }
         }
         return;
     }
@@ -1748,13 +1796,98 @@ inline constexpr const char* kNormalizeByWeightComp = R"(
 #version 450
 
 // Per-pixel weight normalization over HWC fp32. Dispatch: 1D over
-// (total_pixels, 1, 1), local_size = (256, 1, 1); for RGB (channels == 3),
-// stages 256 inverse weights in shared memory and executes three coalesced
-// 256-float passes over dst_data.
+// (total_pixels, 1, 1), local_size = (256, 1, 1); for RGB (channels == 3) and
+// RGBA (channels == 4), stages 256 inverse weights in shared memory and
+// executes 3 or 4 coalesced 256-float passes over dst_data.
 layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) buffer dst_blob { float dst_data[]; };
 layout (binding = 1) readonly buffer weight_blob { float weight_data[]; };
+
+layout (push_constant) uniform parameter
+{
+    int total_pixels;
+    int channels;
+} p;
+
+shared float s_inv_w[256];
+
+void main()
+{
+    if (p.channels == 3 || p.channels == 4) {
+        const int lid = int(gl_LocalInvocationID.x);
+        const int wg_px_base = int(gl_WorkGroupID.x) * 256;
+        const int px = wg_px_base + lid;
+        float inv_w = 0.0;
+        if (px < p.total_pixels) {
+            const float w = weight_data[px];
+            if (w > 1e-6) {
+                inv_w = 1.0 / w;
+            }
+        }
+        s_inv_w[lid] = inv_w;
+
+        barrier();
+
+        if (p.channels == 3) {
+            const int total_floats = p.total_pixels * 3;
+            const int wg_float_base = wg_px_base * 3;
+            for (int i = 0; i < 3; ++i) {
+                const int f_local = i * 256 + lid;
+                const int g_idx = wg_float_base + f_local;
+                if (g_idx < total_floats) {
+                    const float scale = s_inv_w[int((uint(f_local) * 21846u) >> 16)];
+                    dst_data[g_idx] = (scale > 0.0) ? (dst_data[g_idx] * scale) : 0.0;
+                }
+            }
+        } else {
+            const int total_floats = p.total_pixels * 4;
+            const int wg_float_base = wg_px_base * 4;
+            for (int i = 0; i < 4; ++i) {
+                const int f_local = i * 256 + lid;
+                const int g_idx = wg_float_base + f_local;
+                if (g_idx < total_floats) {
+                    const float scale = s_inv_w[f_local >> 2];
+                    dst_data[g_idx] = (scale > 0.0) ? (dst_data[g_idx] * scale) : 0.0;
+                }
+            }
+        }
+        return;
+    }
+
+    const int gx = int(gl_GlobalInvocationID.x);
+    if (gx >= p.total_pixels)
+        return;
+
+    const float w = weight_data[gx];
+    const int dst_base = gx * p.channels;
+    if (w <= 1e-6) {
+        for (int c = 0; c < p.channels; ++c) {
+            dst_data[dst_base + c] = 0.0;
+        }
+        return;
+    }
+
+    const float inv_w = 1.0 / w;
+    for (int c = 0; c < p.channels; ++c) {
+        dst_data[dst_base + c] = dst_data[dst_base + c] * inv_w;
+    }
+}
+)";
+
+inline constexpr const char* kNormalizeByWeightToDstComp = R"(
+#version 450
+
+// Per-pixel weight normalization over HWC fp32 writing directly into a
+// separate output buffer (e.g. host-visible staging VkMat). Dispatch: 1D over
+// (total_pixels, 1, 1), local_size = (256, 1, 1); for RGB (channels == 3),
+// stages 256 inverse weights in shared memory and executes three coalesced
+// 256-float passes from src_data into dst_data.
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer src_blob { float src_data[]; };
+layout (binding = 1) readonly buffer weight_blob { float weight_data[]; };
+layout (binding = 2) writeonly buffer dst_blob { float dst_data[]; };
 
 layout (push_constant) uniform parameter
 {
@@ -1788,51 +1921,12 @@ void main()
             const int g_idx = wg_float_base + f_local;
             if (g_idx < total_floats) {
                 const float scale = s_inv_w[int(uint(f_local) / 3u)];
-                dst_data[g_idx] = (scale > 0.0) ? (dst_data[g_idx] * scale) : 0.0;
+                dst_data[g_idx] = (scale > 0.0) ? (src_data[g_idx] * scale) : 0.0;
             }
         }
         return;
     }
 
-    const int gx = int(gl_GlobalInvocationID.x);
-    if (gx >= p.total_pixels)
-        return;
-
-    const float w = weight_data[gx];
-    const int dst_base = gx * p.channels;
-    if (w <= 1e-6) {
-        for (int c = 0; c < p.channels; ++c) {
-            dst_data[dst_base + c] = 0.0;
-        }
-        return;
-    }
-
-    const float inv_w = 1.0 / w;
-    for (int c = 0; c < p.channels; ++c) {
-        dst_data[dst_base + c] = dst_data[dst_base + c] * inv_w;
-    }
-}
-)";
-
-inline constexpr const char* kNormalizeByWeightToDstComp = R"(
-#version 450
-
-// Per-pixel weight normalization over HWC fp32 writing directly into a
-// separate output buffer (e.g. host-visible staging VkMat). Dispatch: 1D over
-// (total_pixels, 1, 1); loads weight_data[gx] and computes 1.0 / w once per
-// pixel across all channels.
-layout (binding = 0) readonly buffer src_blob { float src_data[]; };
-layout (binding = 1) readonly buffer weight_blob { float weight_data[]; };
-layout (binding = 2) writeonly buffer dst_blob { float dst_data[]; };
-
-layout (push_constant) uniform parameter
-{
-    int total_pixels;
-    int channels;
-} p;
-
-void main()
-{
     const int gx = int(gl_GlobalInvocationID.x);
     if (gx >= p.total_pixels)
         return;
@@ -1860,8 +1954,12 @@ inline constexpr const char* kNormalizeQuantizeByWeightComp = R"(
 // For channels == 3 (dominant RGB path): each workgroup (256 threads) covers
 // 1024 RGB pixels in four 256-pixel quarters with coalesced weight/float loads,
 // bank-conflict-free shared-memory byte packing, and coalesced uint32 stores.
-// Dispatch: (total_pixels + 3) / 4 for channels == 3; otherwise
-// (total_pixels * channels + 3) / 4.
+// For channels == 4 && out_ch == 4 (RGBA path): each workgroup covers 256 RGBA
+// pixels, stages 256 scales, quantizes 4 coalesced 256-float passes into
+// shared memory, and packs one coalesced uint32 word per pixel.
+// Dispatch: (total_pixels + 3) / 4 for channels == 3 && out_ch in {3, 4};
+// total_pixels for channels == 4 && out_ch == 4; otherwise
+// (total_pixels * out_ch + 3) / 4.
 //
 // The sources stay readonly: adjacent invocations read the same weight, so
 // clearing them here would race (a byte whose neighbour ran first quantizes
@@ -1882,7 +1980,7 @@ layout (push_constant) uniform parameter
 } p;
 
 shared float s_scale[256];
-shared uint s_q[792];
+shared uint s_q[1056];
 
 uint qbyte_scaled(float val, float scale)
 {
@@ -1925,7 +2023,7 @@ void main()
                 const int g_idx = qtr_float_base + f_local;
                 uint qv = 0u;
                 if (g_idx < total_floats) {
-                    const float scale = s_scale[int(uint(f_local) / 3u)];
+                    const float scale = s_scale[int((uint(f_local) * 21846u) >> 16)];
                     if (scale > 0.0) {
                         qv = qbyte_scaled(src_data[g_idx], scale);
                     }
@@ -1962,6 +2060,49 @@ void main()
             if (qtr < 3) {
                 barrier();
             }
+        }
+        return;
+    }
+
+    if (p.channels == 4 && out_ch == 4) {
+        const int lid = int(gl_LocalInvocationID.x);
+        const int wg_px_base = int(gl_WorkGroupID.x) * 256;
+        const int px = wg_px_base + lid;
+        float sc = 0.0;
+        if (px < p.total_pixels) {
+            const float w = weight_data[px];
+            if (w > 1e-6) {
+                sc = 255.0 / w;
+            }
+        }
+        s_scale[lid] = sc;
+
+        barrier();
+
+        const int total_floats = p.total_pixels * 4;
+        const int wg_float_base = wg_px_base * 4;
+        for (int i = 0; i < 4; ++i) {
+            const int f_local = i * 256 + lid;
+            const int g_idx = wg_float_base + f_local;
+            uint qv = 0u;
+            if (g_idx < total_floats) {
+                const float scale = s_scale[f_local >> 2];
+                if (scale > 0.0) {
+                    qv = qbyte_scaled(src_data[g_idx], scale);
+                }
+            }
+            s_q[f_local + (f_local >> 5)] = qv;
+        }
+
+        barrier();
+
+        if (px < p.total_pixels) {
+            const int b0 = lid * 4 + (lid >> 3);
+            const uint r = s_q[b0 + 0];
+            const uint g_ch = s_q[b0 + 1];
+            const uint b = s_q[b0 + 2];
+            const uint a = s_q[b0 + 3];
+            dst_data[px] = r | (g_ch << 8) | (b << 16) | (a << 24);
         }
         return;
     }
@@ -2572,7 +2713,6 @@ enum class CustomShader : uint32_t {
     HwcCropU8ToChw = 4,
     ChwToHwc = 5,
     ChwToHwcU8 = 6,
-    HwcFloatToU8 = 7,
     Clear = 8,
     BlendTile = 9,
     NormalizeByWeight = 10,
@@ -2599,7 +2739,6 @@ inline constexpr CustomShaderSrc kCustomShaders[] = {
     {CustomShader::HwcCropU8ToChw, "hwc_crop_u8_to_chw", kHwcCropU8ToChwComp},
     {CustomShader::ChwToHwc, "chw_to_hwc", kChwToHwcComp},
     {CustomShader::ChwToHwcU8, "chw_to_hwc_u8", kChwToHwcU8Comp},
-    {CustomShader::HwcFloatToU8, "hwc_float_to_u8", kHwcFloatToU8Comp},
     {CustomShader::Clear, "clear", kClearComp},
     {CustomShader::BlendTile, "blend_tile", kBlendTileComp},
     {CustomShader::NormalizeByWeight, "normalize_by_weight", kNormalizeByWeightComp},

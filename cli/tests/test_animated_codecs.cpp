@@ -22,6 +22,7 @@
 #include <mutex>
 #include <limits>
 #include <print>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -951,6 +952,103 @@ void test_pipeline_cancellation_and_stage_errors() {
                               std::chrono::steady_clock::now() - t0)
                               .count();
         CHECK(!res.has_value());
+        CHECK(elapsed_ms < 500);
+    }
+
+    // 3b. Pre-cancelled std::stop_token returns immediately without running inference
+    //     (both pipelined multi-frame and synchronous single-frame/static-fallback paths).
+    {
+        std::atomic<bool> cancel{false};
+        std::stop_source stop_src;
+        stop_src.request_stop();
+
+        {
+            MockAnimatedDecoder dec(8, 8, 10);
+            MockAnimatedEncoder enc;
+            ConfigurableMockEngine engine(2);
+            auto res = detail::run_animated_upscale_pipeline(dec, &enc, true, "precancel_stop_token.webp", engine, cfg,
+                                                             tile_cfg, 3, {}, cancel, {}, stop_src.get_token());
+            CHECK(!res.has_value());
+            CHECK(res.error().message.contains("cancelled"));
+            CHECK(engine.calls() == 0);
+        }
+
+        {
+            MockAnimatedDecoder dec(8, 8, 10);
+            ConfigurableMockEngine engine(2);
+            auto res =
+                detail::run_animated_upscale_pipeline(dec, nullptr, false, "precancel_stop_token_sync.png", engine, cfg,
+                                                      tile_cfg, 3, {}, cancel, {}, stop_src.get_token());
+            CHECK(!res.has_value());
+            CHECK(res.error().message.contains("cancelled"));
+            CHECK(engine.calls() == 0);
+        }
+    }
+
+    // 3c. Mid-run std::stop_source::request_stop() while decode_thread blocks on full
+    //     decoded_queue and encode_thread blocks on empty encoded_queue (slow inference).
+    {
+        std::atomic<bool> cancel{false};
+        std::stop_source stop_src;
+        MockAnimatedDecoder dec(8, 8, 30);
+        MockAnimatedEncoder enc;
+        ConfigurableMockEngine engine(2, /*delay_ms=*/40);
+        std::jthread canceller([&stop_src] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            stop_src.request_stop();
+        });
+        auto t0 = std::chrono::steady_clock::now();
+        auto res = detail::run_animated_upscale_pipeline(dec, &enc, true, "stop_token_full_decoded.webp", engine, cfg,
+                                                         tile_cfg, 3, {}, cancel, {}, stop_src.get_token());
+        auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(!res.has_value());
+        CHECK(res.error().message.contains("cancelled"));
+        CHECK(engine.calls() < 30);
+        CHECK(elapsed_ms < 500);
+    }
+
+    // 3d. Mid-run std::stop_source::request_stop() while inference blocks on full
+    //     encoded_queue (slow encode) and decode_thread blocks on full decoded_queue.
+    {
+        std::atomic<bool> cancel{false};
+        std::stop_source stop_src;
+        MockAnimatedDecoder dec(8, 8, 30);
+        MockAnimatedEncoder enc(-1, false, /*delay_per_frame_ms=*/40);
+        ConfigurableMockEngine engine(2, /*delay_ms=*/1);
+        std::jthread canceller([&stop_src] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            stop_src.request_stop();
+        });
+        auto t0 = std::chrono::steady_clock::now();
+        auto res = detail::run_animated_upscale_pipeline(dec, &enc, true, "stop_token_full_encoded.webp", engine, cfg,
+                                                         tile_cfg, 3, {}, cancel, {}, stop_src.get_token());
+        auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(!res.has_value());
+        CHECK(res.error().message.contains("cancelled"));
+        CHECK(elapsed_ms < 500);
+    }
+
+    // 3e. Mid-run std::stop_source::request_stop() while inference blocks on empty
+    //     decoded_queue (slow decode) and encode_thread blocks on empty encoded_queue.
+    {
+        std::atomic<bool> cancel{false};
+        std::stop_source stop_src;
+        MockAnimatedDecoder dec(8, 8, 30, /*fail_at_frame=*/-1, /*delay_per_frame_ms=*/40);
+        MockAnimatedEncoder enc;
+        ConfigurableMockEngine engine(2, /*delay_ms=*/1);
+        std::jthread canceller([&stop_src] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            stop_src.request_stop();
+        });
+        auto t0 = std::chrono::steady_clock::now();
+        auto res = detail::run_animated_upscale_pipeline(dec, &enc, true, "stop_token_empty_decoded.webp", engine, cfg,
+                                                         tile_cfg, 3, {}, cancel, {}, stop_src.get_token());
+        auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(!res.has_value());
+        CHECK(res.error().message.contains("cancelled"));
         CHECK(elapsed_ms < 500);
     }
 

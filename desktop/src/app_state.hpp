@@ -418,8 +418,28 @@ std::string defaultLogsDir();
 
 class AppState {
 public:
+    struct HostInfoResult {
+        std::string fingerprint;
+        std::vector<std::string> ips;
+        std::vector<TrustedDeviceItem> trusted_devices;
+    };
+
+    struct TestHooks {
+        std::function<upix::RemoteCatalogResult(upix::ModelSource)> fetch_remote_catalog;
+        std::function<std::optional<std::vector<upix::RemoteModel>>(upix::ModelSource, std::string&)>
+            fetch_remote_models;
+        std::function<upix::ModelDownloadResult(
+            const upix::RemoteModel&, const std::string&,
+            const std::function<void(const upix::DownloadProgress&)>&,
+            upix::ModelSource, const std::function<bool()>&)>
+            download_model;
+        std::function<upix::ServeDaemonStatus(const std::string&)> probe_daemon;
+        std::function<HostInfoResult(int)> load_host_info;
+    };
+
     AppState();
     explicit AppState(std::string custom_prefs_path);
+    AppState(std::string custom_prefs_path, TestHooks hooks);
     ~AppState();
 
     AppState(const AppState&) = delete;
@@ -511,6 +531,9 @@ public:
     bool deletePreset(const std::string& presetId);
 
     void setModelSource(const std::string& src);
+    void refreshLocalModels();
+    void ensureRemoteModelsLoaded();
+    void refreshRemoteModels();
     void refreshModels();
     void importModels(const std::vector<std::string>& paths);
     void downloadModel(const std::string& name);
@@ -519,9 +542,11 @@ public:
     void clearModelsStatus();
 
     void toggleDaemon();
+    void ensureDaemonStatusLoaded();
     void refreshDaemonStatus();
     void setDaemonIdleSecs(int secs);
 
+    void ensureHostInfoLoaded();
     void hostStart();
     void hostStop();
     void setHostPort(int port);
@@ -543,6 +568,8 @@ private:
     enum class JobRunMode { All, FailedOnly, SingleItem };
 
     void initRuntime();
+    void refreshLocalModelsImpl(bool checkAutoDownload);
+    void startRemoteModelsFetch(upix::ModelSource src, std::uint64_t gen);
     void launchJob(JobRunMode mode, std::uint64_t targetItemId, bool forceOverride,
                    std::optional<upix::OverwritePolicy> overwritePolicyOverride = std::nullopt);
     void reapWorkers();
@@ -584,8 +611,17 @@ private:
     bool auto_dl_default_attempted_ = false;
     bool fake_mode_ = false;
     std::atomic<bool> gpu_devices_probe_started_{false};
+    std::atomic<bool> daemon_status_probe_started_{false};
+    std::atomic<bool> host_info_load_started_{false};
+    std::atomic<bool> remote_models_ready_or_loading_{false};
+    bool remote_models_loaded_ = false;
+    bool remote_models_loading_ = false;
+    std::uint64_t remote_fetch_gen_ = 0;
+    std::vector<upix::RemoteModel> remote_models_cache_;
+    std::optional<upix::ModelSource> remote_models_cache_source_;
     std::atomic<std::uint64_t> clipboard_copy_gen_{0};
     std::function<std::vector<upix::DeviceCapability>()> gpu_device_prober_;
+    TestHooks test_hooks_;
 
     std::mutex wakeup_mtx_;
     std::function<void()> wakeup_cb_;

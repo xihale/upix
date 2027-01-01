@@ -293,6 +293,11 @@ void record_normalize_quantize_by_weight(ncnn::VkCompute& cmd, const ncnn::Pipel
     constants[1].i = channels;
     constants[2].i = effective_out_channels;
 
+    // RGB fast path (channels == 3, out_ch in {3, 4}) covers 1024 pixels per
+    // 256-thread workgroup -> dispatch (total_pixels + 3) / 4.
+    // RGBA fast path (channels == 4, out_ch == 4) covers 256 pixels per
+    // 256-thread workgroup -> dispatch total_pixels, which equals
+    // (total_pixels * effective_out_channels + 3) / 4.
     ncnn::VkMat dispatcher;
     dispatcher.w = (channels == 3 && (effective_out_channels == 3 || effective_out_channels == 4))
                        ? ((total_pixels + 3) / 4)
@@ -689,6 +694,43 @@ ncnn::Mat record_u8_download(ncnn::VkCompute& cmd, const ncnn::VkMat& gpu_u8, nc
     }
     cmd.record_clone(gpu_u8, tmp, opt);
     return tmp;
+}
+
+// Record a pure device-to-staging VkMat clone for word-backed u8 outputs on
+// discrete GPUs so submit_and_wait() completes on GPU fence signal without a
+// synchronous CPU memcpy, and the caller reads bytes once from mapped_ptr().
+auto record_u8_download_staging(ncnn::VkCompute& cmd, const ncnn::VkMat& gpu_u8, ncnn::VkAllocator* staging_vkallocator,
+                                const ncnn::Option& opt, std::string_view alloc_label,
+                                std::string_view map_error_message) -> std::expected<ncnn::VkMat, EngineError> {
+    if (staging_vkallocator == nullptr || gpu_u8.empty() || gpu_u8.data == nullptr) {
+        return std::unexpected(
+            EngineError{kErrOutOfMemory, "out of GPU memory allocating " + std::string(alloc_label)});
+    }
+    const int words = (gpu_u8.dims == 1) ? gpu_u8.w : static_cast<int>(gpu_u8.total());
+    if (words <= 0) {
+        return std::unexpected(
+            EngineError{kErrOutOfMemory, "out of GPU memory allocating " + std::string(alloc_label)});
+    }
+
+    ncnn::VkMat out_staging;
+    out_staging.create(words, 4u, 1, staging_vkallocator);
+    if (auto oom = check_vkmat_allocated(out_staging, alloc_label)) {
+        return std::unexpected(*oom);
+    }
+    if (out_staging.mapped_ptr() == nullptr) {
+        return std::unexpected(EngineError{kErrOutOfMemory, std::string(map_error_message)});
+    }
+
+    ncnn::Option opt_staging = opt;
+    opt_staging.blob_vkallocator = staging_vkallocator;
+    cmd.record_clone(gpu_u8, out_staging, opt_staging);
+    if (auto oom = check_vkmat_allocated(out_staging, alloc_label)) {
+        return std::unexpected(*oom);
+    }
+    if (out_staging.mapped_ptr() == nullptr) {
+        return std::unexpected(EngineError{kErrOutOfMemory, std::string(map_error_message)});
+    }
+    return out_staging;
 }
 
 // Full-output GPU buffers shared by all tile pipelines: a float HWC

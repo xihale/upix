@@ -435,6 +435,65 @@ bool write_asymmetric_2x_model(const std::filesystem::path& dir, const std::stri
     return true;
 }
 
+// Writes a deterministic asymmetric 4-channel 2x upscaling ncnn model:
+//   Input(data) -> Convolution(4->16, k=3, pad=1, bias=1) -> PixelShuffle(2)
+//   -> Clip(0, 1)
+// With 4 output channels, ncnn Vulkan produces packed output (elempack == 4),
+// exercising the convert_packing + unpack_keepalive path inside every GPU TTA loop.
+bool write_asymmetric_2x_rgba_model(const std::filesystem::path& dir, const std::string& stem) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const auto param_path = dir / (stem + ".param");
+    const auto bin_path = dir / (stem + ".bin");
+
+    std::ofstream pf(param_path, std::ios::binary);
+    if (!pf) return false;
+    pf << "7767517\n"
+       << "4 4\n"
+       << "Input            data             0 1 data 2=4\n"
+       << "Convolution      conv1            1 1 data conv1 0=16 1=3 2=1 3=1 4=1 5=1 6=576\n"
+       << "PixelShuffle     ps               1 1 conv1 ps 0=2 1=0\n"
+       << "Clip             out              1 1 ps out 0=0.0 1=1.0\n";
+    pf.close();
+
+    std::ofstream bf(bin_path, std::ios::binary);
+    if (!bf) return false;
+
+    const uint32_t flag = 0; // fp32
+    bf.write(reinterpret_cast<const char*>(&flag), sizeof(flag));
+
+    constexpr float kAsymKernel[9] = {
+         0.28f,  0.14f, -0.06f,
+         0.08f,  0.42f, -0.10f,
+        -0.04f,  0.12f,  0.02f,
+    };
+
+    std::vector<float> weights(16u * 4u * 9u, 0.0f);
+    for (int oc = 0; oc < 16; ++oc) {
+        const int target_ch = oc / 4;
+        const int subpixel = oc % 4;
+        for (int ic = 0; ic < 4; ++ic) {
+            const float c_gain = (ic == target_ch) ? 0.80f : 0.05f;
+            for (int k = 0; k < 9; ++k) {
+                const float sub_mod = 1.0f + 0.08f * static_cast<float>((subpixel + k) % 4);
+                weights[(static_cast<size_t>(oc) * 4u + static_cast<size_t>(ic)) * 9u +
+                        static_cast<size_t>(k)] = kAsymKernel[k] * c_gain * sub_mod;
+            }
+        }
+    }
+    bf.write(reinterpret_cast<const char*>(weights.data()),
+             static_cast<std::streamsize>(weights.size() * sizeof(float)));
+
+    std::vector<float> bias(16u, 0.0f);
+    for (int oc = 0; oc < 16; ++oc) {
+        bias[static_cast<size_t>(oc)] = 0.02f + 0.005f * static_cast<float>(oc % 4);
+    }
+    bf.write(reinterpret_cast<const char*>(bias.data()),
+             static_cast<std::streamsize>(bias.size() * sizeof(float)));
+    bf.close();
+    return true;
+}
+
 std::vector<uint8_t> make_test_image_u8(int w, int h, int c) {
     std::vector<uint8_t> img(static_cast<size_t>(w) * static_cast<size_t>(h) *
                              static_cast<size_t>(c));
@@ -767,6 +826,78 @@ void test_vulkan_tta_parity() {
             std::println("  direct vs cloned staging parity (tta={}): exact match across u8_queue/u8_legacy/float",
                          tta ? 1 : 0);
         }
+    }
+
+    // 7. Packed-output (elempack == 4) TTA parity and unpack_keepalive safety
+    //    across all three GPU tiers (process_tiles_gpu_u8_queue,
+    //    process_tiles_gpu_u8, and process_tiles_gpu).
+    {
+        CHECK(write_asymmetric_2x_rgba_model(tmp_dir, "asym_rgba_2x"));
+        const std::string rgba_param = (tmp_dir / "asym_rgba_2x.param").string();
+        const std::string rgba_bin = (tmp_dir / "asym_rgba_2x.bin").string();
+        CHECK(gpu_engine->load_model(rgba_param, rgba_bin).has_value());
+        CHECK(cpu_engine->load_model(rgba_param, rgba_bin).has_value());
+        CHECK(gpu_engine->model_input_channels() == 4);
+        CHECK(gpu_engine->supports_gpu_tile_pipeline_tta());
+
+        constexpr int kRW = 57;
+        constexpr int kRH = 43;
+        constexpr int kOutRW = kRW * 2;
+        constexpr int kOutRH = kRH * 2;
+        const auto rgba_u8 = make_test_image_u8(kRW, kRH, 4);
+        std::vector<float> rgba_f32(rgba_u8.size());
+        for (size_t i = 0; i < rgba_u8.size(); ++i) {
+            rgba_f32[i] = static_cast<float>(rgba_u8[i]) / 255.0f;
+        }
+
+        TileConfig tta_cfg{32, 8, 1};
+        tta_cfg.tta_mode = true;
+        TileProcessor proc;
+        const auto regions = proc.compute_tile_layout(kRW, kRH, tta_cfg);
+        CHECK(regions.size() >= 4u);
+
+        std::vector<uint8_t> cpu_u8(static_cast<size_t>(kOutRW) * kOutRH * 4u, 0);
+        std::vector<float> cpu_f32(static_cast<size_t>(kOutRW) * kOutRH * 4u, 0.0f);
+        CHECK(proc.process_image_u8(rgba_u8.data(), cpu_u8.data(), kRW, kRH, 4, *cpu_engine, tta_cfg, {}, cancel, true)
+                  .has_value());
+        CHECK(proc.process_image(rgba_f32.data(), cpu_f32.data(), kRW, kRH, 4, *cpu_engine, tta_cfg, {}, cancel)
+                  .has_value());
+
+        // Queue tier (run twice for determinism).
+        std::vector<uint8_t> gpu_q1(cpu_u8.size(), 0xEE);
+        std::vector<uint8_t> gpu_q2(cpu_u8.size(), 0xEE);
+        CHECK(proc.process_image_u8(rgba_u8.data(), gpu_q1.data(), kRW, kRH, 4, *gpu_engine, tta_cfg, {}, cancel, true)
+                  .has_value());
+        CHECK(proc.process_image_u8(rgba_u8.data(), gpu_q2.data(), kRW, kRH, 4, *gpu_engine, tta_cfg, {}, cancel, true)
+                  .has_value());
+        CHECK(gpu_q1 == gpu_q2);
+        const int q_diff = max_abs_diff_u8_interior(gpu_q1, cpu_u8, kOutRW, kOutRH, 4, 2);
+        CHECK(q_diff <= 2);
+
+        // Legacy u8 tier.
+        std::vector<uint8_t> gpu_legacy(cpu_u8.size(), 0xEE);
+        CHECK(gpu_engine->process_tiles_gpu_u8(rgba_u8.data(), gpu_legacy.data(), kRW, kRH, 4, regions, tta_cfg, {},
+                                               cancel)
+                  .has_value());
+        const int l_diff = max_abs_diff_u8_interior(gpu_legacy, cpu_u8, kOutRW, kOutRH, 4, 2);
+        const int q_vs_l = max_abs_diff_u8(gpu_q1, gpu_legacy);
+        CHECK(l_diff <= 2);
+        CHECK(q_vs_l <= 1);
+
+        // Float tier.
+        std::vector<float> gpu_f32(cpu_f32.size(), -1.0f);
+        CHECK(proc.process_image(rgba_f32.data(), gpu_f32.data(), kRW, kRH, 4, *gpu_engine, tta_cfg, {}, cancel)
+                  .has_value());
+        const float f_diff = max_abs_diff_f32_interior(gpu_f32, cpu_f32, kOutRW, kOutRH, 4, 2);
+        std::vector<uint8_t> gpu_f32_u8(gpu_f32.size());
+        for (size_t i = 0; i < gpu_f32.size(); ++i) {
+            gpu_f32_u8[i] = static_cast<uint8_t>(std::lround(std::clamp(gpu_f32[i], 0.0f, 1.0f) * 255.0f));
+        }
+        const int q_vs_f = max_abs_diff_u8(gpu_q1, gpu_f32_u8);
+        std::println("  packed elempack=4 TTA parity: queueDiff={}, legacyDiff={}, floatDiff={:.6f}, qVsL={}, qVsF={}",
+                     q_diff, l_diff, f_diff, q_vs_l, q_vs_f);
+        CHECK(f_diff < 0.01f);
+        CHECK(q_vs_f <= 1);
     }
 
     std::error_code ec;

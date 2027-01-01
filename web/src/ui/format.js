@@ -261,7 +261,7 @@ export function normalizeOutputFormat(format) {
 export function inferInputFormat(item) {
   const probed = item?.probe?.format;
   if (probed) return String(probed).toLowerCase();
-  const type = (item?.file?.type || '').toLowerCase();
+  const type = (item?.file?.type || item?.fileType || '').toLowerCase();
   if (type.includes('jpeg') || type.includes('jpg')) return 'jpeg';
   if (type.includes('webp')) return 'webp';
   if (type.includes('gif')) return 'gif';

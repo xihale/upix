@@ -764,8 +764,9 @@ auto Image::load_scaled(const std::filesystem::path& path, int max_dim) -> std::
 
 auto Image::load_from_memory_scaled(const std::string& format, const std::vector<uint8_t>& data,
                                     int max_dim) -> std::expected<Image, ImageError> {
-    // JPEG does the reduction inside the decoder (see load_jpeg); the other
-    // formats have no cheap decode-time scaling here, so they decode at full
+    // JPEG and static WebP perform the reduction inside the decoder (see
+    // load_jpeg / load_webp); the other formats (and animated WebP frame 0
+    // fallback) have no cheap decode-time scaling here, so they decode at full
     // size and are box-downsampled below. avif has no in-memory scaled entry
     // point in this build, so it takes the same fallback.
     std::expected<Image, ImageError> decoded = [&]() -> std::expected<Image, ImageError> {
@@ -778,13 +779,22 @@ auto Image::load_from_memory_scaled(const std::string& format, const std::vector
                     ImageError{9, "Exception during load: " + std::string(e.what())});
             }
         }
+        if (fmt == "webp" && max_dim > 0) {
+            try {
+                return detail::load_webp(data, max_dim);
+            } catch (const std::exception& e) {
+                return std::unexpected(
+                    ImageError{9, "Exception during load: " + std::string(e.what())});
+            }
+        }
         return load_from_memory(format, data);
     }();
     if (!decoded.has_value()) {
         return decoded;
     }
-    // Finishes the cap for formats without decoder-level scaling and for the
-    // 1/8 floor of libjpeg (a huge source still overshoots `max_dim`).
+    // Finishes the cap for formats without decoder-level scaling, animated WebP
+    // frame 0 fallback, and the 1/8 floor of libjpeg (a huge source still
+    // overshoots `max_dim`).
     downscale_image(*decoded, max_dim);
     return decoded;
 }

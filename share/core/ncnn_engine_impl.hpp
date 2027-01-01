@@ -395,7 +395,6 @@ private:
     std::shared_ptr<ncnn::Pipeline> preproc_hwc_crop_u8_to_chw_;
     std::shared_ptr<ncnn::Pipeline> postproc_chw_to_hwc_;
     std::shared_ptr<ncnn::Pipeline> postproc_chw_to_hwc_u8_;
-    std::shared_ptr<ncnn::Pipeline> quantize_hwc_to_u8_;
     std::shared_ptr<ncnn::Pipeline> clear_output_pipeline_;
     std::shared_ptr<ncnn::Pipeline> blend_tile_pipeline_;
     std::shared_ptr<ncnn::Pipeline> accumulate_tta_tile_pipeline_;

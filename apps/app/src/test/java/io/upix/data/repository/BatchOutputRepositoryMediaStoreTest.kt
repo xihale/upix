@@ -12,6 +12,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import java.io.File
 import java.io.FileNotFoundException
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -444,6 +445,249 @@ class BatchOutputRepositoryMediaStoreTest {
         assertArrayEquals("new_copy_2".toByteArray(), createdRow?.backingFile?.readBytes())
     }
 
+    @Test
+    @Config(sdk = [30])
+    fun scopedMediaStoreIndex_isOutputReadyAndReadyOutputPairsForNImagesIssuesSingleQuery() {
+        val app = RuntimeEnvironment.getApplication()
+        val mediaProvider = registerFakeMediaStoreProvider(app)
+        val repo = BatchOutputRepository(app)
+
+        val folderDir = tempFolder.newFolder("scoped_batch")
+        val outDir = repo.prepareOutputDirectory(
+            source = folderDir.absolutePath,
+            modelName = "realesrgan",
+            preferredTreeUri = null,
+            overwriteOriginal = false,
+            backupOriginal = false,
+            processNestedFolders = true,
+            resumeOutputDirectory = null,
+            resumeOutputDirectoryUri = null,
+            resumeOverwriteOriginal = null,
+            resumeBackupOriginal = null
+        )
+
+        val total = 50
+        val existingCount = 25
+        val expectedUrisByName = LinkedHashMap<String, String>()
+        for (i in 0 until existingCount) {
+            val name = "img_%03d.png".format(i)
+            val row = mediaProvider.addRow(
+                displayName = name,
+                relativePath = "Pictures/Upix/scoped_batch/",
+                mimeType = "image/png",
+                bytes = byteArrayOf(1, 2, 3),
+                isPending = 0
+            )
+            expectedUrisByName[name] = row.uri.toString()
+        }
+        val inputs = (0 until total).map { i ->
+            val name = "img_%03d.png".format(i)
+            ResolvedImageInput(uri = Uri.parse("file:///tmp/$name"), displayName = name)
+        }
+
+        mediaProvider.resetQueryCount()
+        repo.beginDirectoryIndexScope().use {
+            val readyCount = inputs.count { repo.isOutputReady(outDir, it) }
+            assertEquals(existingCount, readyCount)
+
+            val pairs = repo.readyOutputPairs(outDir, inputs)
+            assertEquals(existingCount, pairs.size)
+            for (i in 0 until existingCount) {
+                val name = "img_%03d.png".format(i)
+                assertEquals(
+                    ReadyOutputPair(
+                        inputUri = "file:///tmp/$name",
+                        outputUri = expectedUrisByName.getValue(name)
+                    ),
+                    pairs[i]
+                )
+            }
+        }
+        assertEquals(1, mediaProvider.queryCount.get())
+    }
+
+    @Test
+    @Config(sdk = [30])
+    fun commitToMediaStore_updatesActiveIndexSoSubsequentLookupsIssueZeroAdditionalQueries() {
+        val app = RuntimeEnvironment.getApplication()
+        val mediaProvider = registerFakeMediaStoreProvider(app)
+        val repo = BatchOutputRepository(app)
+
+        val folderDir = tempFolder.newFolder("commit_update")
+        val outDir = repo.prepareOutputDirectory(
+            source = folderDir.absolutePath,
+            modelName = "realesrgan",
+            preferredTreeUri = null,
+            overwriteOriginal = false,
+            backupOriginal = false,
+            processNestedFolders = true,
+            resumeOutputDirectory = null,
+            resumeOutputDirectoryUri = null,
+            resumeOverwriteOriginal = null,
+            resumeBackupOriginal = null
+        )
+
+        val existingRow = mediaProvider.addRow(
+            displayName = "existing.png",
+            relativePath = "Pictures/Upix/commit_update/",
+            mimeType = "image/png",
+            bytes = byteArrayOf(1),
+            isPending = 0
+        )
+        val inputExisting = ResolvedImageInput(uri = Uri.parse("file:///tmp/existing.png"), displayName = "existing.png")
+        val inputNew1 = ResolvedImageInput(uri = Uri.parse("file:///tmp/new1.png"), displayName = "new1.png")
+        val inputNew2 = ResolvedImageInput(uri = Uri.parse("file:///tmp/new2.jpg"), displayName = "new2.jpg")
+        val allInputs = listOf(inputExisting, inputNew1, inputNew2)
+
+        mediaProvider.resetQueryCount()
+        repo.beginDirectoryIndexScope().use {
+            // Planning warms the MediaStore index with 1 query.
+            assertTrue(repo.isOutputReady(outDir, inputExisting))
+            assertFalse(repo.isOutputReady(outDir, inputNew1))
+            assertFalse(repo.isOutputReady(outDir, inputNew2))
+            assertEquals(1, mediaProvider.queryCount.get())
+
+            // Commit new outputs; each publish updates the active index entry in place.
+            val temp1 = File(tempFolder.root, "new1.png").apply { writeBytes(byteArrayOf(2, 3)) }
+            val uri1 = repo.commitOutput(outDir, inputNew1, temp1).getOrThrow()
+            val temp2 = File(tempFolder.root, "new2.jpg").apply { writeBytes(byteArrayOf(4, 5)) }
+            val uri2 = repo.commitOutput(outDir, inputNew2, temp2).getOrThrow()
+
+            // Subsequent readiness and readyOutputPairs resolve all outputs with 0 extra queries.
+            assertTrue(repo.isOutputReady(outDir, inputNew1))
+            assertTrue(repo.isOutputReady(outDir, inputNew2))
+            val pairs = repo.readyOutputPairs(outDir, allInputs)
+            assertEquals(
+                listOf(
+                    ReadyOutputPair(inputExisting.uri.toString(), existingRow.uri.toString()),
+                    ReadyOutputPair(inputNew1.uri.toString(), uri1),
+                    ReadyOutputPair(inputNew2.uri.toString(), uri2)
+                ),
+                pairs
+            )
+            assertEquals(1, mediaProvider.queryCount.get())
+        }
+    }
+
+    @Test
+    @Config(sdk = [30])
+    fun scopedMediaStoreIndex_excludesPendingRowsAndClearsOnScopeCloseAndInvalidate() {
+        val app = RuntimeEnvironment.getApplication()
+        val mediaProvider = registerFakeMediaStoreProvider(app)
+        val repo = BatchOutputRepository(app)
+
+        val folderDir = tempFolder.newFolder("pending_scope")
+        val outDir = repo.prepareOutputDirectory(
+            source = folderDir.absolutePath,
+            modelName = "realesrgan",
+            preferredTreeUri = null,
+            overwriteOriginal = false,
+            backupOriginal = false,
+            processNestedFolders = true,
+            resumeOutputDirectory = null,
+            resumeOutputDirectoryUri = null,
+            resumeOverwriteOriginal = null,
+            resumeBackupOriginal = null
+        )
+
+        val pendingRow = mediaProvider.addRow(
+            displayName = "pending.png",
+            relativePath = "Pictures/Upix/pending_scope/",
+            mimeType = "image/png",
+            bytes = byteArrayOf(7),
+            isPending = 1
+        )
+        val readyRow = mediaProvider.addRow(
+            displayName = "ready.png",
+            relativePath = "Pictures/Upix/pending_scope/",
+            mimeType = "image/png",
+            bytes = byteArrayOf(8),
+            isPending = 0
+        )
+        val pendingInput = ResolvedImageInput(uri = Uri.parse("file:///tmp/pending.png"), displayName = "pending.png")
+        val readyInput = ResolvedImageInput(uri = Uri.parse("file:///tmp/ready.png"), displayName = "ready.png")
+
+        mediaProvider.resetQueryCount()
+        repo.beginDirectoryIndexScope().use {
+            assertFalse(repo.isOutputReady(outDir, pendingInput))
+            assertTrue(repo.isOutputReady(outDir, readyInput))
+            assertEquals(1, mediaProvider.queryCount.get())
+
+            // Nested scope preserves warm cache until outermost scope closes.
+            repo.beginDirectoryIndexScope().use {
+                assertTrue(repo.isOutputReady(outDir, readyInput))
+                assertEquals(1, mediaProvider.queryCount.get())
+            }
+            assertTrue(repo.isOutputReady(outDir, readyInput))
+            assertEquals(1, mediaProvider.queryCount.get())
+        }
+
+        // Simulate external gallery change: pending row becomes published, ready row is deleted.
+        pendingRow.isPending = 0
+        mediaProvider.delete(readyRow.uri, null, null)
+
+        // Closing the outermost scope cleared cached entries, so next query observes fresh state.
+        assertTrue(repo.isOutputReady(outDir, pendingInput))
+        assertFalse(repo.isOutputReady(outDir, readyInput))
+        assertEquals(2, mediaProvider.queryCount.get())
+
+        // Explicit invalidateDirectoryIndex also clears cached entries.
+        repo.invalidateDirectoryIndex()
+        assertTrue(repo.isOutputReady(outDir, pendingInput))
+        assertEquals(3, mediaProvider.queryCount.get())
+    }
+
+    @Test
+    @Config(sdk = [30])
+    fun mediaStoreIndex_enforcesLruEvictionAndIdleTtl() {
+        val app = RuntimeEnvironment.getApplication()
+        val mediaProvider = registerFakeMediaStoreProvider(app)
+        var nowMs = 1_000L
+        val repo = BatchOutputRepository(
+            context = app,
+            clockMs = { nowMs },
+            maxCachedDirectories = 2,
+            cacheIdleTtlMs = 5_000L
+        )
+
+        fun outDirFor(folderName: String) = BatchOutputDirectory(
+            batchId = folderName,
+            displayPath = "Pictures/Upix/$folderName/",
+            mediaStoreRelativePath = "Pictures/Upix/$folderName/"
+        )
+
+        val input = ResolvedImageInput(uri = Uri.parse("file:///tmp/a.png"), displayName = "a.png")
+        val dirA = outDirFor("lru_a")
+        val dirB = outDirFor("lru_b")
+        val dirC = outDirFor("lru_c")
+
+        mediaProvider.resetQueryCount()
+        repo.isOutputReady(dirA, input)
+        repo.isOutputReady(dirB, input)
+        assertEquals(2, mediaProvider.queryCount.get())
+
+        // Touch A so B is least recently used, then load C -> evicts B.
+        repo.isOutputReady(dirA, input)
+        repo.isOutputReady(dirC, input)
+        assertEquals(3, mediaProvider.queryCount.get())
+
+        // A stays cached (no query), B was evicted (1 query).
+        repo.isOutputReady(dirA, input)
+        assertEquals(3, mediaProvider.queryCount.get())
+        repo.isOutputReady(dirB, input)
+        assertEquals(4, mediaProvider.queryCount.get())
+
+        // Within idle TTL -> B stays cached.
+        nowMs += 4_000L
+        repo.isOutputReady(dirB, input)
+        assertEquals(4, mediaProvider.queryCount.get())
+
+        // Past idle TTL -> B expires and re-queries.
+        nowMs += 6_000L
+        repo.isOutputReady(dirB, input)
+        assertEquals(5, mediaProvider.queryCount.get())
+    }
+
     private fun registerFakeMediaStoreProvider(app: android.app.Application): FakeMediaStoreProvider {
         val provider = FakeMediaStoreProvider(tempFolder.newFolder("mediastore_backing"))
         val info = ProviderInfo().apply {
@@ -486,8 +730,13 @@ class BatchOutputRepositoryMediaStoreTest {
 
         private val idGen = AtomicLong(100L)
         private val rows = LinkedHashMap<Long, Row>()
+        val queryCount = AtomicInteger(0)
         @Volatile
         var requestedDataColumn: Boolean = false
+
+        fun resetQueryCount() {
+            queryCount.set(0)
+        }
 
         fun addRow(
             displayName: String,
@@ -563,18 +812,25 @@ class BatchOutputRepositoryMediaStoreTest {
             if (projection?.any { it == "_data" } == true || selection?.contains("_data") == true) {
                 requestedDataColumn = true
             }
+            queryCount.incrementAndGet()
             val cols = projection ?: arrayOf(MediaStore.Images.Media._ID)
             val cursor = MatrixCursor(cols)
             val args = selectionArgs.orEmpty()
             val matched = rows.values.filter { row ->
                 when {
                     selection.isNullOrBlank() -> true
-                    selection.contains(MediaStore.Images.Media.RELATIVE_PATH) -> {
+                    selection.contains(MediaStore.Images.Media.RELATIVE_PATH) &&
+                        selection.contains(MediaStore.Images.Media.DISPLAY_NAME) -> {
                         val relWithSlash = args.getOrNull(0)
                         val relNoSlash = args.getOrNull(1)
                         val name = args.getOrNull(2)
                         (row.relativePath == relWithSlash || row.relativePath == relNoSlash) &&
                             row.displayName == name
+                    }
+                    selection.contains(MediaStore.Images.Media.RELATIVE_PATH) -> {
+                        val relWithSlash = args.getOrNull(0)
+                        val relNoSlash = args.getOrNull(1)
+                        row.relativePath == relWithSlash || row.relativePath == relNoSlash
                     }
                     selection.contains(MediaStore.Images.Media.DISPLAY_NAME) &&
                         selection.contains(MediaStore.Images.Media.SIZE) &&

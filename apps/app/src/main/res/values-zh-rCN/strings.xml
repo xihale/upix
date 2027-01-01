@@ -316,12 +316,10 @@
     <string name="remote_error_pc_unreachable">PC 不可达</string>
     <string name="remote_error_session_closed">远程会话已关闭</string>
     <string name="remote_error_output_not_decodable">远程返回的输出图像无法解码</string>
-    <string name="remote_error_persist_output_failed">保存远程输出失败</string>
     <string name="remote_error_avif_decode_unsupported">PC 端不支持 AVIF 解码，请在 PC 上启用 AVIF 支持后重试。</string>
     <string name="remote_error_read_input_failed">无法读取输入图像：%1$s</string>
     <string name="remote_error_input_not_decodable">输入文件不是可解码的图像：%1$s</string>
     <string name="remote_error_upload_failed">上传失败</string>
-    <string name="remote_error_create_output_dir">无法创建输出目录：%1$s</string>
 
     <!-- Settings screen -->
     <string name="settings_section_general">通用</string>

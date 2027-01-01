@@ -887,8 +887,13 @@ export function mountStage({ host, dropTarget, store, actions }) {
       cancelPendingInput();
       mode = 'fit';
     }
-    if (shown.before !== item.url) {
-      imgBefore.src = item.url;
+    const beforeUrl = item.url ?? '';
+    if (shown.before !== beforeUrl) {
+      if (beforeUrl) {
+        imgBefore.src = beforeUrl;
+      } else {
+        imgBefore.removeAttribute('src');
+      }
     }
     if (shown.after !== afterUrl) {
       if (afterUrl) {
@@ -897,7 +902,7 @@ export function mountStage({ host, dropTarget, store, actions }) {
         imgAfter.removeAttribute('src');
       }
     }
-    shown = { id: item.id, before: item.url, after: afterUrl };
+    shown = { id: item.id, before: beforeUrl, after: afterUrl };
 
     hasResult = !!result;
     if (!hasResult) {
@@ -908,8 +913,8 @@ export function mountStage({ host, dropTarget, store, actions }) {
     viewport.dataset.result = String(hasResult);
     if (hasResult) {
       text(tagBefore, t('stage.tagBefore', { dims: formatDims(result.inputWidth, result.inputHeight) }));
-      const outputBytes = result.blob?.size ?? result.bytes?.byteLength;
-      const inputBytes = item.file?.size;
+      const outputBytes = result.blob?.size ?? result.bytes?.byteLength ?? result.outputSize;
+      const inputBytes = item.file?.size ?? item.fileSize;
       const sizeDelta = formatSizeDelta(outputBytes, inputBytes);
       const afterDims = formatDims(result.outputWidth, result.outputHeight);
       text(tagAfter, sizeDelta

@@ -84,6 +84,18 @@ function createTrackedIndexedDb({ version: initialVersion = 0, initialStores = n
       return map;
     };
     return {
+      get(id) {
+        txLog?.ops.push({ store: name, type: 'get', id });
+        const getReq = {};
+        const doneGet = trackCursor();
+        queueMicrotask(() => {
+          const val = getStoreMap().get(id);
+          getReq.result = val;
+          getReq.onsuccess?.({ target: { result: val } });
+          doneGet();
+        });
+        return getReq;
+      },
       put(rec) {
         txLog?.ops.push({ store: name, type: 'put', id: rec.id, rec });
         getStoreMap().set(rec.id, rec);
@@ -708,11 +720,12 @@ test('workspace-store migrates DB_VERSION 1 legacy items store to DB_VERSION 2 s
   await withPatchedGlobals({ indexedDB: trackedIdb.indexedDB }, async () => {
     const loaded = await loadWorkspaceItems();
 
-    assert.equal(trackedIdb.version, 2);
+    assert.equal(trackedIdb.version, 3);
     assert.equal(trackedIdb.stores.has('items'), false, 'Legacy items store must be deleted after migration');
     assert.equal(trackedIdb.stores.get('items_meta').size, 4);
     assert.equal(trackedIdb.stores.get('items_inputs').size, 4);
     assert.equal(trackedIdb.stores.get('items_outputs').size, 1);
+    assert.equal(trackedIdb.stores.has('items_thumbs'), true, 'items_thumbs store must exist after migration');
 
     // Metadata records must not embed file or result.blob.
     for (const meta of trackedIdb.stores.get('items_meta').values()) {

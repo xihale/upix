@@ -25,7 +25,7 @@ constexpr size_t kMaxDecodedQueueFrames = 3;
 constexpr size_t kMaxEncodedQueueFrames = 3;
 constexpr size_t kMaxDecodedQueueBytes = 64ull * 1024ull * 1024ull;
 constexpr size_t kMaxEncodedQueueBytes = 128ull * 1024ull * 1024ull;
-constexpr auto kCancelPollInterval = std::chrono::milliseconds(10);
+constexpr auto kCancelPollInterval = std::chrono::milliseconds(50);
 
 struct DecodedFrameItem {
     AnimationFrame frame;
@@ -46,12 +46,15 @@ auto default_resize(const Image& source, int dst_width, int dst_height, ResizeFi
 }
 
 auto run_synchronous_animated_upscale(
-    AnimatedDecoder& dec, AnimatedEncoder* encoder, bool target_is_animated, int frames_to_process,
-    int native_width, int native_height, const ResolvedOutputSize& resolved_size, int effective_marker_scale,
+    AnimatedDecoder& dec, AnimatedEncoder* encoder, bool target_is_animated, int frames_to_process, int native_width,
+    int native_height, const ResolvedOutputSize& resolved_size, int effective_marker_scale,
     std::string_view input_label, Engine& engine, const ProcessingConfig& config, const TileConfig& tile_config,
     int model_input_channels, const std::function<void(const ProcessingProgress&)>& progress_callback,
-    const std::atomic<bool>& cancel_flag, const detail::AnimatedResizeFn& resize_fn)
-    -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError> {
+    const std::atomic<bool>& cancel_flag, const detail::AnimatedResizeFn& resize_fn,
+    const std::stop_token& stop_token) -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError> {
+    auto is_cancelled = [&]() -> bool {
+        return cancel_flag.load(std::memory_order_acquire) || stop_token.stop_requested();
+    };
     const ResizeFilter resize_filter = parse_resize_filter(config.resize_filter);
     TileProcessor processor;
     Image native_buf;
@@ -59,7 +62,7 @@ auto run_synchronous_animated_upscale(
     int processed_frames = 0;
 
     while (processed_frames < frames_to_process && dec.has_more_frames()) {
-        if (cancel_flag.load(std::memory_order_acquire)) {
+        if (is_cancelled()) {
             return std::unexpected(AnimatedUpscaleError{1, "Processing cancelled"});
         }
 
@@ -183,13 +186,16 @@ auto run_synchronous_animated_upscale(
 }
 
 auto run_pipelined_animated_upscale(
-    AnimatedDecoder& dec, AnimatedEncoder& encoder, int frames_to_process,
-    int native_width, int native_height, const ResolvedOutputSize& resolved_size, int effective_marker_scale,
-    std::string_view input_label, Engine& engine, const ProcessingConfig& config, const TileConfig& tile_config,
-    int model_input_channels, const std::function<void(const ProcessingProgress&)>& progress_callback,
-    const std::atomic<bool>& cancel_flag, const detail::AnimatedResizeFn& resize_fn)
-    -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError> {
-    if (cancel_flag.load(std::memory_order_acquire)) {
+    AnimatedDecoder& dec, AnimatedEncoder& encoder, int frames_to_process, int native_width, int native_height,
+    const ResolvedOutputSize& resolved_size, int effective_marker_scale, std::string_view input_label, Engine& engine,
+    const ProcessingConfig& config, const TileConfig& tile_config, int model_input_channels,
+    const std::function<void(const ProcessingProgress&)>& progress_callback, const std::atomic<bool>& cancel_flag,
+    const detail::AnimatedResizeFn& resize_fn,
+    const std::stop_token& stop_token) -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError> {
+    auto is_cancelled = [&]() -> bool {
+        return cancel_flag.load(std::memory_order_acquire) || stop_token.stop_requested();
+    };
+    if (is_cancelled()) {
         return std::unexpected(AnimatedUpscaleError{1, "Processing cancelled"});
     }
 
@@ -265,9 +271,31 @@ auto run_pipelined_animated_upscale(
         }
     };
 
-    // Declared before both std::jthread workers so threads always stop and join
-    // before PipelineState, dec, or encoder can be destroyed.
+    // Declared before stop_cb and both std::jthread workers so threads stop and
+    // join, and stop_cb unregisters, before PipelineState, dec, or encoder can
+    // be destroyed.
     PipelineState state;
+
+    struct CancelCallback {
+        PipelineState* state = nullptr;
+        void operator()() const { state->fail(AnimatedUpscaleError{1, "Processing cancelled"}); }
+    };
+    const bool use_stop_token = stop_token.stop_possible();
+    std::optional<std::stop_callback<CancelCallback>> stop_cb;
+    if (use_stop_token) {
+        stop_cb.emplace(stop_token, CancelCallback{&state});
+    }
+
+    auto wait_cancelable = [&](std::condition_variable_any& cv, std::unique_lock<std::mutex>& lock,
+                               const std::stop_token& wait_stop_tok, auto&& pred) {
+        if (use_stop_token) {
+            cv.wait(lock, wait_stop_tok, pred);
+        } else if (wait_stop_tok.stop_possible()) {
+            cv.wait_for(lock, wait_stop_tok, kCancelPollInterval, pred);
+        } else {
+            cv.wait_for(lock, kCancelPollInterval, pred);
+        }
+    };
 
     // Stage 1: Decode + channel normalization (exclusive owner of `dec` while running).
     std::jthread decode_thread([&](std::stop_token stop_tok) {
@@ -277,7 +305,7 @@ auto run_pipelined_animated_upscale(
                 if (stop_tok.stop_requested()) {
                     return;
                 }
-                if (cancel_flag.load(std::memory_order_acquire)) {
+                if (is_cancelled()) {
                     state.fail(AnimatedUpscaleError{1, "Processing cancelled"});
                     return;
                 }
@@ -308,7 +336,7 @@ auto run_pipelined_animated_upscale(
                 {
                     std::unique_lock<std::mutex> lock(state.mu);
                     while (!state.aborted && !stop_tok.stop_requested()) {
-                        if (cancel_flag.load(std::memory_order_acquire)) {
+                        if (is_cancelled()) {
                             lock.unlock();
                             state.fail(AnimatedUpscaleError{1, "Processing cancelled"});
                             return;
@@ -320,10 +348,8 @@ auto run_pipelined_animated_upscale(
                         if (has_space) {
                             break;
                         }
-                        state.decoded_cv.wait_for(lock, stop_tok, kCancelPollInterval, [&] {
-                            return state.aborted ||
-                                   cancel_flag.load(std::memory_order_acquire) ||
-                                   state.decoded_queue.empty() ||
+                        wait_cancelable(state.decoded_cv, lock, stop_tok, [&] {
+                            return state.aborted || is_cancelled() || state.decoded_queue.empty() ||
                                    (state.decoded_queue.size() < kMaxDecodedQueueFrames &&
                                     state.decoded_bytes + frame_bytes <= kMaxDecodedQueueBytes);
                         });
@@ -359,22 +385,19 @@ auto run_pipelined_animated_upscale(
                     std::unique_lock<std::mutex> lock(state.mu);
                     while (!state.aborted && !stop_tok.stop_requested() &&
                            state.encoded_queue.empty() && !state.infer_done) {
-                        if (cancel_flag.load(std::memory_order_acquire)) {
+                        if (is_cancelled()) {
                             lock.unlock();
                             state.fail(AnimatedUpscaleError{1, "Processing cancelled"});
                             return;
                         }
-                        state.encoded_cv.wait_for(lock, stop_tok, kCancelPollInterval, [&] {
-                            return state.aborted ||
-                                   cancel_flag.load(std::memory_order_acquire) ||
-                                   !state.encoded_queue.empty() ||
-                                   state.infer_done;
+                        wait_cancelable(state.encoded_cv, lock, stop_tok, [&] {
+                            return state.aborted || is_cancelled() || !state.encoded_queue.empty() || state.infer_done;
                         });
                     }
                     if (state.aborted || stop_tok.stop_requested()) {
                         return;
                     }
-                    if (cancel_flag.load(std::memory_order_acquire)) {
+                    if (is_cancelled()) {
                         lock.unlock();
                         state.fail(AnimatedUpscaleError{1, "Processing cancelled"});
                         return;
@@ -390,7 +413,7 @@ auto run_pipelined_animated_upscale(
                 }
                 state.encoded_cv.notify_all();
 
-                if (cancel_flag.load(std::memory_order_acquire)) {
+                if (is_cancelled()) {
                     state.fail(AnimatedUpscaleError{1, "Processing cancelled"});
                     return;
                 }
@@ -422,7 +445,7 @@ auto run_pipelined_animated_upscale(
                 state.recycle_native_buffer(std::move(item.image));
             }
 
-            if (cancel_flag.load(std::memory_order_acquire)) {
+            if (is_cancelled()) {
                 state.fail(AnimatedUpscaleError{1, "Processing cancelled"});
                 return;
             }
@@ -453,22 +476,19 @@ auto run_pipelined_animated_upscale(
             {
                 std::unique_lock<std::mutex> lock(state.mu);
                 while (!state.aborted && state.decoded_queue.empty() && !state.decode_done) {
-                    if (cancel_flag.load(std::memory_order_acquire)) {
+                    if (is_cancelled()) {
                         lock.unlock();
                         state.fail(AnimatedUpscaleError{1, "Processing cancelled"});
                         break;
                     }
-                    state.decoded_cv.wait_for(lock, kCancelPollInterval, [&] {
-                        return state.aborted ||
-                               cancel_flag.load(std::memory_order_acquire) ||
-                               !state.decoded_queue.empty() ||
-                               state.decode_done;
+                    wait_cancelable(state.decoded_cv, lock, stop_token, [&] {
+                        return state.aborted || is_cancelled() || !state.decoded_queue.empty() || state.decode_done;
                     });
                 }
                 if (state.aborted) {
                     break;
                 }
-                if (cancel_flag.load(std::memory_order_acquire)) {
+                if (is_cancelled()) {
                     lock.unlock();
                     state.fail(AnimatedUpscaleError{1, "Processing cancelled"});
                     break;
@@ -484,7 +504,7 @@ auto run_pipelined_animated_upscale(
             }
             state.decoded_cv.notify_all();
 
-            if (cancel_flag.load(std::memory_order_acquire)) {
+            if (is_cancelled()) {
                 state.fail(AnimatedUpscaleError{1, "Processing cancelled"});
                 break;
             }
@@ -536,7 +556,7 @@ auto run_pipelined_animated_upscale(
             {
                 std::unique_lock<std::mutex> lock(state.mu);
                 while (!state.aborted) {
-                    if (cancel_flag.load(std::memory_order_acquire)) {
+                    if (is_cancelled()) {
                         lock.unlock();
                         state.fail(AnimatedUpscaleError{1, "Processing cancelled"});
                         break;
@@ -548,10 +568,8 @@ auto run_pipelined_animated_upscale(
                     if (has_space) {
                         break;
                     }
-                    state.encoded_cv.wait_for(lock, kCancelPollInterval, [&] {
-                        return state.aborted ||
-                               cancel_flag.load(std::memory_order_acquire) ||
-                               state.encoded_queue.empty() ||
+                    wait_cancelable(state.encoded_cv, lock, stop_token, [&] {
+                        return state.aborted || is_cancelled() || state.encoded_queue.empty() ||
                                (state.encoded_queue.size() < kMaxEncodedQueueFrames &&
                                 state.encoded_bytes + out_bytes <= kMaxEncodedQueueBytes);
                     });
@@ -579,6 +597,7 @@ auto run_pipelined_animated_upscale(
 
     decode_thread.join();
     encode_thread.join();
+    stop_cb.reset();
 
     if (state.first_error.has_value()) {
         return std::unexpected(std::move(*state.first_error));
@@ -609,7 +628,8 @@ auto run_animated_upscale_pipeline(
     AnimatedDecoder& dec, AnimatedEncoder* encoder, bool target_is_animated, std::string_view input_label,
     Engine& engine, const ProcessingConfig& config, const TileConfig& tile_config, int model_input_channels,
     std::function<void(const ProcessingProgress&)> progress_callback, const std::atomic<bool>& cancel_flag,
-    AnimatedResizeFn resize_fn) -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError> {
+    AnimatedResizeFn resize_fn,
+    std::stop_token stop_token) -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError> {
     const int in_w = dec.width();
     const int in_h = dec.height();
     const int total_frames = dec.frame_count();
@@ -653,18 +673,16 @@ auto run_animated_upscale_pipeline(
     const int frames_to_process = target_is_animated ? total_frames : 1;
 
     if (!target_is_animated || frames_to_process <= 1) {
-        return run_synchronous_animated_upscale(
-            dec, encoder, target_is_animated, frames_to_process,
-            native_width, native_height, resolved_size, effective_marker_scale,
-            input_label, engine, config, tile_config, model_input_channels,
-            progress_callback, cancel_flag, effective_resize);
+        return run_synchronous_animated_upscale(dec, encoder, target_is_animated, frames_to_process, native_width,
+                                                native_height, resolved_size, effective_marker_scale, input_label,
+                                                engine, config, tile_config, model_input_channels, progress_callback,
+                                                cancel_flag, effective_resize, stop_token);
     }
 
-    return run_pipelined_animated_upscale(
-        dec, *encoder, frames_to_process,
-        native_width, native_height, resolved_size, effective_marker_scale,
-        input_label, engine, config, tile_config, model_input_channels,
-        progress_callback, cancel_flag, effective_resize);
+    return run_pipelined_animated_upscale(dec, *encoder, frames_to_process, native_width, native_height, resolved_size,
+                                          effective_marker_scale, input_label, engine, config, tile_config,
+                                          model_input_channels, progress_callback, cancel_flag, effective_resize,
+                                          stop_token);
 }
 
 } // namespace detail
@@ -674,7 +692,8 @@ auto upscale_animated_from_memory(
     std::string_view input_label, Engine& engine, const ProcessingConfig& config, const TileConfig& tile_config,
     int model_input_channels, const std::string& sr_xmp,
     std::function<void(const ProcessingProgress&)> progress_callback, const std::atomic<bool>& cancel_flag,
-    uint64_t max_total_pixels) -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError> {
+    uint64_t max_total_pixels,
+    std::stop_token stop_token) -> std::expected<AnimatedUpscaleResult, AnimatedUpscaleError> {
     auto dec_res = AnimatedDecoder::open(input_format, raw_bytes, max_total_pixels);
     if (!dec_res.has_value()) {
         return std::unexpected(AnimatedUpscaleError{
@@ -723,10 +742,9 @@ auto upscale_animated_from_memory(
         encoder = std::move(enc_res.value());
     }
 
-    return detail::run_animated_upscale_pipeline(
-        dec, encoder.get(), target_is_animated, input_label,
-        engine, config, tile_config, model_input_channels,
-        std::move(progress_callback), cancel_flag);
+    return detail::run_animated_upscale_pipeline(dec, encoder.get(), target_is_animated, input_label, engine, config,
+                                                 tile_config, model_input_channels, std::move(progress_callback),
+                                                 cancel_flag, {}, std::move(stop_token));
 }
 
 } // namespace upix
