@@ -1,5 +1,6 @@
 package io.upix.data.repository
 
+import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
 import android.content.ContentValues
@@ -34,7 +35,11 @@ class BatchOutputRepository internal constructor(
     private val context: Context,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val maxCachedDirectories: Int = DEFAULT_MAX_CACHED_DIRECTORIES,
-    private val cacheIdleTtlMs: Long = DEFAULT_CACHE_IDLE_TTL_MS
+    private val cacheIdleTtlMs: Long = DEFAULT_CACHE_IDLE_TTL_MS,
+    private val openFileOutputStream: (File) -> OutputStream = { FileOutputStream(it) },
+    private val openContentOutputStream: (ContentResolver, Uri, String) -> OutputStream? = { resolver, uri, mode ->
+        resolver.openOutputStream(uri, mode)
+    }
 ) : BatchOutputStore {
     constructor(context: Context) : this(
         context = context,
@@ -750,8 +755,8 @@ class BatchOutputRepository internal constructor(
             }.getOrNull() ?: continue
 
             try {
-                copyThenSync(payload = payload) {
-                    contentResolver.openOutputStream(insertedUri, "w")
+                copyAndFlush(payload = payload) {
+                    openContentOutputStream(contentResolver, insertedUri, "w")
                         ?: throw IOException("Unable to open MediaStore output stream: $insertedUri")
                 }
 
@@ -783,17 +788,13 @@ class BatchOutputRepository internal constructor(
 
     /**
      * Streams [payload] (either a staged temp file or validated in-memory bytes)
-     * into the stream opened by [open], then fsyncs (file streams) or flushes
-     * (provider streams). Shared by every commit path.
+     * into the stream opened by [open], then flushes the stream before closing.
+     * Shared by every commit path.
      */
-    private inline fun copyThenSync(payload: CommitPayload, open: () -> OutputStream) {
+    private inline fun copyAndFlush(payload: CommitPayload, open: () -> OutputStream) {
         open().use { outputStream ->
             payload.writeTo(outputStream)
-            if (outputStream is FileOutputStream) {
-                outputStream.fd.sync()
-            } else {
-                outputStream.flush()
-            }
+            outputStream.flush()
         }
     }
 
@@ -802,7 +803,7 @@ class BatchOutputRepository internal constructor(
         targetFile: File
     ) {
         try {
-            copyThenSync(payload = payload) { FileOutputStream(targetFile) }
+            copyAndFlush(payload = payload) { openFileOutputStream(targetFile) }
         } catch (throwable: Throwable) {
             if (!isExistsConflict(throwable)) {
                 throw throwable
@@ -812,7 +813,7 @@ class BatchOutputRepository internal constructor(
                 targetFile.deleteRecursively()
             }
 
-            copyThenSync(payload = payload) { FileOutputStream(targetFile) }
+            copyAndFlush(payload = payload) { openFileOutputStream(targetFile) }
         }
     }
 
@@ -898,7 +899,7 @@ class BatchOutputRepository internal constructor(
                 payload.cleanupAfterCommit()
                 targetUri.toString()
             } else {
-                copyThenSync(payload = payload) {
+                copyAndFlush(payload = payload) {
                     openDocumentOutputStream(targetUri)
                 }
                 payload.cleanupAfterCommit()
@@ -1022,7 +1023,7 @@ class BatchOutputRepository internal constructor(
                 openDocumentOutputStream(outputDocumentUri)
             }
 
-            copyThenSync(payload = payload) { outputStream }
+            copyAndFlush(payload = payload) { outputStream }
 
             payload.cleanupAfterCommit()
             outputDocumentUri.toString()
@@ -1041,8 +1042,8 @@ class BatchOutputRepository internal constructor(
         }
 
         try {
-            copyThenSync(payload = payload) {
-                contentResolver.openOutputStream(uri, "wt")
+            copyAndFlush(payload = payload) {
+                openContentOutputStream(contentResolver, uri, "wt")
                     ?: throw IOException("Unable to open output stream: $uri (pending=1)")
             }
         } finally {
@@ -1407,7 +1408,7 @@ class BatchOutputRepository internal constructor(
         var lastError: Throwable? = null
         for (mode in modes) {
             val stream = runCatching {
-                contentResolver.openOutputStream(documentUri, mode)
+                openContentOutputStream(contentResolver, documentUri, mode)
             }.onFailure { throwable ->
                 lastError = throwable
             }.getOrNull()
